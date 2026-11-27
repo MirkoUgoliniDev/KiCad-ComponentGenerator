@@ -41,6 +41,7 @@ from kicadgen.cad3d.body_params import Body3DParams
 from kicadgen.cad3d.output_names import is_valid_output_name, validate_output_name
 from kicadgen.cad3d.process_log import select_descendants
 from kicadgen.cad3d.step_generator import Cad3DError, staging_path
+from tests.fake_step import FREECAD_STEP
 from kicadgen.generators.castellated_module import (
     CONTACT_THROUGH_HOLE, CastellatedModuleParams, CastellatedSide,
 )
@@ -257,7 +258,7 @@ def write(key, final, text):
     with open(staging[key], "w", encoding="utf-8") as fh:
         fh.write(text)
     os.replace(staging[key], final)
-write("step", data["step_path"], "ISO-10303-21;\\nHEADER;\\nENDSEC;\\nDATA;\\nENDSEC;\\nEND-ISO-10303-21;\\n")
+write("step", data["step_path"], {step!r})
 print("KICADGEN_STEP_OK:" + data["step_path"], flush=True)
 if {fcstd!r} == "staged_only":
     open(staging["fcstd"], "w").write("partial")
@@ -272,7 +273,10 @@ if {sleep}:
 
 def _arm(monkeypatch, tmp_path, *, fcstd="", sleep=0):
     script = tmp_path / "fake_freecad.py"
-    script.write_text(_CHILD.format(fcstd=fcstd, sleep=sleep), encoding="utf-8")
+    # The STEP is shaped like a FreeCAD export (tests/fake_step.py): the run
+    # names it after its component without a warning, as on a real model.
+    script.write_text(_CHILD.format(fcstd=fcstd, sleep=sleep, step=FREECAD_STEP),
+                      encoding="utf-8")
     monkeypatch.setattr(step_generator, "_SCRIPT_PATH", script)
 
 

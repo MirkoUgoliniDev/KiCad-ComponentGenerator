@@ -86,6 +86,30 @@ BODY_PART_ROLE = 0x424F44
 #: Resize parts of the body handles, in drawing order.
 BODY_HANDLE_PARTS = ("nw", "n", "ne", "e", "se", "s", "sw", "w")
 
+# The cross-probe role and colour (item 17) are owned by `canvas_probe`, shared by
+# the three views; re-exported here for the importers that read them from this module.
+from .canvas_probe import CROSS_PROBE_COLOR, PROBE_ITEM_ROLE  # noqa: E402,F401 - re-exported
+
+#: Margin, mm, of the cross-probe outline around a pad's copper: it frames
+#: the pad without covering the selection outline drawn ON the copper.
+PROBE_PAD_MARGIN_MM = 0.25
+
+# ── Tab chrome shared by the Footprint, Simbolo and Modello STEP tabs (item 6) ──
+#
+# User decision recorded in HANDOFF (item 6 of the 2026-11-18 list): the three
+# tabs take the footprint preview's chrome. These are its values, now read by
+# the symbol editor and the STEP tab too, so the three bars, side panels and
+# status lines cannot drift apart again.
+
+#: Icon size, px, of every tool button of the three tab bars (the footprint
+#: and STEP bars' `MainWindow._view_tool_button`; the symbol editor had 20).
+TOOL_ICON_PX = 22
+
+#: Fixed width, px, of the side panel at the right of each canvas (the
+#: footprint's «Layer / Disegno / Proprietà / Controlli» column, the STEP
+#: tab's body panel, the symbol editor's palette column, which was 200).
+SIDE_PANEL_WIDTH_PX = 250
+
 
 class _HoleCut:
     """@brief Mixin of a copper item that leaves its drill hole unpainted.
@@ -1007,6 +1031,20 @@ class FootprintView(QGraphicsView):
         """
         found = self._pick(pos, self.PRESS_KINDS)
         return None if found is None else found.target
+
+    def package_pad_at(self, scene_point) -> int:
+        """@brief Index of the package pad a click at a scene point takes, or -1.
+
+        @param scene_point Scene `QPointF`, px.
+        @return The pad's index into the package pads, by the press precedence
+            among pads only (`_pick` with kind 'pad': the copper exactly under
+            the point first, then within the hit margin); -1 on no pad.
+        @note For the window's click tools that name a pad by a click
+            («Rinumera pad…»): the same pick as a press, so the pad renumbered
+            is the pad a click there selects.
+        """
+        found = self._pick(self.mapFromScene(scene_point), {'pad'})
+        return -1 if found is None else int(found.target[1])
 
     def menu_target(self, pos):
         """@brief The target whose context menu a right click at a viewport point opens, or None.

@@ -12,10 +12,13 @@ description, when no pad is pin 1).
 from __future__ import annotations
 
 import math
+from dataclasses import fields, replace
 
+from ..core.exposed_pad import (VIA_FILLS, VIA_MASK_LAYERS, ExposedPadLayout, ExposedPadTreatment,
+                                exposed_pad_layout, land_point, treated_land_indices)
 from ..core.footprint import (COURTYARD_WIDTH_MM, FAB_WIDTH_MM, SILK_OUTSIDE_FAB_MM, SILK_WIDTH_MM, Footprint, FpLine,
                               FpRect, Pad, courtyard_corners, fab_reference_text)
-from ..core.package_geometry import ROUNDRECT_RRATIO, PackageGeometry, pad_outline
+from ..core.package_geometry import ROUNDRECT_RRATIO, PackageGeometry, PinSpec, pad_outline
 from ..core.silk import (PIN_ONE_UNMARKED_NOTE, clip_segment, keepout_box, marker_ink_box, pin_one,
                          pin_one_marker, silk_rectangle)
 from ..core.tht_estimates import unverified_values
@@ -170,6 +173,133 @@ PAD_LAYERS = {
     "connect": ["F.Cu", "F.Mask"],
 }
 
+#: Layers of an exposed-pad land whose paste is replaced by paste windows:
+#: copper and mask, no paste -- the KiCad library's EP
+#: (`(layers "F.Cu" "F.Mask")`, see `core.exposed_pad`).
+EXPOSED_LAND_LAYERS = ["F.Cu", "F.Mask"]
+
+#: Layers of a paste window: paste only, an unnumbered pad without copper
+#: (`(pad "" smd roundrect ... (layers "F.Paste"))` in the KiCad library).
+PASTE_WINDOW_LAYERS = ["F.Paste"]
+
+#: Layers of the back copy of an EP land (`(layers "B.Cu")` in the library's
+#: ThermalVias footprints): copper only, no mask opening and no paste.
+BOTTOM_LAND_LAYERS = ["B.Cu"]
+
+#: Note appended to the description when the user declares how the thermal
+#: vias are filled (FOOTPRINT_TEXT_LANGUAGE): KiCad 10 refuses plugging,
+#: filling and capping inside a footprint pad (`core.exposed_pad`), so the
+#: board house learns it from the library text only. `{fill}` is a value of
+#: `core.exposed_pad.VIA_FILLS`.
+THERMAL_VIA_FILL_NOTE = "thermal vias of pad {number}: {fill} (declared; not held by the footprint file)"
+
+#: The local overrides of an EP land that its thermal vias carry too
+#: (`core.footprint.LocalOverrides` field names): how zones connect to the
+#: pad, the thermal relief's spokes and gap, and the copper clearance --
+#: the vias are copper of the same pad and net, inside its outline, so a
+#: land declared «solid» to a zone must not have vias with thermal relief
+#: spokes that choke the heat path. The solder mask and paste margins are
+#: NOT copied: a via has no paste layer, and its mask opening (on "*.Mask"
+#: only when declared "open") is sized for the via, not for the land.
+#: An explicit choice (review 2026-11-21, F6-4): KiCad 10's own
+#: *ThermalVias footprints write ``(zone_connect 2)`` on the land and on its
+#: B.Cu copy (397 copies in 483 files, 2026-11-21) and on the vias of one
+#: family only (Filter_Murata_BNX025_ThermalVias), leaving the others to
+#: inherit -- which a pad-level override on the land does not reach.
+VIA_INHERITED_OVERRIDES = ("clearance_mm", "zone_connect", "thermal_bridge_width_mm", "thermal_gap_mm")
+
+
+def _via_overrides(land_overrides):
+    """The land's overrides a thermal via carries (`VIA_INHERITED_OVERRIDES`), or None when it carries none."""
+    if land_overrides is None or not hasattr(land_overrides, "is_empty"):
+        return None
+    dropped = {item.name: None for item in fields(land_overrides) if item.name not in VIA_INHERITED_OVERRIDES}
+    kept = replace(land_overrides, **dropped)
+    return None if kept.is_empty() else kept
+
+
+def exposed_pad_pads(land: PinSpec, treatment: ExposedPadTreatment) -> tuple:
+    """@brief The pads one land of an exposed pad gets from its treatment, in the footprint frame.
+
+    @param land The land as written (`PackageGeometry.pins_seen_from_top`:
+        final centre and KiCad pad angle), an SMD pad numbered like the EP.
+    @param treatment The validated treatment of that EP number.
+    @return (pads, layout): the paste windows (unnumbered, F.Paste only,
+        roundrect with the library's corner), then the thermal vias (plated,
+        numbered like the EP, on "*.Cu" and, when "open", "*.Mask", carrying
+        the land's zone connection, thermal relief and clearance overrides:
+        `VIA_INHERITED_OVERRIDES`), then the back copy of the land when
+        declared (with ALL the land's local overrides, as the KiCad
+        library's copies carry the land's ``zone_connect``); and the
+        `core.exposed_pad.ExposedPadLayout` they come from (achieved
+        coverage, windows reduced or left out, vias left out). Every pad
+        carries `Pad.exposed_pad_role`.
+    @note The layout is computed in the land's own frame and turned with the
+        land (`core.exposed_pad.land_point`), so the grids stay aligned to a
+        land at any angle and symmetric about its centre. Pure: the land is
+        not changed (its paste layer is the caller's, `build_package`).
+    @throws ValueError When paste windows are declared and none fits the
+        land, or vias are declared and none fits it: the declaration would
+        be written as nothing.
+    """
+    layout: ExposedPadLayout = exposed_pad_layout(land.shape, land.pad_length_mm, land.pad_width_mm, treatment)
+    centre, angle, number = (land.x_mm, land.y_mm), float(land.rotation_deg), str(land.number)
+    # A declared part that yields nothing is refused, never written empty:
+    # a land that lost its paste to windows none of which fits would be
+    # soldered dry, and vias asked for and absent would pass unnoticed.
+    if treatment.paste is not None and not layout.windows:
+        raise ValueError(tx("Pad esposto {number}: nessuna finestra di pasta entra nel rame del pad lontano dai "
+                            "fori delle via. Cambia righe, colonne, copertura o distanza dalle via.",
+                            number=number))
+    if treatment.vias is not None and not layout.vias:
+        raise ValueError(tx("Pad esposto {number}: nessuna via termica entra nel rame del pad. Riduci passo, "
+                            "numero o diametro delle via.", number=number))
+    pads = []
+    for window in layout.windows:
+        pads.append(Pad(number="", pad_type="smd", shape="roundrect", at=land_point(centre, angle, window.x, window.y),
+                        size=(window.size_x, window.size_y), layers=list(PASTE_WINDOW_LAYERS), rotation=angle,
+                        roundrect_rratio=window.corner_ratio, exposed_pad_role=("paste_window", number)))
+    via_overrides = _via_overrides(getattr(land, "overrides", None))
+    if treatment.vias is not None:
+        spec = treatment.vias
+        for x, y in layout.vias:
+            # A disc turns onto itself: no angle is written for the via.
+            pads.append(Pad(number=number, pad_type="thru_hole", shape="circle", at=land_point(centre, angle, x, y),
+                            size=(float(spec.diameter_mm), float(spec.diameter_mm)),
+                            layers=list(VIA_MASK_LAYERS[spec.mask]), drill=float(spec.drill_mm),
+                            exposed_pad_role=("thermal_via", number), overrides=via_overrides))
+    if treatment.bottom_land:
+        pads.append(Pad(number=number, pad_type="smd", shape=land.shape, at=(land.x_mm, land.y_mm),
+                        size=(land.pad_length_mm, land.pad_width_mm), layers=list(BOTTOM_LAND_LAYERS),
+                        rotation=land.rotation_deg,
+                        roundrect_rratio=ROUNDRECT_RRATIO if land.shape == "roundrect" else None,
+                        exposed_pad_role=("bottom_land", number),
+                        # The copy is the same land on the other face: the same overrides.
+                        overrides=getattr(land, "overrides", None)))
+    return pads, layout
+
+
+def exposed_pad_layouts(geometry: PackageGeometry) -> list:
+    """@brief The layout of every treated land of a package, for the interface to state.
+
+    @param geometry The package (validated by the call).
+    @return [(EP number, index of the land in `geometry.pins`, layout)], in
+        the order of the treatments and then of the pins; [] without
+        treatments. Only the lands each treatment names
+        (`core.exposed_pad.treated_land_indices`), never a pad that merely
+        shares the number. The layout does not depend on where the land is
+        or how it turns, so the source pins are enough.
+    @throws ValueError When the geometry does not validate.
+    """
+    geometry.validate()
+    result = []
+    for treatment in geometry.exposed_pads or ():
+        for index in treated_land_indices(geometry.pins, treatment):
+            pin = geometry.pins[index]
+            result.append((treatment.number, index, exposed_pad_layout(
+                pin.shape, pin.pad_length_mm, pin.pad_width_mm, treatment)))
+    return result
+
 
 def footprint_attr(pad_types) -> str | None:
     """@brief KiCad footprint attribute for a set of pad types.
@@ -244,10 +374,22 @@ def build_package(geometry: PackageGeometry, name: str | None = None, *,
         Reference/Value anchored bottom-left at the KiCad corner of
         core.footprint.default_text_positions (place_default_texts). Each
         pad carries its pin's `lead` and `sources` as metadata that the
-        .kicad_mod does not hold.
+        .kicad_mod does not hold, and its pin's local `overrides`
+        (`PinSpec.overrides`), which the file DOES hold; the footprint
+        carries the geometry's own (`PackageGeometry.overrides`). Without
+        overrides the file is the one written before they existed. The
+        user's exposed-pad treatments (`PackageGeometry.exposed_pads`) add,
+        AFTER the pins' pads, the paste windows, thermal vias and back
+        copies of each land a treatment names
+        (`core.exposed_pad.treated_land_indices`: a pad that only shares
+        the EP's number is written as it is) (`exposed_pad_pads`); a land with paste
+        windows is written on "F.Cu" "F.Mask" only, and a declared via fill
+        is noted in the description (THERMAL_VIA_FILL_NOTE). Without
+        treatments the file is the one written before they existed.
     @throws ValueError When the geometry does not validate, the courtyard
-        margin is not a finite number >= 0, or the pin-1 marker cannot be
-        placed off the copper.
+        margin is not a finite number >= 0, the pin-1 marker cannot be
+        placed off the copper, or a declared exposed-pad treatment yields no
+        window or no via on a land (`exposed_pad_pads`).
     @note The courtyard encloses the pin-1 dot's ink too (`marker_ink_box`):
         the dot sits outside the pad, and at some package angles it used to
         lie beyond the courtyard (review 2026-11-03, N4).
@@ -283,11 +425,20 @@ def build_package(geometry: PackageGeometry, name: str | None = None, *,
         # derived or estimated is never passed for a measure. Absent for a
         # geometry without provenance, whose file stays byte-identical.
         description += "; " + ESTIMATED_PADS_NOTE.format(numbers=unverified)
+    treatments = geometry.exposed_pads or ()
+    for treatment in treatments:
+        if treatment.vias is not None and treatment.vias.fill is not None:
+            # The fill KiCad cannot hold in a pad, kept in the library text.
+            description += "; " + THERMAL_VIA_FILL_NOTE.format(number=treatment.number,
+                                                               fill=VIA_FILLS[treatment.vias.fill])
     # The project's keywords when given, like the pin-header and castellated
     # generators; otherwise the family, so a project without keywords keeps a
     # byte-identical file.
     fp = Footprint(name=footprint_name, description=description, tags=tags.strip() or geometry.family,
-                   datasheet=datasheet, attr=footprint_attr(p.pad_type for p in pins))
+                   datasheet=datasheet, attr=footprint_attr(p.pad_type for p in pins),
+                   # Footprint-level local overrides, validated with the
+                   # geometry (`pins_seen_from_top`); None writes nothing.
+                   overrides=geometry.overrides)
 
     # Lists, not dicts keyed by number: several pads may share one number
     # (split thermal pad, several GND lands) and each needs its own keepout.
@@ -372,10 +523,19 @@ def build_package(geometry: PackageGeometry, name: str | None = None, *,
             size = (extent[2] - extent[0], extent[3] - extent[1])
         fp.add_graphic(fab_reference_text(anchor, size))
 
-    for pin in pins:
+    # The pin indices of the lands that lose their own paste to the windows:
+    # the lands each treatment names, never a pad that only shares the
+    # number (review 2026-11-21, F6-2: a SOT-223 signal pin «2» lost its
+    # paste with the tab «2»). `pins` keeps `geometry.pins`' order.
+    windowed = {index for treatment in treatments if treatment.paste is not None
+                for index in treated_land_indices(pins, treatment)}
+    for index, pin in enumerate(pins):
         # A slot (two different hole sides) is written as `(drill oval w h)`;
         # a round hole, or a slot whose sides are equal, as `(drill d)`.
         slot = pin.hole_sizes() if pin.is_slot() else None
+        layers = PAD_LAYERS[pin.pad_type]
+        if index in windowed:
+            layers = EXPOSED_LAND_LAYERS
         fp.add_pad(Pad(
             # KiCad's mechanical holes carry no net: written without a
             # number. The model keeps the number, so a pad made NPTH in the
@@ -383,13 +543,25 @@ def build_package(geometry: PackageGeometry, name: str | None = None, *,
             number="" if pin.pad_type == "np_thru_hole" else pin.number,
             pad_type=pin.pad_type, shape=pin.shape,
             at=(pin.x_mm, pin.y_mm), size=(pin.pad_length_mm, pin.pad_width_mm),
-            layers=PAD_LAYERS[pin.pad_type], rotation=pin.rotation_deg,
+            layers=layers, rotation=pin.rotation_deg,
             drill=None if slot is not None else pin.drill_mm, drill_slot=slot,
             roundrect_rratio=ROUNDRECT_RRATIO if pin.shape == "roundrect" else None,
             # Metadata for the checks and the preview, not written to the
             # file: the declared terminal and the provenance of the values.
             lead=pin.lead, sources=pin.sources, lead_fit=pin.lead_fit,
+            # The user's local overrides (mask, paste, clearance, zone
+            # connection): written to the file; None writes nothing.
+            overrides=pin.overrides,
         ))
+    # The exposed-pad pads come AFTER every pin's pad, so `fp.pads[i]` stays
+    # `pins[i]` for i < len(pins) (the preview edits a pin through its pad
+    # index); per treatment, per land it names in pin order. Without
+    # treatments nothing is added and the file is the one written before
+    # they existed.
+    for treatment in treatments:
+        for index in treated_land_indices(pins, treatment):
+            for pad in exposed_pad_pads(pins[index], treatment)[0]:
+                fp.add_pad(pad)
     # Decision D1 (user, 2026-10-14): Reference above and Value below the
     # envelope; a user-chosen position is applied afterwards (place_texts).
     return fp.place_default_texts(_first_pin_origin(pins))

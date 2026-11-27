@@ -54,7 +54,7 @@ def _write(path, rows):
 def test_the_review_corrections_are_listed_as_superseded():
     """Each correction named by the review is in the table, with its former text."""
     expected = {
-        ('ui:Premi «Applica» nella scheda Simbolo elettrico per salvarle, poi ricontrolla.', 'de'),
+        ('ui:Premi «Applica» nella scheda Simbolo per salvarle, poi ricontrolla.', 'de'),
         ('kicad.plan_shadowing_global_symbol', 'fr'),
     }
     nothing_found = [key for key in DEFAULT_TRANSLATIONS if key.startswith('ui:«Nessun problema trovato» vuol')]
@@ -108,32 +108,74 @@ def test_the_other_languages_of_a_corrected_key_are_left_alone(tmp_path):
     """Only the (key, language) pairs listed move: an Italian text edited by the user stays."""
     path = tmp_path / 'fresh.sqlite3'
     ProfileStore(path)
-    key = 'ui:Premi «Applica» nella scheda Simbolo elettrico per salvarle, poi ricontrolla.'
+    key = 'ui:Premi «Applica» nella scheda Simbolo per salvarle, poi ricontrolla.'
     _write(path, [(key, 'it', 'Testo mio'), (key, 'de', SUPERSEDED_DEFAULTS[key]['de'][0])])
     ProfileStore(path)
     assert _stored(path, key, 'it') == 'Testo mio'
     assert _stored(path, key, 'de') == DEFAULT_TRANSLATIONS[key]['de']
 
 
-@pytest.mark.parametrize('language', ['en', 'fr', 'de'])
-def test_a_message_naming_the_symbol_tab_uses_that_tab_name(language):
-    """Every message whose Italian source names the «Simbolo elettrico» tab names it, in each
-    language, as the tab itself is labelled (`tab.symbol.name`); the Italian name or another
-    wording («Elektrisches Symbol») is refused.
+def _tab_reference(name):
+    """Regex of `name` used AS A TAB NAME: between quotes, or next to the word for «tab».
+
+    CONTRACT CHANGED (review of 2026-11-27, T2): with the short names («Symbol»,
+    «Footprint») a bare `in` matched any message that merely contains the word; a
+    tab reference is now the name in the quotes a language uses for it, or beside
+    its «tab» word -- so «the Electrical symbol path» (an object) is not one.
     """
-    tab = DEFAULT_TRANSLATIONS['tab.symbol.name'][language]
+    name = re.escape(name)
+    return re.compile(rf'(?:[«“„"]\s?{name}\s?[»”“"]'
+                      rf'|\b(?:scheda|tab|onglet|Tab|Reiter|Registerkarte)\s+{name}\b'
+                      rf'|\b{name}\s+tab\b|\b{name}-Tab\b)')
+
+
+#: (catalogue key of the tab title, regex of an Italian message naming that tab).
+TAB_NAMES = [('tab.symbol.name', r'scheda «?Simbolo\b(?! elettrico)'),
+             ('tab.preview.name', r'scheda «?Footprint\b')]
+
+
+@pytest.mark.parametrize('language', ['en', 'fr', 'de'])
+@pytest.mark.parametrize('tab_key, italian', TAB_NAMES)
+def test_a_message_naming_a_tab_uses_that_tab_name(tab_key, italian, language):
+    """Every message whose Italian source names the Symbol or Footprint tab names it, in each
+    language, as the tab itself is labelled, in a tab position (quotes or «tab» word)."""
+    tab = _tab_reference(DEFAULT_TRANSLATIONS[tab_key][language])
     offending = [key for key, values in DEFAULT_TRANSLATIONS.items()
-                 if re.search(r'scheda «?Simbolo elettrico', values.get('it', ''))
-                 and language in values and tab.casefold() not in values[language].casefold()]
+                 if re.search(italian, values.get('it', '')) and language in values
+                 and not tab.search(values[language])]
     assert offending == []
-    leftover = [key for key, values in DEFAULT_TRANSLATIONS.items()
-                if re.search(r'«\s?Simbolo elettrico\s?»', values.get(language, ''))]
-    assert leftover == []
+
+
+@pytest.mark.parametrize('language', ['it', 'en', 'fr', 'de'])
+@pytest.mark.parametrize('tab_key', [key for key, _italian in TAB_NAMES])
+def test_no_message_names_a_tab_by_a_former_name(tab_key, language):
+    """Negative twin: every former name of the tab (the superseded titles, the one table of
+    them) is refused in a tab position, in every language -- «Simbolo elettrico», «Electrical
+    symbol», «Schaltplansymbol», «Elektrisches Symbol», «Footprint preview», «Aperçu empreinte»…"""
+    formers = SUPERSEDED_DEFAULTS[tab_key].get(language, ())
+    assert formers, (tab_key, language)
+    for former in formers:
+        pattern = _tab_reference(former)
+        wrong = [key for key, values in DEFAULT_TRANSLATIONS.items()
+                 if key not in {'tab.symbol.name', 'tab.preview.name'} and pattern.search(values.get(language, ''))]
+        assert wrong == [], (former, wrong)
+
+
+def test_a_former_name_in_a_tab_position_is_caught():
+    """The check itself tells a tab reference from the same words used for the object."""
+    assert _tab_reference('Electrical symbol').search('Press «Apply» in the «Electrical symbol» tab')
+    assert _tab_reference('Schaltplansymbol').search('im Reiter „Schaltplansymbol“')
+    assert not _tab_reference('Electrical symbol').search('Electrical symbol path: {path}')
+    # The commonest Italian form (review R2-6).
+    assert _tab_reference('Simbolo elettrico').search('nella scheda Simbolo elettrico')
+    assert not _tab_reference('Simbolo elettrico').search('Percorso simbolo elettrico: {path}')
 
 
 def test_no_german_message_calls_the_symbol_tab_elektrisches_symbol():
-    """German names the tab «Schaltplansymbol» (tab.symbol.name['de'])."""
-    assert DEFAULT_TRANSLATIONS['tab.symbol.name']['de'] == 'Schaltplansymbol'
+    """German names the tab «Symbol» (tab.symbol.name['de'], user 2026-11-27); neither the
+    older «Elektrisches Symbol» nor the former «Schaltplansymbol» names the tab in a message."""
+    assert DEFAULT_TRANSLATIONS['tab.symbol.name']['de'] == 'Symbol'
     wrong = [key for key, values in DEFAULT_TRANSLATIONS.items()
-             if re.search(r'(Tab|Registerkarte|Reiter)\s+„?Elektrisches Symbol', values.get('de', ''))]
+             if re.search(r'(Tab|Registerkarte|Reiter)\s+„?(Elektrisches Symbol|Schaltplansymbol)',
+                          values.get('de', ''))]
     assert wrong == []

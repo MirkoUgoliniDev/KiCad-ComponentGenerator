@@ -1022,10 +1022,13 @@ def test_a_right_click_on_a_handle_opens_the_menu_and_changes_the_layer(preview,
     # its own menu now; what must not open there is a DRAWING menu.
     # Far up and left of the footprint: the nearest point is the top-left corner.
     # CONTRACT CHANGED 2026-11-09 (plan F2): the background menu also moves the footprint anchor.
+    # CONTRACT CHANGED 2026-11-20 (item 8 of 2026-11-19): and, last, the background's pad
+    # entries, as in tests/test_footprint_body_outline_drag.py; still no drawing entry.
     assert [[a.text() for a in m.actions()] for m in menus] == [[
         "Imposta origine di disegno: spigolo in alto a sinistra", "Ripristina origine del footprint", "",
-        "Sposta ancora qui", "Ripristina ancora del footprint"]], \
-        "no drawing there: only the drawing-origin and anchor menu"
+        "Sposta ancora qui", "Ripristina ancora del footprint", "",
+        "Aggiungi pad qui", "Rinumera pad…"]], \
+        "no drawing there: only the drawing-origin, anchor and background pad menu"
     view.camera.pan_cancel()
 
 

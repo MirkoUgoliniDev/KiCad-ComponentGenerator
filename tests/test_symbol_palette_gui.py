@@ -147,7 +147,9 @@ def test_the_palette_is_a_vertical_panel_with_collapsible_groups(qapp):
         # CONTRACT CHANGED 2026-11-08 (plan docs/footprint-drawing-kicad-plan.md C3):
         # the right column holds the palette AND the «Proprietà» panel, 200 px wide
         # (was <= 160 for the palette alone).
-        assert tab.palette.width() == PANEL_COLUMN_WIDTH == 200, 'narrow column beside the canvas'
+        # CONTRACT CHANGED 2026-11-19 (item 6): the column takes the footprint
+        # side panel's width, one value for the three tabs (250 px, was 200).
+        assert tab.palette.width() == PANEL_COLUMN_WIDTH == 250, 'narrow column beside the canvas'
         first = groups[0][0]
         # CONTRACT CHANGED 2026-11-13 (user: «anche qua tutti collassati di
         # default», here too all collapsed by default): every group, tools

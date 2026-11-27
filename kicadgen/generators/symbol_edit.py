@@ -1,12 +1,20 @@
 """@brief Grid-safe batch transforms; callers validate all pins before accepting a batch."""
 from copy import deepcopy
-from .symbol import PIN_GRID_MM, layout_symbol, symbol_inputs
+from .symbol import PIN_GRID_MM, layout_symbol, symbol_inputs, symbol_pin_names_hidden
+
+
+def _point(row):
+    """The connection point of a free row as a hashable pair, mm rounded like the layout does."""
+    x, y = row['symbol_position']
+    return round(float(x), 4), round(float(y), 4)
 
 
 def transform_selection(rows, numbers, primary, operation, values=()):
     """@brief Return an atomic grid-aligned transform of selected pins.
 
-    @param rows Project pin rows; never modified (a deep copy is transformed).
+    @param rows Project pin rows in FREE form (every row carries
+        `symbol_position` and `symbol_angle`); never modified (a deep copy is
+        transformed).
     @param numbers Pin numbers (strings) of the selection.
     @param primary Pin number of the anchor pin; the first selected pin when
         it is not among the selection.
@@ -17,12 +25,19 @@ def transform_selection(rows, numbers, primary, operation, values=()):
     @return The transformed copy of `rows`, or the untouched copy when the
         selection is empty.
     @throws ValueError When the rotation is not a multiple of 90 degrees, a
-        distribution has fewer than three pins, or the operation is unknown.
+        distribution has fewer than three items, or the operation is unknown.
     @throws SymbolError When the result does not lay out (`layout_symbol`),
         so a batch is never accepted half-valid.
+    @note A pin stack (KLC S4.3: pins sharing one connection point) is ONE
+        item of every operation: selecting one of its pins transforms them
+        all, and a distribution counts and spaces the stack as a single
+        item. Its pins therefore stay on one point with one angle, whatever
+        the selection held; a part of a stack is never moved alone.
     """
     result = deepcopy(rows)
-    chosen = [r for r in result if str(r['pin']) in numbers]
+    picked = {_point(r) for r in result if str(r['pin']) in numbers}
+    # Every pin standing on the point of a selected pin: the whole stack.
+    chosen = [r for r in result if _point(r) in picked]
     if not chosen:
         return result
     anchor = next((r for r in chosen if str(r['pin']) == primary), chosen[0])
@@ -48,16 +63,25 @@ def transform_selection(rows, numbers, primary, operation, values=()):
         for row in chosen:
             row['symbol_position'][axis] = anchor['symbol_position'][axis]
     elif operation in ('distribute_x', 'distribute_y'):
-        if len(chosen) < 3:
+        # The items distributed are the connection points, not the rows:
+        # the pins of a stack share one and take the same new coordinate.
+        items: dict = {}
+        for row in chosen:
+            items.setdefault(_point(row), []).append(row)
+        if len(items) < 3:
             raise ValueError('At least three pins are required')
         axis = 0 if operation == 'distribute_x' else 1
-        chosen.sort(key=lambda r: r['symbol_position'][axis])
-        start, end = chosen[0]['symbol_position'][axis], chosen[-1]['symbol_position'][axis]
-        step = max(1, round((end - start) / PIN_GRID_MM / (len(chosen) - 1))) * PIN_GRID_MM
-        for index, row in enumerate(chosen):
-            row['symbol_position'][axis] = round(start + index * step, 4)
+        ordered = sorted(items.items(), key=lambda item: item[0][axis])
+        start, end = ordered[0][0][axis], ordered[-1][0][axis]
+        step = max(1, round((end - start) / PIN_GRID_MM / (len(ordered) - 1))) * PIN_GRID_MM
+        for index, (_at, members) in enumerate(ordered):
+            for row in members:
+                row['symbol_position'][axis] = round(start + index * step, 4)
     else:
         raise ValueError('Unknown transform')
     pins, body = symbol_inputs(result)
-    layout_symbol(pins, body)
+    # The same layout the editor and the writer compute: hidden pin names
+    # take no room in an automatic body, so a batch is judged on the body
+    # the symbol really gets (`symbol_pin_names_hidden`).
+    layout_symbol(pins, body, names_hidden=symbol_pin_names_hidden(result))
     return result

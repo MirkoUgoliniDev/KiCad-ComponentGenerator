@@ -39,8 +39,76 @@ if _bound is None or str(_TESTS_DIR) not in [str(Path(p).resolve()) for p in get
 from qt_fixtures import app, qapp, window  # noqa: E402,F401 - pytest fixtures
 
 
+#: Set on a test item whose setup, call or teardown report failed, so its
+#: databases are kept as evidence (review 2026-11-20, finding 8).
+_TEST_FAILED = pytest.StashKey[bool]()
+#: The test's own tmp folder, kept for `_remove_test_databases`: pytest
+#: clears `item.funcargs` once the teardown is over.
+_TEST_TMP_PATH = pytest.StashKey[Path]()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def mark_basetemp(tmp_path_factory):
+    """@brief Write the marker that tells tools/clean_test_temp.py this base temp is the suite's.
+
+    @param tmp_path_factory pytest's session temp factory.
+    @note Positive evidence (review 2026-11-20): only a marked folder is ever
+        deleted by the clean tool, never a folder of the same shape.
+    """
+    _clean_test_temp_tool().write_marker(tmp_path_factory.getbasetemp())
+
+
+def _remove_test_databases(item) -> list:
+    """Remove the databases of a finished test that passed; a failed one keeps them as evidence.
+
+    Rule of 2026-11-20: each test's own profile database (~5.7 MB, seeded
+    with the whole catalog) was the bulk of the 1.1 TB left in .venv. Run
+    after all three phases (from `pytest_runtest_protocol`), so a test that
+    fails in its teardown keeps them too. The walk never enters a link or
+    junction, so nothing outside the test's tmp folder is touched.
+    Returns the paths the system refused: a connection the test left open
+    (`with sqlite3.connect(...)` does not close it) holds the file on
+    Windows until the cyclic collector frees it. The caller then runs the
+    guarded post-test collection and retries them once (reviews 2026-11-20,
+    third and fourth rounds: never a bare gc.collect between tests).
+    Known gap, accepted: a test that passes but lets an exception escape
+    that is charged to the NEXT test's setup has already lost its databases.
+    """
+    tmp_path = item.stash.get(_TEST_TMP_PATH, None)
+    if tmp_path is None or item.stash.get(_TEST_FAILED, False):
+        return []
+    return [entry.path for entry in _clean_test_temp_tool().iter_files(tmp_path)
+            if ".sqlite3" in entry.name and not _unlink_quietly(entry.path)]
+
+
+def _unlink_quietly(path: str) -> bool:
+    """Delete `path` after clearing its read-only flag; return False when the system refused."""
+    try:
+        os.chmod(path, 0o600)
+        os.unlink(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item, call):
+    """@brief Mark the item when one of its phases failed (read by `_remove_test_databases`).
+
+    @param item The test item.
+    @param call The phase call information.
+    @return The phase report, unchanged.
+    """
+    report = yield
+    if report.failed:
+        item.stash[_TEST_FAILED] = True
+    return report
+
+
 @pytest.fixture(autouse=True)
-def isolated_profile_paths(monkeypatch, tmp_path):
+def isolated_profile_paths(monkeypatch, tmp_path, request):
     # photo_yolo imposta YOLO_OFFLINE con setdefault (anche nell'app): nei test
     # il valore torna quello di partenza alla fine di ogni test, invece di
     # restare per il resto della sessione (revisione 131).
@@ -56,6 +124,8 @@ def isolated_profile_paths(monkeypatch, tmp_path):
     # shipped database from `resource_path("data", ...)`. A test that needs
     # another folder sets the variable itself: its monkeypatch runs later.
     monkeypatch.setenv('KICADGEN_DATA_DIR', str(tmp_path / 'kicadgen-data'))
+    # Its databases are removed after the whole protocol (`_remove_test_databases`).
+    request.node.stash[_TEST_TMP_PATH] = tmp_path
 
 
 #: Funzioni che aprono una finestra e restano in attesa di un clic. In un test
@@ -392,6 +462,20 @@ def no_application_font_in_the_shared_session(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_leftover_input_state():
+    """@brief Every test starts with no mouse button and no keyboard modifier held by an earlier test.
+
+    Qt stamps a `QTest.mouseMove` with the last modifiers and buttons any
+    input event carried, process wide: a test ending on a Shift click made
+    the next test's first hover «free» (order-dependent failure diagnosed
+    by M10b, 2026-11-19; see `qt_fixtures.release_leftover_input`).
+    """
+    from qt_fixtures import release_leftover_input
+    release_leftover_input()
+    yield
+
+
+@pytest.fixture(autouse=True)
 def no_leftover_message_translator():
     """@brief Ogni test parte e finisce senza traduttore dei messaggi registrato.
 
@@ -674,11 +758,86 @@ def _fail_on_escaped(when: str) -> None:
             + "\n".join(escaped), pytrace=False)
 
 
+def _clean_test_temp_tool():
+    """Load tools/clean_test_temp.py by path (the tools folder is not a package)."""
+    import importlib.util
+    name = "_kicadgen_clean_test_temp"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            name, Path(__file__).resolve().parents[1] / "tools" / "clean_test_temp.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]
+
+
+def _runs_tests(config) -> bool:
+    """False for the modes that only list or explain (--collect-only, --help, --fixtures, --markers): they never take nor empty a slot."""
+    option = config.option
+    return not any(getattr(option, name, False) for name in
+                   ("collectonly", "help", "showfixtures", "show_fixtures_per_test", "markers", "version"))
+
+
 def pytest_configure(config):
-    """@brief Register markers and install the session-wide Qt/exception hooks.
+    """@brief Refuse a base temp outside the fixed slots, register markers, install the Qt/exception hooks.
 
     @param config pytest configuration.
+    @throws pytest.UsageError When ``--basetemp`` points inside the repository
+        but not to a slot of ``.venv/pytest-work`` (rule of 2026-11-20: a new
+        base temp per run had piled up 1.1 TB in ``.venv``).
     """
+    tool = _clean_test_temp_tool()
+    problem = tool.basetemp_problem(config.option.basetemp, parent=os.environ.get(tool.PARENT_BASETEMP_ENV))
+    if problem:
+        raise pytest.UsageError(problem)
+    if config.option.basetemp:
+        base = Path(os.path.abspath(str(config.option.basetemp)))
+        # pytest creates the base temp without its parents: on a fresh
+        # checkout (the CI runner) .venv/pytest-work does not exist yet.
+        try:
+            base.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            raise pytest.UsageError(f"cannot create {base.parent} for --basetemp: {error}") from None
+        if tool.slot_name(base) is not None and _runs_tests(config):
+            # One run per slot (review 2026-11-20, finding 1): pytest empties
+            # a reused base temp at start, so a second run in the same slot
+            # would delete the first one's files, and one file still open
+            # there made every test of the next run fail at setup with a
+            # misleading PermissionError. The slot is locked for the whole
+            # session and emptied here, with an error that says what to do.
+            # While tools/run_test_halves.py runs 'both', full-1 and full-2
+            # belong to its own halves only, recognised by the token it puts
+            # in their environment (review 2026-11-21, R6-L3).
+            both_problem = tool.both_run_problem(base, run_token=os.environ.get(tool.BOTH_RUN_ENV))
+            if both_problem:
+                raise pytest.UsageError(both_problem)
+            lock = tool.SlotLock(base)
+            try:
+                lock.acquire()
+            except tool.SlotBusy as busy:
+                # Never «use another slot»: the other slots belong to runs assigned to them
+                # (review 2026-11-21, H9-L4).
+                raise pytest.UsageError(f"{busy}; wait for that run to end, or give no --basetemp") from None
+            except tool.SlotError as error:
+                raise pytest.UsageError(str(error)) from None
+            emptying = tool.empty_slot(base)
+            if emptying.left:
+                lock.release()
+                if emptying.is_link:
+                    raise pytest.UsageError(
+                        f"{base} is a link or junction, never emptied through it; replace it with a real "
+                        "folder (to keep test files on another drive, give no --basetemp instead)")
+                if emptying.access_denied:
+                    raise pytest.UsageError(
+                        f"cannot empty {base}: access denied (e.g. {emptying.left[0]}); the slot was "
+                        "probably created by an elevated run or another user, so removing it needs "
+                        "administrator rights")
+                raise pytest.UsageError(
+                    f"cannot empty {base}: files still held open by another process (an orphan pytest, "
+                    f"kicad-cli or FreeCAD), e.g. {emptying.left[0]}; end that process and run again")
+            _HOOK_STATE["slot_lock"] = lock
+        # A child pytest started by a test may put its base temp below ours.
+        os.environ[tool.PARENT_BASETEMP_ENV] = str(base)
     config.addinivalue_line(
         "markers", "allow_network: the test may open non-loopback network connections")
     _HOOK_STATE["previous_excepthook"] = sys.excepthook
@@ -707,6 +866,11 @@ def pytest_unconfigure(config):
         from PyQt6.QtCore import qInstallMessageHandler
         qInstallMessageHandler(_HOOK_STATE["previous_qt_handler"])
         _HOOK_STATE["qt_handler_installed"] = False
+    # The slot lock taken in `pytest_configure` stays held in _HOOK_STATE
+    # until the process really exits, when the operating system releases it
+    # (also after a crash): the interpreter's shutdown still frees Qt/VTK and
+    # sqlite objects in the slot, and a run started meanwhile would find them
+    # held (review 2026-11-20, third round).
 
 
 def _release_graveyard() -> None:
@@ -840,6 +1004,38 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
         terminalreporter.section("Network access blocked (mock it or mark allow_network)")
         for test_id, attempt in _NETWORK_ATTEMPTS:
             terminalreporter.line(f"{test_id}: {attempt}")
+    # Rule of 2026-11-20: work folders outside the fixed slots must not exist.
+    tool = _clean_test_temp_tool()
+    try:
+        inventory = tool.inspect(tool.DEFAULT_VENV)
+    except (tool.NotAVirtualEnvironment, OSError):
+        return
+    # Told apart as the tool treats them (review 2026-11-21, H9-M1): marked folders
+    # are removed by `clean_test_temp.py --yes`, unmarked strays only by hand.
+    marked = [folder.name for folder in inventory.work] + [f"{tool.WORK_DIR_NAME}/{folder.name}"
+                                                          for folder in inventory.stray_work]
+    by_hand = [f"{tool.WORK_DIR_NAME}/{name}" for name in inventory.stray_other]
+    if marked or by_hand:
+        terminalreporter.section(f"{len(marked) + len(by_hand)} test work folders left in .venv "
+                                 "outside the fixed slots")
+    if marked:
+        terminalreporter.line(", ".join(marked[:20]) + (" ..." if len(marked) > 20 else ""))
+        terminalreporter.line("Marked by this suite: .venv/Scripts/python.exe tools/clean_test_temp.py lists "
+                              "them with their size, --yes removes them")
+    if by_hand:
+        terminalreporter.line(", ".join(by_hand[:20]) + (" ..." if len(by_hand) > 20 else ""))
+        terminalreporter.line("Without the suite's marker: never removed by the tool; check them and "
+                              "remove them by hand")
+    if inventory.suspects:
+        # Unmarked, so never deleted by the tool: made without this harness
+        # (an old worktree, another tool). Shown so they never pile up unseen.
+        terminalreporter.section(f"{len(inventory.suspects)} unmarked folders in .venv look like test runs")
+        terminalreporter.line(", ".join(inventory.suspects[:20]) + (" ..." if len(inventory.suspects) > 20 else ""))
+        terminalreporter.line("Not deleted automatically: check them and remove them by hand.")
+    if inventory.unreadable:
+        # One line, not a section: these need an administrator, not this tool (review 2026-11-20, finding 10).
+        terminalreporter.write_line(f"note: {len(inventory.unreadable)} folders in .venv cannot be read "
+                                    "(permissions); removing them needs administrator rights")
 
 
 def _describe_thread(thread) -> str:
@@ -1122,6 +1318,12 @@ def pytest_runtest_protocol(item, nextitem):
         # and pending objects are freed by `pytest_sessionfinish` instead.
         _POST_TEST_COLLECTION["requested"] = False
         raise
+    # All three phase reports are known here (review 2026-11-20, finding 3).
+    # A database held by a connection the test left open needs a collection:
+    # the guarded one below, never a bare gc.collect (fourth round).
+    refused_databases = _remove_test_databases(item)
+    if refused_databases:
+        _POST_TEST_COLLECTION["requested"] = True
     if _POST_TEST_COLLECTION["requested"]:
         try:
             _collect_after_test(item.nodeid)
@@ -1134,6 +1336,9 @@ def pytest_runtest_protocol(item, nextitem):
             # Last test of the run: no next setup will charge what the
             # collection let escape, so keep it for the session end.
             _SESSION_END_ESCAPES.extend(_take_escaped())
+    # The collection above freed the connections that held them.
+    for path in refused_databases:
+        _unlink_quietly(path)
     return result
 
 

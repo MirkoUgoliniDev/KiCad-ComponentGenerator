@@ -53,8 +53,11 @@ def _click(tab, qapp, x_mm, y_mm):
 def test_the_existing_toolbar_actions_keep_their_order(tab):
     """New actions may be inserted, the existing ones keep their relative order."""
     toolbar_buttons = [b for b, _text in tab._icon_buttons]
-    expected = [tab.table_toggle, tab.grid_check, tab.undo_button, tab.redo_button, tab.cancel_button,
-                tab.apply_button, tab.selection_button, tab.wire_button, tab.snap_button]
+    # CONTRACT CHANGED 2026-11-19 (item 6): the footprint bar's grouping order
+    # in every tab -- view (grid among it), undo/redo, the draft, then the
+    # tables -- so the pin-table toggle moved from first to after «Applica».
+    expected = [tab.grid_check, tab.undo_button, tab.redo_button, tab.cancel_button,
+                tab.apply_button, tab.table_toggle, tab.selection_button, tab.wire_button, tab.snap_button]
     positions = [toolbar_buttons.index(b) for b in expected]
     assert positions == sorted(positions)
 

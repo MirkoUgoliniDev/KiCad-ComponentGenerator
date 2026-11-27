@@ -93,7 +93,7 @@ def test_a_symbol_draft_keeps_a_description_change_unapplied_and_names_the_symbo
     assert window._metadata_not_applied()
     assert window.label_metadata_apply_state.text() == "Metadati modificati: non sono ancora nei file."
     reason = window._install_block_reason()
-    assert "«Simbolo elettrico»" in reason and "«Applica»" in reason
+    assert "«Simbolo»" in reason and "«Applica»" in reason
     assert not window.btn_export.isEnabled()
     # The log says why the symbol was not rewritten, not «footprint e simbolo in rigenerazione».
     assert not any("footprint e simbolo in rigenerazione" in line for line in logged)

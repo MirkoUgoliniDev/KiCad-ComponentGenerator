@@ -59,8 +59,11 @@ fallback) must run on the runner too.
 ## 4. Reproduce the runner locally before pushing
 
 ```
-QT_QPA_PLATFORM=offscreen .venv-build/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp=.venv/claude-test-ci tests/<file>.py
+QT_QPA_PLATFORM=offscreen .venv-build/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp=.venv/pytest-work/focused tests/<file>.py
 ```
+
+(`focused` is the coordinator's slot; an agent uses the `agent-<N>` its
+brief assigns, or no `--basetemp`; `.claude/rules/tests.md`.)
 
 To simulate the missing programs, use the test's own monkeypatches
 (`installed_programs._uninstall_entries`, `shutil.which`,

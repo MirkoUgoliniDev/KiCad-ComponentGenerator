@@ -11564,7 +11564,7 @@ def _note_pinout_name_problems(data: dict, progress=None) -> None:
     if not problems:
         return
     line = tx("Pinout da rivedere: {summary}. Nomi lasciati come li ha dati l'analisi: nella scheda "
-              "«Simbolo elettrico» lascia nel nome solo il segnale come è stampato.",
+              "«Simbolo» lascia nel nome solo il segnale come è stampato.",
               summary=_pinout_name_summary(problems))
     data["notes"] = (str(data.get("notes") or "") + "\n" + line).strip()
     if progress:
@@ -15970,6 +15970,16 @@ _GEOMETRY_READ_KEYS = ("name", "family", "body_length_mm", "body_width_mm", "bod
 #: `side`) or the program consumes as text (`hole_callout`). Never geometry.
 _PAD_TEXT_KEYS = ("name", "side", "hole_callout")
 
+#: Keys that `package_from_mapping` reads, at pad AND geometry level, as the
+#: USER's declaration only (`core.footprint.LocalOverrides`: solder mask,
+#: paste, clearance): an answer never delivers them, whatever their shape,
+#: so a stray `"overrides": "none"` cannot refuse a paid geometry and no
+#: model can set a margin (`_pads_with_the_fields_read`). The geometry's
+#: `terminal_dimensions` is dropped the same way until the extraction schema
+#: delivers it: a stray scalar there made `package_from_mapping` refuse the
+#: whole paid geometry (review 2026-11-19, M3); a saved project keeps it.
+_USER_ONLY_KEYS = ("overrides", "terminal_dimensions", "exposed_pads")
+
 #: Largest length, mm, a terminal section may have: KiCad's own coordinate
 #: range (`core.footprint.KICAD_COORD_LIMIT_MM`, the bound the footprint
 #: applies to every pad). Not a threshold on parts: a lead wider than what
@@ -16036,7 +16046,10 @@ def _pads_with_the_fields_read(package_geometry, notes: list):
       can store (text, boolean, finite number): a list, an object or a
       non-finite number there is dropped.
     The same holds for the fields of the geometry itself that are not read
-    by `package_from_mapping`. ONE note names what was dropped or rewritten.
+    by `package_from_mapping`. The keys of `_USER_ONLY_KEYS` are dropped at
+    both levels whatever they hold: `package_from_mapping` would read them as
+    the user's local overrides. ONE note names what was dropped or rewritten
+    (a null user-only key carries nothing and is dropped without a note).
 
     @param package_geometry The explicit geometry (already through
         `_reject_malformed_pad_sizes`), or None.
@@ -16049,7 +16062,11 @@ def _pads_with_the_fields_read(package_geometry, notes: list):
     changed: list = []
     for key in [key for key in geometry if key not in _GEOMETRY_READ_KEYS]:
         value = geometry[key]
-        if isinstance(value, (list, tuple, dict)) or not _json_safe(value):
+        if key in _USER_ONLY_KEYS:
+            del geometry[key]
+            if value is not None:
+                changed.append(str(key))
+        elif isinstance(value, (list, tuple, dict)) or not _json_safe(value):
             del geometry[key]
             changed.append(str(key))
     pins = []
@@ -16059,7 +16076,10 @@ def _pads_with_the_fields_read(package_geometry, notes: list):
             continue
         clean = {}
         for key, value in pin.items():
-            if (key in _PAD_READ_SCALAR_KEYS or key in _PAD_OBJECT_KEYS
+            if key in _USER_ONLY_KEYS:
+                if value is not None:
+                    changed.append(str(key))
+            elif (key in _PAD_READ_SCALAR_KEYS or key in _PAD_OBJECT_KEYS
                     or key in ("_hole_rounding_mm", "_lead_rounding_mm")):
                 clean[key] = value
             elif key in _PAD_TEXT_KEYS:

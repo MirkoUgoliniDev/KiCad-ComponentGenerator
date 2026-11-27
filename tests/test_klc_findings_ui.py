@@ -201,7 +201,7 @@ def test_a_remedy_says_where_to_act():
     hints = klc_checks.FIX_HINTS
     assert "«Descrizione»" in hints['description_empty'] and "«Metadati del componente»" in hints['description_empty']
     assert "«Datasheet (URL o file)»" in hints['datasheet_empty']
-    assert "«Simbolo elettrico»" in hints['pin_grid']
+    assert "«Simbolo»" in hints['pin_grid']
     assert "«Applica ai file»" in hints['footprint_courtyard']
     assert "«Rinomina progetto...»" in hints['footprint_name_illegal']
 
@@ -222,7 +222,7 @@ def test_the_symbol_remedies_name_commands_that_rewrite_the_symbol_file():
         assert "«Applica ai file» in «Metadati del componente»" in hints[code], code
     for code in ('pin_position', 'pin_grid', 'pin_length', 'pin_text_size', 'pin_duplicate',
                  'pin_overlap', 'pin_number_spaces', 'pin_name_spaces'):
-        assert "«Simbolo elettrico»" in hints[code] and "premi Applica" in hints[code], code
+        assert "«Simbolo»" in hints[code] and "premi Applica" in hints[code], code
         # Negative: an edit in the Symbol tab is not sent to the metadata command.
         assert "Applica ai file" not in hints[code], code
     # The old wordings left the catalogue with their sources.

@@ -232,7 +232,13 @@ contradicts the measure; point 150, `FIX` only: profile field «Modello lettura 
 checkbox, one review window in two stages with the detector's reading kept beside the AI's,
 three-section «Parametri» modal, phantom sides excluded by the photo, pulsing running mark,
 unread row spacing ignored, pad width at the pitch downgraded, lands measured on the photo)
-is 16476 passed,
+is 19663 passed,
+14 skipped and 19 subtests (2026-11-27, branch `FOOTPRINT-ADVANCE`, NOT merged into `main`, halves 11885/10/19 and 7778/4, no red, run on frozen code:
+the «professional tool» items of the 2026-11-18 brainstorm for the Footprint, Symbol and STEP model tabs with their adversarial fix rounds of
+2026-11-19..22 (IPC-7351 lands, exposed pads, pad numbering, pin-pad table, cross probe, edit history, vendor STEP models, library comparison,
+fabrication profiles, local overrides), fixed test work folders under `.venv/pytest-work`, main tabs renamed and reordered (Symbol before
+Footprint), finished card redesigned inside a scroll area, «Rapporto di verifica…» (JSON, HTML, PDF) with its progress card, README texts and
+screenshots; see HANDOFF.md «27/11»); before that, 16476 passed,
 13 skipped and 19 subtests (2026-11-18, branch `FOOTPRINT-ADVANCE` commit `43b67f8` merged into `main` as `a3b91e6`, halves 9886/9/19 and 6590/4, no red, after release v1.0.10:
 queued items closed -- KiCad's kicad_common.json read for the 3D and footprint libraries, review outcome told by the
 service (unreviewed weak proposals left out, truthful paid-request log), detector pre-flight off the GUI thread,
@@ -461,13 +467,31 @@ commit `692ca95` on `main`; the latest merge of `ADVANCED` into `main` is record
 Eseguire la suite dalla radice del repository:
 
 ```powershell
-.venv/Scripts/python.exe tools/run_test_halves.py both -- --basetemp=.venv/claude-test-run
+.venv/Scripts/python.exe tools/run_test_halves.py both
 ```
+
+(the splitter uses the fixed slots `.venv/pytest-work/full-1` and `full-2` by itself).
 
 (two separate processes: a single-process run can die with a native Qt/VTK
 fail-fast, HANDOFF point 113; see the `run-test-suite` skill).
 
-Usare una directory temporanea dedicata libera per ogni esecuzione. Non leggere
+**Cartelle di lavoro dei test — regola dell'utente, vincolante (2026-11-20,
+«scolpiscila nella pietra»).** Un `--basetemp` nuovo per ogni corsa aveva
+accumulato 1,1 TB in `.venv` (circa 4.900 cartelle). Dentro il repository la
+basetemp sta SOLO in `.venv/pytest-work/<posto>`, con posto `full-1`/`full-2`
+(le due meta' di `tools/run_test_halves.py`, da solo), `focused` (corse
+mirate del coordinatore) o `agent-1`..`agent-8` (uno diverso per ogni agente
+che lancia test in parallelo, assegnato nel brief); senza posto assegnato,
+nessun `--basetemp` (cartella predefinita di pytest, che tiene le ultime 3).
+`tests/conftest.py` rifiuta ogni altra basetemp nel repository, blocca il
+posto per tutta la corsa, cancella i database di ogni test SUPERATO (un test
+fallito li tiene come prova), marca ogni basetemp con un file e avvisa a fine
+corsa delle cartelle fuori posto; `tools/clean_test_temp.py` le elenca e, con
+`--yes`, cancella solo le cartelle marcate (in cima a `.venv` e le voci di
+`pytest-work` che non sono posti); quelle senza marcatore vanno tolte a mano.
+Un posto occupato si aspetta, mai si prende quello di un altro agente.
+Mai inventare un nome nuovo di basetemp. Dettagli: `.claude/rules/tests.md`.
+Non leggere
 o pubblicare segreti di `.env`; non committare cache, foto private o artefatti
 generati. Le inferenze nuove possono avere costi: distinguere sempre replay
 offline da chiamate reali. Preservare modifiche utente e correggere difetti

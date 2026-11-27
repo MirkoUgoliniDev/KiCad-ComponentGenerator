@@ -293,21 +293,33 @@ def test_a_layer_change_from_the_panel_moves_the_drawing(shown):
 
 # ── Pads, empty selection ──────────────────────────────────────────────
 
-def test_selected_pads_are_shown_read_only(shown):
+#: Fields of selected package pads after the number, in panel order (item 9, 2026-11-19).
+PAD_FIELDS = ["x", "y", "pad_type", "shape", "size_x", "size_y", "rotation", "solder_mask_margin_mm",
+              "solder_paste_margin_mm", "solder_paste_margin_ratio", "clearance_mm"]
+
+
+def test_selected_pads_are_shown_editable(shown):
+    """CONTRACT CHANGED (2026-11-19, footprint editor item 9): the pad fields were read-only
+    (number, X, Y, size); they are editable now, one pad or several, «(vari)» where they differ.
+    The editing itself is in tests/test_footprint_pad_commands.py."""
     window = shown
     window.package_geometry = PackageGeometry(
         family="soic", body_length_mm=15, body_width_mm=10,
         pins=[PinSpec("1", -3.0, -2.0, 1.2, .6), PinSpec("2", 3.0, -2.0, 1.2, .6)])
     window._draw_preview()
     window._select_footprint_pad(1)
-    assert panel(window).field_keys() == ["number", "x", "y", "size"]
-    assert all(isinstance(panel(window).field_widget(k), QLabel) for k in panel(window).field_keys())
-    assert panel(window).field_widget("number").text() == "2"
+    assert panel(window).field_keys() == ["number"] + PAD_FIELDS
+    assert not any(isinstance(panel(window).field_widget(k), QLabel) for k in panel(window).field_keys())
+    assert panel(window).shown_value("number") == "2"
     assert panel(window).shown_value("x") == pytest.approx(3.0)
-    assert panel(window).field_widget("size").text() == "1.2 × 0.6 mm"
+    assert panel(window).shown_value("size_x") == pytest.approx(1.2)
+    assert panel(window).shown_value("size_y") == pytest.approx(0.6)
+    assert panel(window).shown_value("solder_mask_margin_mm") == "", "no override: inherited"
     window._select_footprint_pad(0, additive=True)
-    assert panel(window).field_keys() == ["numbers"]
+    assert panel(window).field_keys() == ["numbers"] + PAD_FIELDS
     assert panel(window).field_widget("numbers").text() == "1, 2"
+    assert panel(window).shown_value("x") is None, "the two pads differ: «(vari)»"
+    assert panel(window).shown_value("size_x") == pytest.approx(1.2), "shared value"
 
 
 def test_no_selection_shows_the_placeholder(shown):

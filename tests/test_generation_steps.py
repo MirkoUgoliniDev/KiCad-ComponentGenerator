@@ -66,7 +66,8 @@ def test_each_phase_moves_the_step_row(window):  # noqa: F811
     overlay = window.analysis_overlay
     overlay.start("Generazione footprint e modello STEP")
     window._show_generation_steps(object(), body=object())
-    assert "1 · Footprint 2D (KiCadGen)" in overlay.steps_plain_text()
+    # CONTRACT CHANGED 2026-11-27 (user: «è orrendo»): the steps are no longer numbered.
+    assert "○ Footprint 2D (KiCadGen)" in overlay.steps_plain_text()
     window._on_phase("footprint", "scrittura del file .kicad_mod", 0, 0)
     assert overlay._step_current == 0
     window._on_phase("consolidated", "4 trovati ? 2 da verificare", 6, 6)
@@ -77,7 +78,8 @@ def test_each_phase_moves_the_step_row(window):  # noqa: F811
     window._on_phase("freecad", "costruzione del solido 3D", 1, 4)
     assert overlay._step_current == 3
     assert "4 trovati ? 2 da verificare" in overlay.steps_plain_text()
-    assert "\u2713 1" in overlay.steps_plain_text() and "\u2713 2" in overlay.steps_plain_text()
+    assert ("✓ Footprint 2D (KiCadGen)" in overlay.steps_plain_text()
+            and "✓ Confronto con i consolidati" in overlay.steps_plain_text())
     overlay.stop()
 
 
@@ -89,7 +91,7 @@ def test_without_freecad_steps_two_and_three_say_why(window):  # noqa: F811
     window._show_generation_steps(object(), body=None)
     text = overlay.steps_plain_text()
     assert text.count("FreeCAD non installato") == 3
-    assert "1 · Footprint 2D (KiCadGen)" in text
+    assert "○ Footprint 2D (KiCadGen)" in text
     overlay.stop()
 
 
@@ -115,7 +117,8 @@ def test_a_finished_job_keeps_the_card_until_chiudi(window):  # noqa: F811
     window._hold_completed_overlay("Completato: modello STEP rigenerato.")
     assert overlay.is_holding_completed()
     text = overlay.steps_plain_text()
-    assert "✓ 1" in text and "✓ 2" in text, "anche il passo FreeCAD e' spuntato"
+    assert ("✓ Modelli STEP dalla libreria KiCad" in text and "✓ Solido 3D con FreeCAD" in text), \
+        "anche il passo FreeCAD e' spuntato"
     assert not overlay.is_abortable() and not overlay.timer.isActive()
     assert "Completato" in overlay.status.text()
     overlay.close_button.click()
@@ -143,7 +146,9 @@ def test_the_steps_are_listed_one_under_the_other(window):  # noqa: F811
     overlay.set_current_step(1)
     lines = [line for line in overlay.steps_plain_text().splitlines() if line.strip()]
     assert len(lines) == 3
-    assert lines[0].startswith("✓ 1") and lines[1].startswith("● 2") and lines[2].startswith("○ 3")
+    # CONTRACT CHANGED 2026-11-27 (user: «è orrendo»): the steps are no longer numbered: mark and name only.
+    assert lines == ["✓ Footprint 2D (KiCadGen)", "● Modelli STEP dalla libreria KiCad",
+                     "○ Solido 3D con FreeCAD"]
     assert "›" not in overlay.steps_plain_text()
     assert overlay.steps.minimumHeight() >= 3 * overlay.steps.fontMetrics().lineSpacing()
     overlay.stop()

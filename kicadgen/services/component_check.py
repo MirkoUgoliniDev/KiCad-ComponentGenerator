@@ -743,9 +743,14 @@ DRC_EDGE_TYPES = frozenset({'copper_edge_clearance', 'silk_edge_clearance', 'inv
 #: when it named the same pad pair: shown once, by the program's own rule.
 DRC_OVERLAP_TYPES = frozenset({'clearance', 'shorting_items', 'solder_mask_bridge'})
 #: ERC types of a symbol placed alone on the preview sheet: its pins are not
-#: connected (counted in the OK row) and its power inputs have no driver
-#: (said in the manual row: the user's schematic must drive them).
-ERC_PREVIEW_ARTEFACTS = frozenset({'pin_not_connected', 'power_pin_not_driven'})
+#: connected (counted in the OK row), its power inputs have no driver (said
+#: in the manual row: the user's schematic must drive them) and its inputs
+#: have no driver (`pin_not_driven`, «Input pin not driven by any Output
+#: pins»): the sheet holds no other symbol, so no output can drive any of its
+#: inputs by construction; whether one does is a property of the user's
+#: schematic, judged by the ERC run there. Matched on the violation TYPE,
+#: never on KiCad's description (in KiCad's interface language).
+ERC_PREVIEW_ARTEFACTS = frozenset({'pin_not_connected', 'power_pin_not_driven', 'pin_not_driven'})
 
 #: Italian sentence of the violation types the user meets on a footprint or a
 #: symbol. Any other type is shown with KiCad's own description, which is in
@@ -840,14 +845,33 @@ def tx(source, /, **values):
     return LocalizedStr(_messages.tx(source, **values), ('tx', source, tuple(values.items())))
 
 
+#: Separators whose spacing follows the language's typography (review
+#: RK3-F9): «; » is written through the catalog, so French reads « ; »
+#: (a space before the semicolon) and the other languages «; ».
+_TYPOGRAPHIC_SEPARATORS = frozenset({'; '})
+
+
+def _separator_text(separator):
+    """The separator as the current language writes it: «; » through the catalog (`_TYPOGRAPHIC_SEPARATORS`), any other as given."""
+    if separator in _TYPOGRAPHIC_SEPARATORS:
+        return _messages.tx('; ')
+    return separator
+
+
 def _join(separator, items):
     """``separator.join(items)`` that keeps the recipes of translated items.
 
-    A plain str when no item carries a recipe (pin numbers, file names).
+    A plain str when no item carries a recipe (pin numbers, file names)
+    and the separator does not depend on the language. A separator of
+    `_TYPOGRAPHIC_SEPARATORS` is written in the current language's
+    typography (review RK3-F9: French « ; ») and keeps a recipe, so a
+    language switch writes it again; the recipe stores the source
+    separator.
     """
     items = tuple(items)
-    text = separator.join(items)
-    if any(isinstance(item, LocalizedStr) and item.spec is not None for item in items):
+    text = _separator_text(separator).join(items)
+    if separator in _TYPOGRAPHIC_SEPARATORS or any(
+            isinstance(item, LocalizedStr) and item.spec is not None for item in items):
         return LocalizedStr(text, ('join', separator, items))
     return text
 
@@ -1126,7 +1150,7 @@ def document_checks(document, rows, pad_ids):
                                  remedy, None, code, tuple(pins)))
 
     renumber = tx('Rispondi alla domanda sulla numerazione dei lati, oppure correggi i numeri dei pin '
-                  'nella scheda «Simbolo elettrico» confrontandoli con il pinout del documento.')
+                  'nella scheda «Simbolo» confrontandoli con il pinout del documento.')
     # pinout_coherence.FINDING_COUNT_UNUSABLE (review 2026-11-16): the sides
     # declare more contacts than `count_unusable` accepts (or an infinite
     # count), so the side/pinout comparison was NOT made. Blocking like the
@@ -1240,7 +1264,7 @@ def document_checks(document, rows, pad_ids):
         contradiction(tx('Nomi dei pin'),
                       tx('Pin del simbolo senza nome che il documento nomina: {pins}.',
                          pins=pin_ranges(unnamed)),
-                      tx('Nella scheda «Simbolo elettrico» dai ai pin indicati il nome del pinout del '
+                      tx('Nella scheda «Simbolo» dai ai pin indicati il nome del pinout del '
                          'documento, poi Applica.'),
                       'document_unnamed', unnamed)
     # A name that reads as a remark of the model instead of the printed
@@ -1258,7 +1282,7 @@ def document_checks(document, rows, pad_ids):
             tx('Nomi dei pin che sembrano commenti e non il solo nome del segnale stampato: '
                '{pairs}.', pairs=pairs),
             'document', IMPORTANCE_BEFORE_PRODUCTION,
-            tx('Nella scheda «Simbolo elettrico» lascia nel nome solo il segnale come è stampato '
+            tx('Nella scheda «Simbolo» lascia nel nome solo il segnale come è stampato '
                'sul documento (le note vanno altrove), poi Applica. La regola che li riconosce è '
                'approssimata.'),
             None, 'document_name_remark', tuple(pin for pin, _n in remarked)))
@@ -1272,8 +1296,8 @@ def document_checks(document, rows, pad_ids):
             tx('Nomi scritti a mano diversi dal documento (pin «simbolo» / «documento»): {pairs}.',
                pairs=pairs),
             'document', IMPORTANCE_BEFORE_PRODUCTION,
-            tx('Confronta i nomi indicati con il pinout del documento nella scheda «Simbolo '
-               'elettrico»: li hai scritti a mano e restano come li hai scritti.'),
+            tx('Confronta i nomi indicati con il pinout del documento nella scheda «Simbolo»: '
+               'li hai scritti a mano e restano come li hai scritti.'),
             None, 'document_user_name', tuple(pin for pin, _n, _d in typed)))
     if document.get('open_question'):
         results.append(Check(
@@ -1951,7 +1975,7 @@ def _violation_checks(groups, title, pins_template, remedy, code_prefix):
     return results
 
 
-def drc_checks(data, pads, overlap_pairs=(), outline_uuids=()):
+def drc_checks(data, pads, overlap_pairs=(), outline_uuids=(), via_numbers=frozenset()):
     """@brief The rows of a `kicad-cli pcb drc` JSON report of the preview board.
 
     @param data The parsed JSON (its `violations` list).
@@ -1962,6 +1986,9 @@ def drc_checks(data, pads, overlap_pairs=(), outline_uuids=()):
     @param outline_uuids Uuids of the preview's own board outline: an edge
         violation is a preview artefact only when it names that outline; an
         Edge.Cuts drawing of the footprint itself stays visible.
+    @param via_numbers Numbers of the exposed pads whose declared treatment
+        has thermal vias: a hole finding naming only those vias gets the
+        remedy of «Pad esposto…» (`_declared_via_hole_kinds`).
     @return One row per (type, class) after the preview artefacts
         (`DRC_PREVIEW_ARTEFACTS`, `DRC_EDGE_TYPES`) and the duplicates are
         dropped, or one OK when nothing is left.
@@ -1991,9 +2018,86 @@ def drc_checks(data, pads, overlap_pairs=(), outline_uuids=()):
     results = _violation_checks(
         groups, title, '{what}: pad {pins}.',
         tx('Guarda il punto con «Mostra in KiCad», poi correggi il footprint nella scheda '
-           'Anteprima footprint e ripeti la verifica.'), 'drc')
+           'Footprint e ripeti la verifica.'), 'drc')
+    # A hole finding on the DECLARED thermal vias of an exposed pad: their
+    # drill and diameter live in «Pad esposto…», not in the pad dialog of
+    # that SMD pad (real run 2026-11-22, D3: the general remedy sent the user
+    # to a pad whose dialog has no drill field). Decided by the declared
+    # treatment, never by geometry alone: a hybrid SMD+THT terminal (a land
+    # with a real pin hole, e.g. an imported library part) has the same shape
+    # and its hole is edited in the pad dialog (review of D3, 2026-11-22).
+    via_kinds = _declared_via_hole_kinds(data, pads, via_numbers)
+    results = [_replace_fields(row, remedy=tx(
+        'Guarda il punto con «Mostra in KiCad»: i fori segnalati sono le via termiche di un pad '
+        'esposto. Foro e diametro delle via si cambiano con clic destro sul pad, «Pad esposto…», '
+        'nella scheda Footprint; poi ripeti la verifica.'))
+               if row.code in {f'drc_{kind}' for kind in via_kinds} else row
+               for row in results]
     return results or [Check('OK', title, tx('Nessuna violazione del footprint con le regole '
                                               'predefinite di KiCad.'), code='drc')]
+
+
+#: DRC types whose subject is a drilled hole: a finding of these on the
+#: declared thermal vias of an exposed pad is remedied in «Pad esposto…» (D3).
+DRC_HOLE_TYPES = frozenset({'drill_out_of_range', 'annular_width', 'hole_to_hole', 'hole_clearance',
+                            'holes_co_located'})
+
+
+def _declared_via_indices(pads, via_numbers):
+    """The INDICES of the pads that are declared thermal vias of an exposed pad.
+
+    A pad is one when its number has a declared via treatment
+    (`via_numbers`), it is a plated hole, and its centre lies on the copper
+    of an SMD pad of that number: the declaration decides, the geometry only
+    cross-checks it (a plated pin of the same number standing apart is not
+    a via). A land read through its anchor only (custom shape) or with the
+    default corner ratio (`_file_copper_pads` gives none) can only fail the
+    cross-check, which leaves the general remedy: fail-safe, never a wrong
+    «Pad esposto…».
+
+    @param pads The namespaces of `preview_board_pads`.
+    @param via_numbers Numbers of the exposed pads whose treatment declares vias.
+    @return The set of pad indices.
+    """
+    if not via_numbers:
+        return set()
+    from .footprint_checks import _point_copper_distance, pad_copper
+    lands = {}
+    for pad in pads:
+        if pad.pad_type == 'smd' and pad.number in via_numbers and _has_copper(pad):
+            lands.setdefault(pad.number, []).append(pad_copper(pad))
+    return {pad.index for pad in pads
+            if pad.pad_type == 'thru_hole' and pad.number in via_numbers
+            and any(_point_copper_distance((float(pad.at[0]), float(pad.at[1])), copper) <= 1e-9
+                    for copper in lands.get(pad.number, ()))}
+
+
+def _declared_via_hole_kinds(data, pads, via_numbers):
+    """The DRC hole types whose EVERY violation names declared thermal vias only.
+
+    Judged on the pad INSTANCES each violation names, not on the number
+    labels of the row: a `hole_to_hole` between a via and an unnumbered
+    mounting hole names the mounting hole too (it may be the one to move),
+    so that type keeps the general remedy. An item that resolves to no pad
+    counts as «not a via».
+
+    @param data The parsed DRC JSON.
+    @param pads The namespaces of `preview_board_pads`.
+    @param via_numbers Numbers of the exposed pads whose treatment declares vias.
+    @return The set of DRC types.
+    """
+    vias = _declared_via_indices(pads, via_numbers)
+    if not vias:
+        return set()
+    verdict = {}
+    for violation in (data or {}).get('violations') or ():
+        if not isinstance(violation, dict) or violation.get('type') not in DRC_HOLE_TYPES:
+            continue
+        found = [_item_pad(item, pads) for item in violation.get('items') or () if isinstance(item, dict)]
+        only_vias = bool(found) and all(pad is not None and pad.index in vias for pad in found)
+        kind = violation['type']
+        verdict[kind] = verdict.get(kind, True) and only_vias
+    return {kind for kind, only_vias in verdict.items() if only_vias}
 
 
 def erc_checks(data, pin_uuids):
@@ -2551,7 +2655,7 @@ def library_checks(name, footprint_text, installs, step_path=None, model_offset=
                 name=name, path=symbol_library),
                 'technical', IMPORTANCE_BEFORE_PRODUCTION,
                 tx('Usa «Riesporta il simbolo» per riscrivere il .kicad_sym del componente dal simbolo '
-                   'applicato (correggilo prima nella scheda «Simbolo elettrico» se serve), poi '
+                   'applicato (correggilo prima nella scheda «Simbolo» se serve), poi '
                    'reinstalla dalla scheda KiCad.'),
                 ACTION_REEXPORT_SYMBOL, 'kicad_library'))
         elif symbol_state == 'unreadable':
@@ -2742,12 +2846,2008 @@ def estimated_pad_checks(findings, pad_numbers=None):
     return results
 
 
+def _mm_text(value, signed=False):
+    """A length in mm with KiCad's file resolution (six decimals), trailing zeros dropped; «0» for zero."""
+    text = (f'{value:+.6f}' if signed else f'{value:.6f}').rstrip('0').rstrip('.')
+    return '0' if text in ('', '+0', '-0', '0') else text
+
+
+def _pair_text(pair):
+    """«w×h» of a (w, h) pair in mm, one value when both are equal, «—» for None."""
+    if pair is None:
+        return '—'
+    first, second = (_mm_text(value) for value in pair)
+    return first if first == second else f'{first}×{second}'
+
+
+def _box_text(box):
+    """«(x0; y0)–(x1; y1)» of a bounding box in mm, «—» for None."""
+    if box is None:
+        return '—'
+    x0, y0, x1, y1 = (_mm_text(value) for value in box)
+    return f'({x0}; {y0})–({x1}; {y1})'
+
+
+#: The catalog key of the blank-number label (`_compared_pad_label`); a
+#: label built on it carries its own noun («pad senza numero», unnumbered
+#: pad), see `_label_names_itself`.
+_BLANK_PAD_LABEL = 'pad senza numero'
+
+#: Label templates whose leading placeholder holds the label they qualify:
+#: a label built on one of them names itself when that inner label does.
+_QUALIFYING_LABEL_TEMPLATES = {'{pad} in ({x}; {y})': 'pad'}
+
+
+def _compared_pad_label(number):
+    """A pad number as shown in the comparison row; «pad senza numero» for a blank one."""
+    # The literal (equal to `_BLANK_PAD_LABEL`) stays in the call so the
+    # catalog scan of `tests/test_i18n.py` sees the string.
+    return str(number) if str(number) else tx('pad senza numero')
+
+
+def _label_names_itself(label):
+    """Whether a comparison-row pad label already starts with its own noun (review O3-F4).
+
+    A blank-number label reads «pad senza numero …» (unnumbered pad), so a
+    template that puts «pad» before the labels would double the word
+    («pad pad senza numero»). The decision reads the label's RECIPE
+    (`LocalizedStr.spec`), not its text, so it holds in every language and
+    a pad whose number merely looks like the label is not mistaken for one:
+    the label is the blank-number message itself, or a position added to
+    it (`_positioned_labels`), or a join/concatenation whose FIRST part
+    names itself («pad senza numero→4», `_renumbered_comparison_lines`).
+    @param label A label of `_compared_pad_label`, `_positioned_labels` or
+        a «generated→library» join; any str.
+    @return True when the label's text begins with its own noun.
+    """
+    spec = label.spec if isinstance(label, LocalizedStr) else None
+    if not spec:
+        return False
+    kind = spec[0]
+    if kind == 'tx':
+        if spec[1] == _BLANK_PAD_LABEL:
+            return True
+        inner = _QUALIFYING_LABEL_TEMPLATES.get(spec[1])
+        return inner is not None and _label_names_itself(dict(spec[2]).get(inner))
+    if kind == 'join':
+        return bool(spec[2]) and _label_names_itself(spec[2][0])
+    if kind == 'concat':
+        return bool(spec[1]) and _label_names_itself(spec[1][0])
+    return False
+
+
+def _repeated_numbers(pads):
+    """The pad numbers (text, blank included) that more than one pad of a footprint carries (review RK3-F4)."""
+    counts = {}
+    for pad in pads:
+        counts[str(pad.number)] = counts.get(str(pad.number), 0) + 1
+    return frozenset(number for number, count in counts.items() if count > 1)
+
+
+def _positioned_labels(entries, repeated=None):
+    """The comparison row's pad labels, with the pad's position added to every label that is not unique (review LIB4-F4).
+
+    `entries` are (label, (x, y) mm or None) or (label, (x, y) mm or None,
+    pad number) in the row's order. Pads that share a number (an exposed
+    pad with its thermal vias, tiled paste) would otherwise read alike, so
+    two swapped pads could not be told apart: such a label gets «<label>
+    in (x; y)», the position in the GENERATED footprint's frame (the
+    caller brings a library pad there first, `library_compare.to_generated_frame`).
+    A missing position (an older caller) leaves the label bare.
+    `repeated` is the set of numbers more than one pad of the WHOLE
+    footprint carries (`_repeated_numbers`): an entry is positioned when
+    its number (its label without one) is in it. CONTRACT CHANGED
+    2026-11-21 (review RK3-F4): before, labels were counted within the
+    list alone, so a number repeated across a matched and an unmatched pad
+    stayed bare in both lists; None keeps that per-list count. Two pads of
+    one number at the same position still read alike; the lists that show
+    labels remove such repeats (`_unique_labels`).
+    """
+    entries = [tuple(entry) for entry in entries]
+    if repeated is None:
+        counts = {}
+        for entry in entries:
+            counts[str(entry[0])] = counts.get(str(entry[0]), 0) + 1
+        repeated = frozenset(label for label, count in counts.items() if count > 1)
+        entries = [(entry[0], entry[1], entry[0]) for entry in entries]
+    labels = []
+    for entry in entries:
+        label, position = entry[0], entry[1]
+        key = str(entry[2]) if len(entry) > 2 else str(label)
+        if key in repeated and position is not None:
+            labels.append(tx('{pad} in ({x}; {y})', pad=label, x=_mm_text(position[0]),
+                             y=_mm_text(position[1])))
+        else:
+            labels.append(label)
+    return labels
+
+
+def _unique_labels(labels):
+    """The labels in their order with repeats removed (review LIB4-F2: «pad 2, 2» named one number twice)."""
+    return list(dict.fromkeys(labels))
+
+
+def _fabrication_property_label(token):
+    """The visible name of one KiCad pad fabrication property token, its own token when unknown (review LIB4-F1).
+
+    The tokens are those of KiCad's pad «Fabrication property» field
+    (``pad_prop_*`` in the file); a token a later KiCad adds and this table
+    does not know is shown as written, never hidden.
+    """
+    labels = {'pad_prop_bga': lambda: tx('BGA'),
+              'pad_prop_fiducial_glob': lambda: tx('fiducial globale'),
+              'pad_prop_fiducial_loc': lambda: tx('fiducial locale'),
+              'pad_prop_testpoint': lambda: tx('punto di test'),
+              'pad_prop_heatsink': lambda: tx('dissipatore'),
+              'pad_prop_castellated': lambda: tx('castellato'),
+              'pad_prop_mechanical': lambda: tx('meccanico'),
+              'pad_prop_pressfit': lambda: tx('press-fit')}
+    token = str(token)
+    return labels[token]() if token in labels else token
+
+
+def _pad_difference_texts(pad):
+    """The translated texts of what differs in one `library_compare.PadDelta`, in its declared order."""
+    def versus(aspect, generated, reference):
+        """«<aspect> <generated> instead of <reference>», one template for every aspect."""
+        return tx('{aspect} {generated} invece di {reference}', aspect=aspect,
+                  generated=generated, reference=reference)
+
+    texts = []
+    for name in pad.differences:
+        if name == 'centre':
+            texts.append(tx('centro spostato di ({dx}; {dy})', dx=_mm_text(pad.centre[0], True),
+                            dy=_mm_text(pad.centre[1], True)))
+        elif name == 'size':
+            texts.append(versus(tx('dimensioni'), _pair_text(pad.size[0]), _pair_text(pad.size[1])))
+        elif name == 'drill':
+            texts.append(versus(tx('foro'), _pair_text(pad.drill[0]), _pair_text(pad.drill[1])))
+        elif name == 'drill_offset':
+            texts.append(versus(tx('spostamento del rame sul foro'),
+                                _pair_text(pad.drill_offset[0]), _pair_text(pad.drill_offset[1])))
+        elif name == 'shape':
+            texts.append(versus(tx('forma'), *pad.shape))
+        elif name == 'type':
+            texts.append(versus(tx('tipo'), *pad.pad_type_pair))
+        elif name == 'layers':
+            texts.append(versus(tx('layer'), ' '.join(pad.layers[0]), ' '.join(pad.layers[1])))
+        elif name == 'rotation':
+            texts.append(versus(tx('rotazione'), f'{pad.rotation[0]:g}°', f'{pad.rotation[1]:g}°'))
+        elif name == 'corner_radius':
+            texts.append(versus(tx('raggio degli angoli'), _mm_text(pad.corner_radius[0]),
+                                _mm_text(pad.corner_radius[1])))
+        elif name == 'chamfer':
+            # Review K7-2 (2026-11-21): chamfers, trapezoid deltas, custom
+            # primitives and the other pad settings are compared too; the
+            # corner and setting names are KiCad's own file tokens.
+            texts.append(versus(tx('smussi'), *(_chamfer_text(value) for value in pad.chamfer)))
+        elif name == 'rect_delta':
+            texts.append(versus(tx('delta del trapezio'), _pair_text(pad.rect_delta[0]),
+                                _pair_text(pad.rect_delta[1])))
+        elif name == 'primitives':
+            texts.append(tx('forma personalizzata diversa ({generated} primitive nel generato, '
+                            '{reference} nella libreria)', generated=pad.primitives[0],
+                            reference=pad.primitives[1]))
+        elif name == 'settings':
+            texts.extend(_setting_texts(pad.settings))
+    return texts
+
+
+def _chamfer_text(chamfer):
+    """«0.2 top_left top_right» of a `PadRecord.chamfer`, «—» without one (KiCad's corner tokens)."""
+    if chamfer is None:
+        return '—'
+    ratio, corners = chamfer
+    return _join(' ', [('—' if ratio is None else f'{ratio:g}'), *sorted(corners)])
+
+
+def _setting_texts(settings):
+    """«<KiCad token> <generated> invece di <reference>» per differing setting, «non impostato» for an absent one.
+
+    `settings` are (name, generated text or None, reference text or None)
+    triples (`library_compare._settings_differences`); an empty text is a
+    bare flag form and reads as its name alone. A
+    `library_compare.DefaultValue` (an absent spoke angle, review RK3-F8)
+    reads «45 (predefinito)»: KiCad's effective value, never «non
+    impostato».
+    """
+    from . import library_compare
+    unset = tx('non impostato')
+
+    def value_text(value, name):
+        """One side's text: «non impostato», KiCad's default named as such, the value, or the bare flag's name."""
+        if value is None:
+            return unset
+        if isinstance(value, library_compare.DefaultValue):
+            return tx('{value} (predefinito)', value=str(value))
+        return value or name
+
+    return [tx('{aspect} {generated} invece di {reference}', aspect=name,
+               generated=value_text(mine, name), reference=value_text(theirs, name))
+            for name, mine, theirs in settings]
+
+
+def _footprint_level_lines(differences, uncompared, zone_aspects=()):
+    """The lines of the footprint-level differences and of the aspects left uncompared (review K7-2).
+
+    `differences` are `FootprintComparison.footprint_differences` triples:
+    a setting (`library_compare.FOOTPRINT_SETTING_FORMS`) with its two
+    texts, or a graphic aspect (a copper/mask/paste/Edge.Cuts layer, or
+    «zone») with how many of its items found no partner on each side.
+    `zone_aspects` names what differs between the zones left without a
+    partner (`FootprintComparison.zone_aspects`).
+    @note CONTRACT CHANGED 2026-11-21 (review E-R5/E-R2/E-R6): the counts
+        are items WITHOUT a partner after the geometric comparison, placed
+        after their noun so that no «1 elementi» can be written; a zone
+        line says which aspects differ; the uncompared line no longer says
+        the footprints «coincide» (the renumbered path printed it when
+        the positions did not coincide): it says the items cannot be
+        brought into the placement the comparison used.
+    """
+    from . import library_compare
+    lines = []
+    settings = [item for item in differences if item[0] in library_compare.FOOTPRINT_SETTING_FORMS]
+    if settings:
+        lines.append(tx('Impostazioni del footprint: {differences}',
+                        differences=_join('; ', _setting_texts(settings))))
+    for aspect, mine, theirs in differences:
+        if aspect in library_compare.FOOTPRINT_SETTING_FORMS:
+            continue
+        if aspect == 'zone':
+            names = [tx('layer') if name == 'layers' else tx('contorno') if name == 'outline' else name
+                     for name in zone_aspects]
+            if names:
+                lines.append(tx('Zone del footprint diverse: zone senza corrispondenza nel footprint '
+                                'generato {generated}, in quello della libreria {reference}; differiscono '
+                                'in: {aspects}.', generated=mine, reference=theirs,
+                                aspects=_join(', ', names)))
+            else:
+                lines.append(tx('Zone del footprint diverse: zone senza corrispondenza nel footprint '
+                                'generato {generated}, in quello della libreria {reference}.',
+                                generated=mine, reference=theirs))
+        else:
+            lines.append(tx('Grafica su {layer} diversa: elementi senza corrispondenza nel footprint '
+                            'generato {generated}, in quello della libreria {reference}.', layer=aspect,
+                            generated=mine, reference=theirs))
+    if uncompared:
+        labels = []
+        for aspect in uncompared:
+            if aspect == 'zone':
+                labels.append(tx('zone'))
+            elif str(aspect).startswith('pad:'):
+                labels.append(tx('{setting} dei pad', setting=str(aspect)[4:]))
+            else:
+                labels.append(tx('grafica su {layer}', layer=aspect))
+        lines.append(tx('Non confrontati, perché non si possono riportare nella posizione usata dal '
+                        'confronto (girato, specchiato o spostato): {aspects}.', aspects=_join(', ', labels)))
+    return lines
+
+
+#: How many pad lines (one per group of pads with the same differences) the
+#: comparison row spells out before it lists the remaining pads in one line.
+#: A PRESENTATION limit like `MAP_PAIRS_SHOWN` (review E-R1: a 1925-ball BGA
+#: wrote 1925 lines, 106 KB, and buried the real differences), never part
+#: of the verdict: every differing pad is still named, in `pins` too.
+PAD_LINES_SHOWN = 16
+
+
+def _short_list(labels, shown=None):
+    """«a, b, c e altri N»: at most `shown` labels spelled out (None: `MAP_PAIRS_SHOWN`), the rest counted."""
+    shown = MAP_PAIRS_SHOWN if shown is None else shown
+    labels = list(labels)
+    text = _join(', ', labels[:shown])
+    if len(labels) > shown:
+        text = tx('{shown} e altri {count}', shown=text, count=len(labels) - shown)
+    return text
+
+
+#: The order in which the KINDS of pad differences are told (review L4-7):
+#: the structural ones first -- type, shape, layers, drill, size, the
+#: copper's own outline -- then the other aspects, the offsets last (the
+#: copper moved on its hole, the centre moved). Names of
+#: `library_compare.PadDelta.differences`.
+#: «number» is a pad compared apart whose number differs from its partner's
+#: (review M3-1, `_apart_pair_lines`), told first.
+PAD_DIFFERENCE_ORDER = ('number', 'type', 'shape', 'layers', 'drill', 'size', 'primitives', 'chamfer',
+                        'corner_radius', 'rect_delta', 'rotation', 'settings', 'drill_offset', 'centre')
+
+#: Rank of each kind for the order of the grouped pad lines: 0 structural
+#: (a different land or hole), 2 an offset, 1 everything else.
+_STRUCTURAL_PAD_DIFFERENCES = frozenset({'type', 'shape', 'layers', 'drill', 'size'})
+_OFFSET_PAD_DIFFERENCES = frozenset({'drill_offset', 'centre'})
+
+
+def _pad_difference_kind(name):
+    """The translated noun of one kind of pad difference (`PAD_DIFFERENCE_ORDER`), for the closing line."""
+    nouns = {'number': lambda: tx('numero'),
+             'centre': lambda: tx('centro'), 'size': lambda: tx('dimensioni'), 'drill': lambda: tx('foro'),
+             'drill_offset': lambda: tx('spostamento del rame sul foro'), 'shape': lambda: tx('forma'),
+             'type': lambda: tx('tipo'), 'layers': lambda: tx('layer'), 'rotation': lambda: tx('rotazione'),
+             'corner_radius': lambda: tx('raggio degli angoli'), 'chamfer': lambda: tx('smussi'),
+             'rect_delta': lambda: tx('delta del trapezio'), 'primitives': lambda: tx('forma personalizzata'),
+             'settings': lambda: tx('impostazioni del pad')}
+    return nouns[name]() if name in nouns else str(name)
+
+
+def _difference_rank(names):
+    """0 when the differences include a structural one, 2 when they are offsets only, 1 otherwise (review L4-7)."""
+    names = set(names)
+    if names & _STRUCTURAL_PAD_DIFFERENCES:
+        return 0
+    if names and names <= _OFFSET_PAD_DIFFERENCES:
+        return 2
+    return 1
+
+
+def _grouped_pad_lines(items):
+    """The pad lines of the comparison row: pads with the SAME differences in one line, at most `PAD_LINES_SHOWN` lines.
+
+    `items` are (pad label, single-pad line, difference texts, difference
+    names) in the row's order, the names those of
+    `library_compare.PadDelta.differences`. Pads whose difference texts are
+    identical are one group (review E-R1): a single pad keeps its own line,
+    a group reads «N pad (a, b, …): differences» with its labels shortened
+    (`_short_list`). Groups are told structural differences first (type,
+    shape, layers, drill, size), offsets last (`_difference_rank`), in
+    order of their first pad within one rank; beyond `PAD_LINES_SHOWN`
+    groups, the pads of the remaining ones -- the least structural -- are
+    listed in one closing line that names their kinds of difference, its
+    singular and plural separate texts.
+    @note CONTRACT CHANGED 2026-11-21 (review L4-7): the items carry the
+        difference names; before, groups beyond the cap were the LAST in
+        first-pad order whatever they were (a unique serious difference
+        after 16 groups survived only as a label), the closing line named
+        no kind and read «Altri 1 pad».
+    """
+    groups = {}
+    for item in items:
+        label, single, texts = item[:3]
+        names = tuple(item[3]) if len(item) > 3 else ()
+        key = tuple(str(text) for text in texts)
+        groups.setdefault(key, []).append((label, single, texts, names))
+    ordered = sorted(groups.values(), key=lambda members: _difference_rank(members[0][3]))
+    lines = []
+    rest = []
+    kinds = set()
+    for members in ordered:
+        if len(lines) >= PAD_LINES_SHOWN:
+            rest.extend(member[0] for member in members)
+            kinds.update(members[0][3])
+            continue
+        if len(members) == 1:
+            lines.append(members[0][1])
+        else:
+            # Review LIB4-F2: a label is named once; the count stays the
+            # number of pads.
+            lines.append(tx('{count} pad ({pads}): {differences}', count=len(members),
+                            pads=_short_list(_unique_labels(member[0] for member in members)),
+                            differences=_join('; ', members[0][2])))
+    if rest:
+        named = _join(', ', [_pad_difference_kind(name) for name in PAD_DIFFERENCE_ORDER if name in kinds]
+                      + [str(name) for name in sorted(kinds) if name not in PAD_DIFFERENCE_ORDER])
+        if len(rest) == 1:
+            lines.append(tx('Un altro pad con altre differenze ({kinds}): {pad}.', kinds=named, pad=rest[0]))
+        else:
+            lines.append(tx('Altri {count} pad con altre differenze ({kinds}): {pads}.', count=len(rest),
+                            kinds=named, pads=_short_list(_unique_labels(rest))))
+    return lines
+
+
+def _fabrication_lines(entries):
+    """The lines of differing pad fabrication properties, at most two, or [] (review E-R1, L4-4).
+
+    `entries` are (pad label, (generated tokens, reference tokens)) of
+    every compared pad. A fabrication property changes no copper, mask or
+    paste, so it is reported apart from the copper; pads with the same pair
+    of token sets are one group, labels shortened. Two lines by effect
+    (`library_compare.fabrication_changes_outputs`): a difference that
+    MAY change KiCad's DRC or its assembly outputs (review RK3-F5, user
+    decision of 2026-11-21: «possono cambiare», never «cambiano»; castellated, fiducial,
+    test point, press-fit, any property not declared informational) on a
+    line of its own, which makes the row a WARN
+    (`_fabrication_changes_outputs`); the informational ones
+    (``pad_prop_bga``, ``pad_prop_heatsink``) on the line that never does.
+    @note CONTRACT CHANGED 2026-11-21 (review LIB4-F1, LIB4-F2): each
+        property is named by its visible label (`_fabrication_property_label`:
+        «meccanico», «castellato», …), no longer by its KiCad token; a
+        label repeated in one group is named once.
+    @note CONTRACT CHANGED 2026-11-22 (review O3-F4): a group's numbered
+        labels are listed before its blank-number ones, and a group of
+        blank-number labels only drops the «pad» prefix
+        (`_label_names_itself`), so no line reads «pad pad senza numero».
+    """
+    from . import library_compare
+    unset = tx('non impostato')
+    groups = {}
+    for label, (mine, theirs) in entries:
+        if tuple(mine) != tuple(theirs):
+            groups.setdefault((tuple(mine), tuple(theirs)), []).append(label)
+    if not groups:
+        return []
+
+    def named(tokens):
+        """The labels of one side's tokens, «non impostato» for none."""
+        return _join(', ', [_fabrication_property_label(token) for token in tokens]) if tokens else unset
+
+    def part(mine, theirs, labels):
+        """One «pad …: … invece di …» part; a list led by a self-named label gets no «pad» prefix (review O3-F4).
+
+        Numbered labels come first (stable order), so the «pad» prefix is
+        written only when the list starts with a bare number; a list of
+        self-named labels only («pad senza numero in (x; y)») uses the
+        template without the prefix, never «pad pad senza numero».
+        """
+        labels = _unique_labels(labels)
+        ordered = ([label for label in labels if not _label_names_itself(label)]
+                   + [label for label in labels if _label_names_itself(label)])
+        # Two literal calls, so the catalog scan of the tests sees both templates.
+        if _label_names_itself(ordered[0]):
+            return tx('{pads}: {generated} invece di {reference}', pads=_short_list(ordered),
+                      generated=named(mine), reference=named(theirs))
+        return tx('pad {pads}: {generated} invece di {reference}', pads=_short_list(ordered),
+                  generated=named(mine), reference=named(theirs))
+
+    def parts(serious):
+        """The «pad …: … invece di …» parts of the groups of one effect."""
+        return [part(mine, theirs, labels)
+                for (mine, theirs), labels in groups.items()
+                if library_compare.fabrication_changes_outputs((mine, theirs)) == serious]
+
+    lines = []
+    serious = parts(True)
+    if serious:
+        # Review RK3-F5 (user decision of 2026-11-21): «possono cambiare»
+        # (may change), never «cambiano» (change): a kicad-cli 10 test on a
+        # minimal board showed no effect of «meccanico» (mechanical) on DRC,
+        # IPC-D-356, position or drill files.
+        lines.append(tx('Proprietà di fabbricazione dei pad diverse che possono cambiare il DRC di KiCad o i '
+                        'file di montaggio (non il rame): {differences}.', differences=_join('; ', serious)))
+    information = parts(False)
+    if information:
+        lines.append(tx('Proprietà di fabbricazione dei pad diverse (non cambiano rame, maschera né pasta): '
+                        '{differences}.', differences=_join('; ', information)))
+    return lines
+
+
+def _fabrication_changes_outputs(entries):
+    """Whether any (label, (generated tokens, reference tokens)) entry differs in a property that changes outputs (L4-4)."""
+    from . import library_compare
+    return any(library_compare.fabrication_changes_outputs(pair) for _label, pair in entries)
+
+
+def _fabrication_remedy(entries):
+    """The remedy sentence of the fabrication properties that make the row a WARN, or '' (review LIB4-F1).
+
+    `entries` are (label, (generated tokens, reference tokens)) of every
+    compared pad. The properties are the tokens present on one side only
+    and not informational (`library_compare.INFORMATION_FABRICATION_PROPERTIES`),
+    each named once by its label (`_fabrication_property_label`), in token
+    order. No generator of KiCadGen writes a pad fabrication property, so
+    the sentence says so and sends the user to KiCad's footprint editor;
+    it never asks for a change inside KiCadGen that KiCadGen cannot make
+    (user decision of 2026-11-21, option b: ``pad_prop_mechanical`` stays a
+    WARN, named «meccanico»).
+    """
+    from . import library_compare
+    tokens = set()
+    for _label, (mine, theirs) in entries:
+        tokens.update(token for token in set(map(str, mine)) ^ set(map(str, theirs))
+                      if token not in library_compare.INFORMATION_FABRICATION_PROPERTIES)
+    if not tokens:
+        return ''
+    # Review RK3-F6: the menu path in KiCad 10's own Italian labels.
+    return tx('Proprietà di fabbricazione diverse: {properties}. KiCadGen non scrive le proprietà di '
+              'fabbricazione dei pad: controlla sul disegno se il componente ne ha bisogno e, se servono, '
+              "impostale nell'editor di footprint di KiCad («Proprietà piazzola › Proprietà "
+              'fabbricazione»).', properties=_join(', ', [_fabrication_property_label(token)
+                                                          for token in sorted(tokens)]))
+
+
+@dataclass(frozen=True)
+class AxisScale:
+    """@brief A systematic scale of the paired centres along one axis, or of the whole layout.
+
+    @param axis «X» or «Y», an axis of the LIBRARY footprint's frame (the
+        generated pads are placed in it first), or «XY» when one factor
+        scales both axes (the whole layout, `_axis_scales`).
+    @param factor Least-squares scale, about the centroids, that maps the
+        generated coordinates on that axis onto the library's (library =
+        factor x generated): above 1 the generated pads are closer together.
+    @param accumulated_mm |factor - 1| x the generated span on that axis
+        (the larger span for «XY»): how far apart the two outermost pads
+        drift, mm.
+    @param span_mm The generated span on that axis (the larger one for
+        «XY»), mm.
+    @param reference_step_mm The library's step that the scale changes, mm
+        (`_step_names`), or None without one (always None for «XY»).
+    @param generated_step_mm `reference_step_mm` / `factor`, the generated
+        step it implies, mm, or None with it.
+    @param kind «pitch» (along aligned rows) or «row_spacing» (between
+        them), only when the library's structure tells them
+        (`_step_names`); «step» (the axis's regular step, named neither);
+        None without a step and for «XY».
+    """
+
+    axis: str
+    factor: float
+    accumulated_mm: float
+    span_mm: float
+    reference_step_mm: object
+    generated_step_mm: object
+    kind: object
+
+
+@dataclass(frozen=True)
+class CopperCorrespondence:
+    """@brief One way the generated copper pads correspond to the reference copper pads by POSITION, numbers ignored.
+
+    @param mirrored True when the generated footprint is mirrored (X negated) first.
+    @param quarters Quarter turns, KiCad's convention, applied after the mirror.
+    @param offset (ox, oy) mm added after the mirror and the turn: the
+        per-axis median of the paired pads' offsets, as the by-number
+        comparison takes its origin (`library_compare._common_offset`).
+    @param pairs ((generated index, reference index), ...) one per paired
+        copper land, indices into the two footprints' `pads`, in generated
+        file order: a bijection of the two paired land lists (the numbered
+        copper, or every copper land, see `copper_correspondences`).
+    @param pin_map ((generated number, reference number), ...) the distinct
+        number pairs, natural order (`pad_numbering.natural_key`): a number
+        repeated on several lands is one pin and appears once per partner
+        number.
+    @param max_error_mm Largest distance, mm, between the two centres of a
+        pair after `offset`.
+    @param same_layout True when every pair's centres agree within the
+        comparison's tolerance after `offset` -- the same test
+        (`library_compare._close`) the by-number comparison applies to a pad
+        centre, and nothing else.
+    @param scales Only when not `same_layout`: one «XY» `AxisScale` when
+        the whole layout is a uniformly scaled copy of the library's within
+        the tolerance, else one per axis that is, X before Y; empty when
+        none is (`_axis_scales`).
+    """
+
+    mirrored: bool
+    quarters: int
+    offset: tuple
+    pairs: tuple
+    pin_map: tuple
+    max_error_mm: float
+    same_layout: bool
+    scales: tuple = ()
+
+    @property
+    def keeps_numbers(self):
+        """@brief True when every pin keeps its number: the numbering agrees with the positions.
+
+        @return Whether each pair of `pin_map` joins equal numbers.
+        """
+        return all(mine == theirs for mine, theirs in self.pin_map)
+
+
+def _has_copper(pad):
+    """Whether a pad is a copper land: on some copper layer (``*.Cu`` too) and not an NPTH hole.
+
+    An NPTH hole lists «*.Cu» in KiCad's libraries but carries no copper; a
+    paste-only aperture («F.Paste») lists no copper layer. Neither is a land
+    a terminal is soldered to, so neither takes part in a correspondence.
+    """
+    return pad.pad_type != 'np_thru_hole' and any(layer.endswith('.Cu') for layer in pad.layers)
+
+
+def _mounting_land(pad):
+    """Whether a copper land is a mounting land by its DECLARED number: blank, or «MP».
+
+    KiCad's library leaves a purely mechanical copper pad unnumbered or
+    numbers it «MP» (KiCad 10, counted 2026-11-20: «MP» pads in 1195
+    footprint files, unnumbered plated or SMD pads in 1704); the number is
+    the attribute read, never the name of a part. A generated footprint may
+    lack its plated pegs, so these lands are paired apart from the numbered
+    copper.
+    """
+    return _has_copper(pad) and str(pad.number).strip().casefold() in ('', 'mp')
+
+
+def _local_point(point, board, centre):
+    """`point` (x, y) in the frame of one aligned pad (`library_compare._board_pad` dict) about `centre`.
+
+    The pad's KiCad rotation (x' = x cos a + y sin a, y' = -x sin a + y cos a)
+    is undone.
+    """
+    dx, dy = point[0] - centre[0], point[1] - centre[1]
+    angle = math.radians(board['rotation'])
+    cos, sin = math.cos(angle), math.sin(angle)
+    return dx * cos - dy * sin, dx * sin + dy * cos
+
+
+def _inside_outline(local, size, shape, slack):
+    """Whether a pad-frame point lies in a centred outline of `size` (w, h), `slack` mm of margin.
+
+    Circle and oval (stadium) are exact; every other shape (rect, roundrect,
+    trapezoid, chamfered, custom) is judged on its anchor rectangle.
+    """
+    lx, ly = local
+    half_w, half_h = size[0] / 2, size[1] / 2
+    if shape == 'circle':
+        return math.hypot(lx, ly) <= half_w + slack
+    if shape == 'oval':
+        radius = min(half_w, half_h)
+        # Distance to the stadium's core segment along its long side.
+        cx = max(-(half_w - radius), min(lx, half_w - radius))
+        cy = max(-(half_h - radius), min(ly, half_h - radius))
+        return math.hypot(lx - cx, ly - cy) <= radius + slack
+    return abs(lx) <= half_w + slack and abs(ly) <= half_h + slack
+
+
+def _inside_copper(point, board, shape, slack):
+    """Whether `point` lies on the copper of one aligned pad, `slack` mm of margin.
+
+    Used ONLY to PROPOSE which pad corresponds to which: half a land is no
+    measure of «the same position» (the verdict is the tolerance test of
+    `_judged_correspondence`). Rounded corners count as copper and a custom
+    pad's extra primitives do not (`_inside_outline`).
+    """
+    centre = (board['x'] + board['copper'][0], board['y'] + board['copper'][1])
+    return _inside_outline(_local_point(point, board, centre), board['size'], shape, slack)
+
+
+class _NearestGrid:
+    """Nearest-neighbour lookup on a fixed set of points through a uniform grid hash.
+
+    The cell side is the side of the square each point of the CENTRAL half
+    would get if those points filled their interquartile box evenly (the
+    whole bounding box when that box is flat): one pad 1000 mm away no
+    longer makes a single cell of all the others (generality audit of G3c,
+    finding 5). It sets the speed only, never which point is found: the
+    search widens ring by ring until no unvisited cell can hold a nearer
+    point, and once it has visited more cells than there are points (a query
+    far from the cloud, or the far point itself) it scans every point
+    instead. Ties go to the lowest index, as `min`.
+    """
+
+    def __init__(self, points):
+        """@brief Index `points` for nearest-neighbour lookups.
+
+        @param points ((x, y), ...) mm, at least one; kept, not copied.
+        """
+        self.points = points
+        xs = [x for x, _y in points]
+        ys = [y for _x, y in points]
+        self.x0, self.y0 = min(xs), min(ys)
+        count = len(points)
+        # Interquartile spans: insensitive to a few far points.
+        quartile = [sorted(values) for values in (xs, ys)]
+        inner = max(ordered[(3 * count) // 4] - ordered[count // 4] for ordered in quartile)
+        span = max(max(xs) - self.x0, max(ys) - self.y0)
+        if inner > 0:
+            self.cell = inner / math.sqrt(max(count / 2, 1))
+        else:
+            self.cell = span / math.sqrt(count) if span > 0 else 1.0
+        self.cells = {}
+        for index, point in enumerate(points):
+            self.cells.setdefault(self._key(point), []).append(index)
+        self.kx_max = max(kx for kx, _ky in self.cells)
+        self.ky_max = max(ky for _kx, ky in self.cells)
+
+    def _key(self, point):
+        """The (column, row) of the cell holding `point`."""
+        return (math.floor((point[0] - self.x0) / self.cell), math.floor((point[1] - self.y0) / self.cell))
+
+    def _ring(self, kx, ky, ring):
+        """The occupied cells' point indices at Chebyshev distance `ring` from cell (kx, ky)."""
+        if ring == 0:
+            yield from self.cells.get((kx, ky), ())
+            return
+        for column in range(max(kx - ring, 0), min(kx + ring, self.kx_max) + 1):
+            for row in (ky - ring, ky + ring):
+                yield from self.cells.get((column, row), ())
+        for row in range(max(ky - ring + 1, 0), min(ky + ring - 1, self.ky_max) + 1):
+            for column in (kx - ring, kx + ring):
+                yield from self.cells.get((column, row), ())
+
+    def nearest(self, point):
+        """Index of the point nearest to `point`; the lowest index on a tie."""
+        kx, ky = self._key(point)
+        last = max(abs(kx), abs(kx - self.kx_max), abs(ky), abs(ky - self.ky_max))
+        best = None
+        for ring in range(last + 1):
+            # Rings 0..r cover about 4 r^2 cells: past as many cells as points
+            # a full scan is cheaper, and exact (same distance and index order).
+            if 4 * ring * ring > len(self.points):
+                return min(range(len(self.points)), key=lambda index: (
+                    math.hypot(self.points[index][0] - point[0], self.points[index][1] - point[1]), index))
+            for index in self._ring(kx, ky, ring):
+                other = self.points[index]
+                candidate = (math.hypot(other[0] - point[0], other[1] - point[1]), index)
+                if best is None or candidate < best:
+                    best = candidate
+            # Every point beyond this ring is at least `ring` cells away.
+            if best is not None and best[0] < ring * self.cell:
+                break
+        return best[1]
+
+
+def _median(values):
+    """The median of a non-empty list of numbers (mean of the two middle ones for an even count)."""
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    return ordered[middle] if len(ordered) % 2 else (ordered[middle - 1] + ordered[middle]) / 2
+
+
+def _grid_slack(tolerance):
+    """Slack of the STRUCTURAL readings (rows, steps, scale fits), mm: the tolerance, at least one KiCad unit.
+
+    Lengths are rounded to whole nanometres on read (`library_compare._kicad_length`,
+    review L4-5), so the gaps of one regular row, or a layout and its exact scaled
+    copy, differ after rounding by up to one internal unit
+    (`library_compare.KICAD_INTERNAL_UNIT_MM`): that quantisation of the files is no
+    evidence of another step or of no scale. Only the NAMING of rows, steps and
+    scales uses it; the verdicts (same layout, pad differences) stay at the
+    comparison's own tolerance, exact by default.
+    """
+    from . import library_compare
+    return max(tolerance, library_compare.KICAD_INTERNAL_UNIT_MM) + library_compare._FLOAT_NOISE_MM
+
+
+def _clusters(values, tolerance):
+    """The distinct values of a list, ascending, a value within `tolerance` of the previous one merged into it."""
+    slack = _grid_slack(tolerance)
+    merged = []
+    for value in sorted(values):
+        if not merged or value - merged[-1] > slack:
+            merged.append(value)
+    return merged
+
+
+def _regular_step(clusters, tolerance):
+    """The step of positions along one axis (`_clusters`), mm, or None when they are not on a regular grid.
+
+    Two positions: their distance. Three or more: the smallest gap between
+    neighbours, seen at least twice (one gap is no evidence of a repeat), with
+    EVERY gap an integer multiple of it within `tolerance`: a row with
+    positions missing keeps its pitch, a staggered union of rows shows half
+    of it, and positions on a circle or an irregular row (gaps that are no
+    multiple of the smallest, or a smallest gap seen once) give None.
+    """
+    slack = _grid_slack(tolerance)
+    gaps = [second - first for first, second in zip(clusters, clusters[1:])]
+    if not gaps:
+        return None
+    if len(gaps) == 1:
+        return gaps[0]
+    step = min(gaps)
+    if step <= slack or sum(abs(gap - step) <= slack for gap in gaps) < 2:
+        return None
+    if any(abs(gap - round(gap / step) * step) > slack for gap in gaps):
+        return None
+    return step
+
+
+def _groups(values, tolerance):
+    """The indices of `values` grouped as `_clusters` merges them: [(first value, [indices]), ...] ascending."""
+    slack = _grid_slack(tolerance)
+    groups = []
+    for index in sorted(range(len(values)), key=lambda i: values[i]):
+        if not groups or values[index] - groups[-1][0] > slack:
+            groups.append((values[index], []))
+        groups[-1][1].append(index)
+    return groups
+
+
+def _row_reading(points, along, tolerance):
+    """(row count, pitch, row spacing or None) when `points` form ALIGNED rows running along axis `along`, else None.
+
+    A row is the set of points sharing one position on the OTHER axis
+    (`_groups`). The reading holds when every row with at least two points
+    has a regular step along `along` (`_regular_step`), the SAME in every
+    such row, and the positions of all the rows together along `along` have
+    that same step: the rows stand in common columns (a staggered layout,
+    whose rows interleave, fails here). Only a group with at least two
+    distinct positions along `along` is a ROW: a single land beside or
+    between the rows (an exposed pad, a tab) is no row (final audit of
+    G3d: a centred exposed pad halved the «row spacing», a TO-252 tab gave
+    the lead-to-tab distance). The row spacing is the regular step between
+    the rows only, and None when there is one row, irregular rows, or any
+    single land across them: that axis is then named neutrally.
+    """
+    slack = _grid_slack(tolerance)
+    across = 1 - along
+    rows = _groups([point[across] for point in points], tolerance)
+    pitches = []
+    lines = []
+    for position, members in rows:
+        positions = _clusters([points[index][along] for index in members], tolerance)
+        if len(positions) < 2:
+            continue
+        step = _regular_step(positions, tolerance)
+        if step is None:
+            return None
+        pitches.append(step)
+        lines.append(position)
+    if not pitches or any(abs(step - pitches[0]) > slack for step in pitches):
+        return None
+    union = _regular_step(_clusters([point[along] for point in points], tolerance), tolerance)
+    if union is None or abs(union - pitches[0]) > slack:
+        return None
+    single_lands = len(rows) - len(lines)
+    spacing = (_regular_step(lines, tolerance) if len(lines) >= 2 and not single_lands else None)
+    return len(lines), pitches[0], spacing
+
+
+def _step_names(points, tolerance):
+    """Per axis (X, Y), (kind, step mm) of the library's paired centres: what a scale along that axis changes.
+
+    DECIDED FROM STRUCTURE ONLY (generality audit of G3c, finding 1; the
+    rule «distinguish pin pitch from row spacing, never one for the other
+    without evidence»): rows are points sharing a position on the other axis
+    (`_row_reading`). The rows are the lines that hold MORE points: of the
+    two groupings the one with FEWER rows, when its rows are aligned with
+    one regular pitch (`_row_reading`) -- a single row of N, a DIP's two
+    columns of four, a 2x3 header's two lines of three. Along the rows the
+    step is «pitch»; across them, the regular step between the rows is
+    «row_spacing». NEUTRAL otherwise -- both groupings with as many rows (a
+    2x2, square or not: either line could be the row), the longer lines not
+    aligned or irregular (staggered rows, a circle, an irregular row): then
+    «step» with the axis's regular step (`_regular_step` of all its
+    positions), or (None, None) when the axis has none. Never «pitch» or
+    «row_spacing» from the lengths of the steps alone.
+    """
+    readings = [_row_reading(points, along, tolerance) for along in (0, 1)]
+    # Rows along X are the groups of the Y positions, and the other way round.
+    row_counts = [len(_clusters([point[1 - along] for point in points], tolerance)) for along in (0, 1)]
+    chosen = None
+    if row_counts[0] != row_counts[1]:
+        along = 0 if row_counts[0] < row_counts[1] else 1
+        if readings[along] is not None:
+            chosen = along
+    names = []
+    for axis in (0, 1):
+        if chosen == axis:
+            names.append(('pitch', readings[axis][1]))
+            continue
+        if chosen is not None and readings[chosen][2] is not None:
+            names.append(('row_spacing', readings[chosen][2]))
+            continue
+        positions = _clusters([point[axis] for point in points], tolerance)
+        step = _regular_step(positions, tolerance)
+        names.append(('step', step) if step is not None else (None, None))
+    return names
+
+
+def _axis_scales(placed, theirs, tolerance):
+    """The scales along which the paired centres are a SCALED copy within the tolerance: per axis, or the whole layout.
+
+    `placed` and `theirs` are the paired centres, (x, y) mm, the generated
+    ones already mirrored and turned into the library's frame. Per axis the
+    least-squares scale about the centroids, s = sum(g r) / sum(g g) over
+    the centred coordinates, is kept when it moves the outermost pads apart
+    by more than the tolerance, (|s - 1| x span > tolerance), AND the
+    centres agree within the tolerance once it is applied. When BOTH axes
+    are kept and ONE factor fitted on both together also brings every centre
+    within the tolerance, the result is that single `AxisScale` with axis
+    «XY» (the whole layout scaled: a circle of another diameter), naming no
+    aspect. Otherwise one `AxisScale` per kept axis, named from the
+    library's structure (`_step_names`). Positions that differ by a scale
+    plus other errors (a single pad moved at the end of a row also leans the
+    fit) get no scale: their per-pad differences are reported instead.
+    """
+    # The grid slack (`_grid_slack`): rounding both copies to whole
+    # nanometres leaves an exact scale up to one unit off (review L4-5).
+    slack = _grid_slack(tolerance)
+    count = len(placed)
+    fits = []
+    for axis in (0, 1):
+        mine = [point[axis] for point in placed]
+        other = [point[axis] for point in theirs]
+        mean_mine, mean_other = sum(mine) / count, sum(other) / count
+        centred = [value - mean_mine for value in mine]
+        target = [value - mean_other for value in other]
+        spread = sum(value * value for value in centred)
+        if spread <= 0:
+            continue
+        factor = sum(g * r for g, r in zip(centred, target)) / spread
+        span = max(mine) - min(mine)
+        if abs(factor - 1) * span <= slack:
+            continue
+        if any(abs(r - factor * g) > slack for g, r in zip(centred, target)):
+            continue
+        fits.append((axis, factor, span, centred, target))
+    if len(fits) == 2:
+        joint = (sum(g * r for fit in fits for g, r in zip(fit[3], fit[4]))
+                 / sum(g * g for fit in fits for g in fit[3]))
+        if all(abs(r - joint * g) <= slack for fit in fits for g, r in zip(fit[3], fit[4])):
+            span = max(fit[2] for fit in fits)
+            return (AxisScale('XY', joint, abs(joint - 1) * span, span, None, None, None),)
+    names = _step_names(theirs, tolerance) if fits else None
+    scales = []
+    for axis, factor, span, _centred, _target in fits:
+        kind, step = names[axis]
+        scales.append(AxisScale('XY'[axis], factor, abs(factor - 1) * span, span, step,
+                                None if step is None else step / factor, kind))
+    return tuple(scales)
+
+
+def _judged_correspondence(generated, reference, alignment, pairs, tolerance):
+    """The `CopperCorrespondence` of proposed pairs (pad indices), its offset, verdict and scale measured.
+
+    The verdict is ONE test for every pad type and nothing else: each pair's
+    centres agree within the comparison's tolerance (`library_compare._close`,
+    as for a pad centre compared by number) after the per-axis median offset.
+    Only when that fails is a systematic scale looked for (`_axis_scales`):
+    a scale whose every centre is within the tolerance is no difference to
+    name (generality audit of G3c, finding 3: a scale smaller than the
+    tolerance per pad made a «same» layout «differ» and printed «1 mm
+    instead of 1 mm, 0 mm»). Pad sizes and drills are not part of it: they
+    are reported pad by pad.
+    """
+    from . import library_compare
+    mirrored, quarters = alignment
+    placed = {i: library_compare._place(generated.pads[i].x, generated.pads[i].y, mirrored, quarters)
+              for i, _j in pairs}
+    offset = (_median([reference.pads[j].x - placed[i][0] for i, j in pairs]),
+              _median([reference.pads[j].y - placed[i][1] for i, j in pairs]))
+    error, same = 0.0, True
+    for i, j in pairs:
+        dx = reference.pads[j].x - placed[i][0] - offset[0]
+        dy = reference.pads[j].y - placed[i][1] - offset[1]
+        error = max(error, math.hypot(dx, dy))
+        same = same and library_compare._close((dx, dy), (0.0, 0.0), tolerance)
+    scales = () if same else _axis_scales(
+        [placed[i] for i, _j in pairs], [(reference.pads[j].x, reference.pads[j].y) for _i, j in pairs],
+        tolerance)
+    natural_key = library_compare.natural_key
+    pin_map = tuple(sorted({(generated.pads[i].number, reference.pads[j].number) for i, j in pairs},
+                           key=lambda pair: (natural_key(pair[0]), natural_key(pair[1]))))
+    return CopperCorrespondence(mirrored, quarters, offset, tuple(pairs), pin_map, error, same, scales)
+
+
+def _correspondences_among(generated, reference, gen_index, ref_index, tolerance_mm):
+    """The correspondences of two equal-size lists of land indices (see `copper_correspondences`)."""
+    from . import library_compare
+    count = len(gen_index)
+    ref_pads = [reference.pads[index] for index in ref_index]
+    ref_boards = [library_compare._board_pad(pad) for pad in ref_pads]
+    ref_points = [(pad.x, pad.y) for pad in ref_pads]
+    ref_grid = _NearestGrid(ref_points)
+    rx = sum(x for x, _y in ref_points) / count
+    ry = sum(y for _x, y in ref_points) / count
+    gen_pads = [generated.pads[index] for index in gen_index]
+    found = []
+    for alignment in library_compare._ALIGNMENTS:
+        mirrored, quarters = alignment
+        placed = [library_compare._place(pad.x, pad.y, mirrored, quarters) for pad in gen_pads]
+        offset = (rx - sum(x for x, _y in placed) / count, ry - sum(y for _x, y in placed) / count)
+        boards = [library_compare._board_pad(pad, mirrored, quarters, offset) for pad in gen_pads]
+        points = [(board['x'], board['y']) for board in boards]
+        gen_grid = _NearestGrid(points)
+        pairs = []
+        for index, point in enumerate(points):
+            other = ref_grid.nearest(point)
+            # Mutual nearest neighbour, and each position on the other's copper.
+            if (gen_grid.nearest(ref_points[other]) != index
+                    or not _inside_copper(point, ref_boards[other], ref_pads[other].shape, tolerance_mm)
+                    or not _inside_copper(ref_points[other], boards[index], gen_pads[index].shape,
+                                          tolerance_mm)):
+                break
+            pairs.append((gen_index[index], ref_index[other]))
+        else:
+            if len({other for _index, other in pairs}) != count:
+                continue
+            correspondence = _judged_correspondence(generated, reference, alignment, pairs, tolerance_mm)
+            if correspondence.keeps_numbers:
+                return [correspondence]
+            found.append(correspondence)
+    return found
+
+
+def copper_correspondences(generated, reference, tolerance_mm):
+    """@brief The rigid placements under which the generated copper pads correspond one to one to the reference's.
+
+    @param generated The generated `library_compare.FootprintRecord`.
+    @param reference The reference `library_compare.FootprintRecord`.
+    @param tolerance_mm The comparison's own tolerance, mm: the slack of the
+        copper test that proposes pairs, and the largest centre difference
+        still «the same» (the by-number comparison's own).
+    @return `CopperCorrespondence` list in `library_compare._ALIGNMENTS`
+        order (plainest first: no mirror before a mirror, a smaller turn
+        first); empty when no land set below has the same size on both
+        sides, at least two lands and a placement pairing them; ONE element,
+        the correspondence that keeps every number, as soon as one does (the
+        numbering then agrees with the positions: nothing more to look for).
+    @note Only copper lands take part (`_has_copper`): NPTH holes and
+        paste-only apertures are left out. The NUMBERED copper is paired
+        first, mounting lands (`_mounting_land`: blank or «MP») apart, so a
+        generated footprint without the library's plated pegs still gets a
+        correspondence; only when that finds none and some mounting land
+        exists is every copper land paired together. A number repeated on
+        several lands (an exposed pad split in parts, a shield lug) is ONE
+        pin: the pairs are per land, `pin_map` per number.
+    @note A geometric correspondence plus a tolerance check, two steps kept
+        apart (2026-11-20, generality audits G3 and G3b: «each centre on the
+        other pad's copper», then «each hole contains the other's centre»,
+        passed different pitches -- JST 2.00 vs 2.50 mm, XA 2.50 vs Molex SL
+        2.54 mm over 20 pins, DIP row spacing 8.89 vs 7.62 mm -- because a
+        land or a hole radius is a tolerance in disguise, and the median
+        offset spreads a pitch error over the row).
+        PROPOSAL (pairing only): for each rigid symmetry a footprint can be
+        drawn in (mirror X or not, then 0, 90, 180 or 270 degrees; a mirror
+        in Y is a mirror in X turned by 180 degrees) the generated lands are
+        moved by the difference of the two centroids and paired by MUTUAL
+        nearest neighbour, each position on the other land's copper.
+        VERDICT (`_judged_correspondence`): `same_layout` only when every
+        paired centre agrees within `tolerance_mm` after the per-axis median
+        offset. Otherwise the lands still correspond one to one by position,
+        `max_error_mm` says how far apart they are and `scales` whether the
+        difference is a scaled copy (`_axis_scales`).
+    @note Several placements may work with DIFFERENT pairings: a layout
+        symmetric under a mirror or a turn cannot tell from positions alone
+        which pad is which. The caller must say so, never pick one silently.
+        Positions never tell which NUMBERING is right either: only the
+        dimensioned drawing or the datasheet does.
+    """
+    copper = ([index for index, pad in enumerate(generated.pads) if _has_copper(pad)],
+              [index for index, pad in enumerate(reference.pads) if _has_copper(pad)])
+    numbered = tuple([index for index in indices if not _mounting_land(footprint.pads[index])]
+                     for indices, footprint in zip(copper, (generated, reference)))
+    found = []
+    for gen_index, ref_index in (numbered, copper):
+        if len(gen_index) == len(ref_index) >= 2:
+            found = _correspondences_among(generated, reference, gen_index, ref_index, tolerance_mm)
+        if found or numbered == copper:
+            break
+    return found
+
+
+def _correspondence_transform_text(correspondence):
+    """«specchiata», «ruotata di N°», both, or «» for a plain shift: how the generated copper was placed."""
+    angle = 90 * correspondence.quarters
+    if correspondence.mirrored and angle:
+        return tx('specchiata e ruotata di {angle}°', angle=angle)
+    if correspondence.mirrored:
+        return tx('specchiata')
+    if angle:
+        return tx('ruotata di {angle}°', angle=angle)
+    return ''
+
+
+#: How many renumbered pairs one map line spells out before it says how many
+#: more there are. A PRESENTATION limit of the check row (a 34 x 34 grid
+#: turned by 90 degrees renumbers 1156 balls; the row must stay readable),
+#: never part of a verdict: the counts are always given in full.
+MAP_PAIRS_SHOWN = 16
+
+
+def _number_map_text(pairs):
+    """«4→1, 1→5 (numeri invariati: 3, 7)»: only the pairs whose number changes, then the NUMBERS that keep theirs.
+
+    `pairs` are (generated number, reference number) in natural order
+    (`CopperCorrespondence.pin_map`): one per distinct pair of NUMBERS, so
+    an exposed pad split in two lands counts once. The list says numbers,
+    not pads (generality audit of G3c, finding 4: «N pad con lo stesso
+    numero» counted numbers under a word for lands). At most
+    `MAP_PAIRS_SHOWN` changed pairs and `MAP_PAIRS_SHOWN` unchanged numbers
+    are spelled out, the rest counted; blank numbers are named.
+    @note CONTRACT CHANGED 2026-11-22 (real run, D2): the unchanged numbers
+        are named instead of counted, since a bare count beside pad numbers
+        read as a pad number.
+    """
+    changed = [(mine, theirs) for mine, theirs in pairs if mine != theirs]
+    # A number is unchanged only when EVERY pair it takes part in keeps it
+    # (final audit of G3d: «5→5» and «5→6» counted 5 as unchanged and changed).
+    moved = {mine for mine, _theirs in changed}
+    # A blank «number» kept blank is no number kept: it is left out of the
+    # list, as mounting lands are (review of D2: «numeri invariati: pad
+    # senza numero» named a pad under a word for numbers).
+    unchanged = list(dict.fromkeys(mine for mine, theirs in pairs
+                                   if mine == theirs and mine not in moved and str(mine)))
+    text = _join(', ', [_join('→', [_compared_pad_label(mine), _compared_pad_label(theirs)])
+                        for mine, theirs in changed[:MAP_PAIRS_SHOWN]])
+    if len(changed) > MAP_PAIRS_SHOWN:
+        text = tx('{shown} e altri {count}', shown=text, count=len(changed) - MAP_PAIRS_SHOWN)
+    if unchanged:
+        # The unchanged numbers are NAMED, never only counted: a bare count
+        # next to pad numbers read as a pad («numeri invariati: 1» looked like
+        # «pad 1 unchanged», real run 2026-11-22, D2). Beyond the shown cap
+        # the rest is counted with the same «e altri N» as the changed pairs.
+        numbers = _join(', ', [_compared_pad_label(number) for number in unchanged[:MAP_PAIRS_SHOWN]])
+        if len(unchanged) > MAP_PAIRS_SHOWN:
+            numbers = tx('{shown} e altri {count}', shown=numbers,
+                         count=len(unchanged) - MAP_PAIRS_SHOWN)
+        text = tx('{map} (numeri invariati: {numbers})', map=text, numbers=numbers)
+    return text
+
+
+def _factor_text(factor):
+    """A scale factor with four decimals, or as many more (up to twelve) as it takes not to read «1.0000»."""
+    for decimals in range(4, 13):
+        text = f'{factor:.{decimals}f}'
+        if float(text) != 1.0:
+            return text
+    return f'{factor:.12f}'
+
+
+def _scale_lines(correspondence):
+    """One line per `AxisScale` of a correspondence: the whole layout, or a pitch, row spacing or step along an axis.
+
+    Lengths are printed at the resolution of `max_error_mm` (`_mm_text`, six
+    decimals). A step whose generated and library values read the same at
+    that resolution (a scale too small to show on one step, large enough
+    over the span) gets the factor line instead, never «1 mm instead of 1
+    mm». The «XY» scale names no aspect: the whole layout is scaled.
+    """
+    aspects = {'pitch': lambda: tx('Passo diverso'),
+               'row_spacing': lambda: tx('Interasse delle file diverso'),
+               'step': lambda: tx('Distanza fra i centri diversa')}
+    lines = []
+    for scale in correspondence.scales:
+        values = dict(error=_mm_text(scale.accumulated_mm), span=_mm_text(scale.span_mm))
+        if scale.axis == 'XY':
+            lines.append(tx('Tutta la disposizione è in scala diversa (fattore {factor}): scarto cumulato '
+                            '{error} mm su {span} mm.', factor=_factor_text(scale.factor), **values))
+            continue
+        steps = (None, None) if scale.kind is None else (
+            _mm_text(scale.generated_step_mm), _mm_text(scale.reference_step_mm))
+        if scale.kind is None or steps[0] == steps[1]:
+            lines.append(tx('Distanze fra i centri in scala diversa lungo {axis} (fattore {factor}): '
+                            'scarto cumulato {error} mm su {span} mm.',
+                            axis=scale.axis, factor=_factor_text(scale.factor), **values))
+        else:
+            lines.append(tx('{aspect} lungo {axis}: circa {generated} mm nel footprint generato invece di '
+                            '{reference} mm nella libreria; scarto cumulato {error} mm su {span} mm.',
+                            aspect=aspects[scale.kind](), axis=scale.axis, generated=steps[0],
+                            reference=steps[1], **values))
+    return lines
+
+
+def _mounting_land_lines(generated, reference, chosen, tolerance):
+    """The count of the copper lands a correspondence left out (mounting lands), and their deltas when paired.
+
+    Returns (lines, items, pins, in_place, fabrication). Lands left out are the
+    copper lands not in `chosen.pairs` (`copper_correspondences` pairs the
+    numbered copper first). With as many on both sides they are paired by
+    cost (distance, then differing aspects, review L4-1) under the chosen
+    placement (`_apart_pair_lines`) and their differences given pad by
+    pad; otherwise only counted. `in_place` is True
+    when no land was left out, or when as many were left out on both sides
+    and every one's centre is within the tolerance of its partner's (the
+    by-number centre test): only then may the headline say the WHOLE copper
+    has the same layout.
+    @note CONTRACT CHANGED 2026-11-21 (review RK3-F1): returns (lines,
+        pins, in_place, fabrication); `fabrication` holds the (label,
+        (generated tokens, reference tokens)) entries of the paired lands,
+        so their fabrication properties reach the row's fabrication line
+        and remedy (`_fabrication_lines`, `_fabrication_remedy`) -- before,
+        a mechanical property on an «MP» land vanished on this path. The
+        count line says the lands were compared apart, or that their shape
+        and fabrication properties were NOT compared when the counts
+        differ; `pins` follow `_fabrication_pin` too (RK3-F2).
+    @note CONTRACT CHANGED 2026-11-22 (review M3-1, M3-3): `lines` holds
+        the count line only; the per-land differences come back as `items`
+        (`_apart_pair_lines`) for the row's ONE grouped, capped pad list
+        (`_grouped_pad_lines`); a land whose number differs from its
+        partner's (blank against «MP») is a difference and is not in place.
+    """
+    paired = ({i for i, _j in chosen.pairs}, {j for _i, j in chosen.pairs})
+    left = [[index for index, pad in enumerate(footprint.pads) if _has_copper(pad) and index not in used]
+            for footprint, used in zip((generated, reference), paired)]
+    if not any(left):
+        return [], [], [], True, []
+    values = dict(generated=len(left[0]), reference=len(left[1]))
+    if len(left[0]) != len(left[1]):
+        return [tx('Piazzole di montaggio (rame senza numero o «MP») fuori dalla corrispondenza: {generated} '
+                   'nel footprint generato, {reference} in quello della libreria. Sono in numero diverso: '
+                   'non confrontate (né forma né proprietà di fabbricazione).', **values)], [], [], False, []
+    lines = [tx('Piazzole di montaggio (rame senza numero o «MP») fuori dalla corrispondenza: {generated} '
+                'nel footprint generato, {reference} in quello della libreria; confrontate a parte, '
+                'ciascuna con la più vicina.', **values)]
+    items, pins, in_place, fabrication = _apart_pair_lines(generated, reference, left, chosen, tolerance)
+    return lines, items, pins, in_place, fabrication
+
+
+def _fabrication_pin(number, pair):
+    """Whether a compared pad belongs in the row's `pins` for its fabrication property alone (review RK3-F2).
+
+    One rule on every path of `library_comparison_checks`: a numbered pad
+    whose fabrication properties differ in a property that is not
+    informational (`library_compare.fabrication_changes_outputs`) is
+    named; a blank number cannot be.
+    """
+    from . import library_compare
+    return bool(str(number)) and library_compare.fabrication_changes_outputs(pair)
+
+
+def _pad_number_text(generated, reference):
+    """The difference text of a pad whose number differs from its partner's, a blank number said in words (review M3-1)."""
+    generated, reference = str(generated), str(reference)
+    if not generated:
+        return tx('nessun numero invece di {reference}', reference=reference)
+    if not reference:
+        return tx('numero {generated} invece di nessun numero', generated=generated)
+    return tx('numero {generated} invece di {reference}', generated=generated, reference=reference)
+
+
+def _apart_pad_line(number, label, position, texts, other=None):
+    """One pad line of the row: «Pad <label>: …», or «Pad senza numero in (x; y): …» (review M3-7, N3-2).
+
+    A blank number has its own template, always with the generated pad's
+    position (its only identity); before, the numbered template gave «Pad
+    pad senza numero» in every language. `position` is the generated pad's
+    (x, y) mm in its own footprint's frame (`PadDelta.position`, always set
+    by `library_compare.compare_footprints`). `other`, when given, is the
+    library partner's number on the renumbered path: the line then says
+    «(nella libreria <other>)», «(senza numero nella libreria)» for a blank
+    partner; two blank numbers need no such clause.
+    @note CONTRACT CHANGED 2026-11-22 (review N3-2): every pad line of
+        the row goes through this function -- the by-number list and the
+        renumbered correspondence too, where «Pad pad senza numero» and
+        «Pad pad senza numero (nella libreria 5)» survived.
+    """
+    differences = _join('; ', texts)
+    number = str(number)
+    other = None if other is None else str(other)
+    if not number:
+        x, y = _mm_text(position[0]), _mm_text(position[1])
+        if other:
+            return tx('Pad senza numero in ({x}; {y}) (nella libreria {other}): {differences}', x=x, y=y,
+                      other=other, differences=differences)
+        return tx('Pad senza numero in ({x}; {y}): {differences}', x=x, y=y, differences=differences)
+    if other is None:
+        return tx('Pad {pad}: {differences}', pad=label, differences=differences)
+    if not other:
+        return tx('Pad {pad} (senza numero nella libreria): {differences}', pad=label, differences=differences)
+    return tx('Pad {pad} (nella libreria {other}): {differences}', pad=label, other=other,
+              differences=differences)
+
+
+def _apart_pair_lines(generated, reference, left, chosen, tolerance):
+    """(items, pins, in_place, fabrication) of pads left out of a correspondence, paired apart (review RK3-F1).
+
+    `left` is ([generated indices], [reference indices]) of as many pads on
+    both sides. They are paired by cost (distance, then differing
+    aspects, review L4-1) under the chosen placement
+    (`library_compare._pair_group`); each pair with differences gives one
+    item (label, single-pad line, difference texts, difference names) for
+    the row's grouped and capped pad list (`_grouped_pad_lines`), its
+    generated number joins `pins` (also for a fabrication property alone,
+    `_fabrication_pin`), and every pair gives its fabrication entry. Labels
+    name the generated pad's position when its number repeats in the
+    generated footprint (`_positioned_labels`, review RK3-F4). `in_place`
+    is True when every paired centre is within the tolerance and every
+    pair keeps its number.
+    @note CONTRACT CHANGED 2026-11-22 (review M3-1, M3-3, M3-7): a pair
+        whose numbers differ (a land blank in the generated footprint and
+        «MP» in the library) is a difference named «nessun numero invece
+        di MP» (`_pad_number_text`, difference name «number»), joins `pins`
+        when the generated number is not blank and makes `in_place` False
+        -- before, it was accepted in silence; the differences come back as
+        items, not lines, so they share the row's line cap (before, 400
+        moved paste apertures wrote 400 lines); the line no longer repeats
+        the library's number in brackets (the number difference says it)
+        and a blank number reads «Pad senza numero in (x; y)», never «Pad
+        pad senza numero».
+    """
+    from . import library_compare
+    mine = [generated.pads[index] for index in left[0]]
+    theirs = [reference.pads[index] for index in left[1]]
+    aligned = [library_compare._board_pad(pad, chosen.mirrored, chosen.quarters, chosen.offset)
+               for pad in mine]
+    pairs, _left_g, _left_r = library_compare._pair_group(mine, aligned, theirs, tolerance)
+    items, pins, fabrication = [], [], []
+    in_place = True
+    labels = _positioned_labels(((_compared_pad_label(mine[i].number), (mine[i].x, mine[i].y), mine[i].number)
+                                 for i, _j in pairs), _repeated_numbers(generated.pads))
+    for (i, j), label in zip(pairs, labels):
+        delta = library_compare._pad_delta(mine[i], aligned[i], theirs[j], tolerance)
+        number, other = str(mine[i].number), str(theirs[j].number)
+        names = list(delta.differences)
+        texts = list(_pad_difference_texts(delta))
+        if number != other:
+            # Review M3-1: a different number is a difference of its own,
+            # told first, as the by-number comparison tells it.
+            names.insert(0, 'number')
+            texts.insert(0, _pad_number_text(number, other))
+        in_place = in_place and 'centre' not in names and 'number' not in names
+        fabrication.append((label, delta.fabrication))
+        if (names or _fabrication_pin(number, delta.fabrication)) and number and number not in pins:
+            pins.append(number)
+        if names:
+            items.append((label, _apart_pad_line(number, label, (mine[i].x, mine[i].y), texts), texts,
+                          tuple(names)))
+    return items, pins, in_place, fabrication
+
+
+def _copperless_pad_lines(generated, reference, chosen, tolerance):
+    """(lines, items, pins, in_place, fabrication) of the copperless pads a correspondence leaves out (review RK3-F1).
+
+    NPTH holes and paste-only apertures (`_has_copper` False) never take
+    part in a correspondence. With as many on both sides they are paired
+    apart under the chosen placement and compared like the mounting lands
+    (`_apart_pair_lines`: differences as items, fabrication properties,
+    pins); otherwise the line says their shape and fabrication properties
+    were not compared. Before, they were only counted, never compared.
+    @note CONTRACT CHANGED 2026-11-22 (review M3-2, M3-3): returns
+        `items` for the row's one grouped pad list and `in_place` -- True
+        without copperless pads, or when as many are on both sides and each
+        keeps its partner's centre and number; False when the counts
+        differ -- so the headline says «Stessa disposizione dei pad» only
+        when the holes and apertures are in place too.
+    """
+    left = [[index for index, pad in enumerate(footprint.pads) if not _has_copper(pad)]
+            for footprint in (generated, reference)]
+    if not any(left):
+        return [], [], [], True, []
+    values = dict(generated=len(left[0]), reference=len(left[1]))
+    if len(left[0]) != len(left[1]):
+        return [tx('Pad senza rame (fori non metallizzati, aperture di sola pasta) esclusi dalla '
+                   'corrispondenza: {generated} nel footprint generato, {reference} in quello della '
+                   'libreria. Sono in numero diverso: non confrontati (né forma né proprietà di '
+                   'fabbricazione).', **values)], [], [], False, []
+    lines = [tx('Pad senza rame (fori non metallizzati, aperture di sola pasta) esclusi dalla '
+                'corrispondenza: {generated} nel footprint generato, {reference} in quello della '
+                'libreria; confrontati a parte, ciascuno con il più vicino.', **values)]
+    items, pins, in_place, fabrication = _apart_pair_lines(generated, reference, left, chosen, tolerance)
+    return lines, items, pins, in_place, fabrication
+
+
+class _Placement:
+    """The rigid placement `_apart_pair_lines` reads (mirrored, quarters, offset), built from a by-number comparison."""
+
+    def __init__(self, mirrored, quarters, offset):
+        """@brief Keep the placement of a by-number comparison.
+
+        @param mirrored True when the generated footprint is mirrored (X negated).
+        @param quarters Quarter turns, 0..3, KiCad's convention.
+        @param offset (ox, oy) mm: the generated origin in the reference's frame.
+        """
+        self.mirrored, self.quarters, self.offset = mirrored, quarters, offset
+
+
+def _unmatched_apart_lines(generated, reference, result, tolerance):
+    """The unmatched pads of the by-number path, compared apart by kind (review N3-5).
+
+    Returns (lines, items, pins, fabrication, generated indices, reference
+    indices). On the by-number path a pad of one number that only one side has stays
+    unmatched; mounting lands (`_mounting_land`: blank or «MP») and
+    copperless pads (`_has_copper` False) are often the same pads numbered
+    another way (blank pegs against the library's «MP»). Each kind is taken
+    apart: when both footprints have unmatched pads of that kind and as
+    many on each side, they are paired by cost under the comparison's own
+    placement (`_apart_pair_lines`: number difference first, shapes,
+    fabrication properties) and leave the «Pad solo nel …» lists -- their
+    indices come back so the caller removes them; when both have some but
+    not as many, one line says their shape and fabrication properties were
+    not compared and they stay in the lists. A kind present on one side
+    only is just listed, as before. Empty without
+    `FootprintComparison.only_generated_indices` (an older caller).
+    Before, blank pegs against «MP» at the same positions read only «solo
+    nel generato» / «solo nella libreria» and a ``pad_prop_mechanical`` on
+    the library's land was never named.
+    """
+    gen_left = tuple(getattr(result, 'only_generated_indices', ()))
+    ref_left = tuple(getattr(result, 'only_reference_indices', ()))
+    if len(gen_left) != len(result.only_generated) or len(ref_left) != len(result.only_reference):
+        return [], [], [], [], set(), set()
+    placement = _Placement(result.mirrored, result.rotation_deg // 90, result.origin_offset)
+    lines, items, pins, fabrication, gen_apart, ref_apart = [], [], [], [], set(), set()
+    kinds = (
+        (_mounting_land,
+         lambda values: tx('Piazzole di montaggio (rame senza numero o «MP») senza un pad dello stesso numero '
+                           "nell'altro footprint: {generated} nel footprint generato, {reference} in quello "
+                           'della libreria; confrontate a parte, ciascuna con la più vicina.', **values),
+         lambda values: tx('Piazzole di montaggio (rame senza numero o «MP») senza un pad dello stesso numero '
+                           "nell'altro footprint: {generated} nel footprint generato, {reference} in quello "
+                           'della libreria. Sono in numero diverso: non confrontate (né forma né proprietà '
+                           'di fabbricazione).', **values)),
+        (lambda pad: not _has_copper(pad),
+         lambda values: tx('Pad senza rame (fori non metallizzati, aperture di sola pasta) senza un pad dello '
+                           "stesso numero nell'altro footprint: {generated} nel footprint generato, "
+                           '{reference} in quello della libreria; confrontati a parte, ciascuno con il più '
+                           'vicino.', **values),
+         lambda values: tx('Pad senza rame (fori non metallizzati, aperture di sola pasta) senza un pad dello '
+                           "stesso numero nell'altro footprint: {generated} nel footprint generato, "
+                           '{reference} in quello della libreria. Sono in numero diverso: non confrontati '
+                           '(né forma né proprietà di fabbricazione).', **values)))
+    for belongs, compared_text, uncompared_text in kinds:
+        left = ([index for index in gen_left if belongs(generated.pads[index])],
+                [index for index in ref_left if belongs(reference.pads[index])])
+        if not (left[0] and left[1]):
+            # One side only: the «Pad solo nel …» list already tells it.
+            continue
+        values = dict(generated=len(left[0]), reference=len(left[1]))
+        if len(left[0]) != len(left[1]):
+            lines.append(uncompared_text(values))
+            continue
+        lines.append(compared_text(values))
+        kind_items, kind_pins, _in_place, kind_fabrication = _apart_pair_lines(
+            generated, reference, left, placement, tolerance)
+        items.extend(kind_items)
+        pins.extend(pin for pin in kind_pins if pin not in pins)
+        fabrication.extend(kind_fabrication)
+        gen_apart.update(left[0])
+        ref_apart.update(left[1])
+    return lines, items, pins, fabrication, gen_apart, ref_apart
+
+
+def _excluded_from_layout_text(mounting_in_place, copperless_in_place):
+    """The «… escluse/esclusi» clause of the «Stessa disposizione dei pad» headline, or None (review M3-2).
+
+    Names the pads apart from the correspondence that are NOT in place:
+    mounting lands (`_mounting_land_lines`), copperless pads
+    (`_copperless_pad_lines`) or both; None when both are in place, so the
+    headline can claim the whole layout.
+    """
+    if mounting_in_place and copperless_in_place:
+        return None
+    if copperless_in_place:
+        return tx('piazzole di montaggio escluse')
+    if mounting_in_place:
+        return tx('pad senza rame esclusi')
+    return tx('piazzole di montaggio e pad senza rame esclusi')
+
+
+def _renumbered_comparison_lines(generated, reference, reference_text, tolerance, fabrication_out=None):
+    """The detail lines and pins of «pads corresponding by position, other numbering», or None.
+
+    `fabrication_out`, when a list, receives the (label, (generated tokens,
+    reference tokens)) fabrication entries of the pairs under the chosen
+    correspondence, so the caller can name them in the remedy
+    (`_fabrication_remedy`, review LIB4-F1).
+
+    None when no rigid placement pairs the generated copper pads one to one
+    with the reference's (`copper_correspondences`), or when one keeps every
+    number (the numbering agrees with the positions: the by-number
+    comparison then already describes the difference). Otherwise the first
+    line says whether the layout is the same within the tolerance
+    (`same_layout`) or the pads only correspond by position with centres up
+    to X mm apart, and that the two numberings differ -- never which one is
+    right. «Same layout» covers the WHOLE copper only when the mounting lands
+    left out of the correspondence are in place too (`_mounting_land_lines`);
+    otherwise the headline says «mounting lands excluded» (generality audit
+    of G3c, finding 2: a moved or missing plated peg left a plain «same
+    layout» above the line that told it). Then the number map (only the renumbered pairs and how many keep
+    their number; every possible map, with how the copper is placed, when
+    the layout is symmetric), the scale lines when the positions are a
+    scaled copy (the whole layout, or a pitch, row spacing or neutral step
+    per axis, `_scale_lines`), the copperless pads
+    and the mounting lands left out, and the per-pad differences, the origin
+    and the courtyards measured under the chosen correspondence (the first
+    same layout, else the plainest).
+    @note CONTRACT CHANGED 2026-11-22 (review M3-2, M3-3): the copperless
+        pads qualify the headline like the mounting lands («pad senza rame
+        esclusi», «piazzole di montaggio e pad senza rame esclusi»,
+        `_excluded_from_layout_text`) when they moved, changed number or
+        are not as many on both sides; the per-pad differences of the
+        correspondence, of the mounting lands and of the copperless pads
+        are ONE grouped list capped at `PAD_LINES_SHOWN` lines, after the
+        count lines.
+    """
+    from . import library_compare
+    found = copper_correspondences(generated, reference, tolerance)
+    if not found or found[0].keeps_numbers:
+        return None
+    maps = []
+    for correspondence in found:
+        if all(correspondence.pin_map != known.pin_map for known in maps):
+            maps.append(correspondence)
+    # Same layouts first, the plainest first among equals.
+    maps.sort(key=lambda known: not known.same_layout)
+    chosen = maps[0]
+    mounting, mounting_items, mounting_pins, mounting_in_place, mounting_fabrication = _mounting_land_lines(
+        generated, reference, chosen, tolerance)
+    # Review RK3-F1: copperless pads are compared apart when they can be
+    # paired, else said not compared; review M3-2: whether they are in place
+    # qualifies the headline like the mounting lands.
+    copperless, copperless_items, copperless_pins, copperless_in_place, copperless_fabrication = (
+        _copperless_pad_lines(generated, reference, chosen, tolerance))
+    excluded = _excluded_from_layout_text(mounting_in_place, copperless_in_place)
+    lines = []
+    error = _mm_text(chosen.max_error_mm)
+    if len(maps) == 1:
+        transform = _correspondence_transform_text(chosen)
+        values = dict(reference=reference_text, map=_number_map_text(chosen.pin_map),
+                      transform=(_join('', [' (', transform, ')']) if transform else ''))
+        if chosen.same_layout and excluded is None:
+            lines.append(tx('Stessa disposizione dei pad di {reference}{transform}, ma le due numerazioni '
+                            'non coincidono. Pad generato → pad della libreria: {map}.', **values))
+        elif chosen.same_layout:
+            lines.append(tx('Stessa disposizione dei pad di {reference}{transform}, {excluded}, ma le due '
+                            'numerazioni non coincidono. Pad generato → pad della libreria: {map}.',
+                            excluded=excluded, **values))
+        else:
+            lines.append(tx('I pad corrispondono uno a uno per posizione a quelli di {reference}{transform}, '
+                            'ma le posizioni differiscono fino a {error} mm e le due numerazioni non '
+                            'coincidono. Pad generato → pad della libreria: {map}.', error=error, **values))
+        lines.extend(_scale_lines(chosen))
+    else:
+        if chosen.same_layout and excluded is None:
+            lines.append(tx('Stessa disposizione dei pad di {reference}, ma le due numerazioni non '
+                            'coincidono. La disposizione è simmetrica: la posizione da sola non dice quale '
+                            'pad corrisponde a quale. Corrispondenze possibili (pad generato → pad della '
+                            'libreria):', reference=reference_text))
+        elif chosen.same_layout:
+            lines.append(tx('Stessa disposizione dei pad di {reference}, {excluded}, ma le due numerazioni '
+                            'non coincidono. La disposizione è simmetrica: la posizione da sola non dice '
+                            'quale pad corrisponde a quale. Corrispondenze possibili (pad generato → pad '
+                            'della libreria):', reference=reference_text, excluded=excluded))
+        else:
+            lines.append(tx('I pad corrispondono uno a uno per posizione a quelli di {reference}, ma le '
+                            'posizioni differiscono fino a {error} mm e le due numerazioni non coincidono. '
+                            'La disposizione è simmetrica: la posizione da sola non dice quale pad '
+                            'corrisponde a quale. Corrispondenze possibili (pad generato → pad della '
+                            'libreria):', reference=reference_text, error=error))
+        for correspondence in maps:
+            transform = _correspondence_transform_text(correspondence) or (
+                tx('solo spostata') if any(abs(value) > tolerance + library_compare._FLOAT_NOISE_MM
+                                           for value in correspondence.offset)
+                # Review K7-7: no turn, no mirror and no shift is no «moved» at all.
+                else tx('né ruotata né specchiata'))
+            if correspondence.same_layout or not chosen.same_layout:
+                lines.append(tx('{transform}: {map}', transform=transform,
+                                map=_number_map_text(correspondence.pin_map)))
+            else:
+                lines.append(tx('{transform}: {map} (posizioni diverse fino a {error} mm)',
+                                transform=transform, map=_number_map_text(correspondence.pin_map),
+                                error=_mm_text(correspondence.max_error_mm)))
+        lines.append(tx('Le differenze qui sotto seguono la prima corrispondenza.'))
+        lines.extend(_scale_lines(chosen))
+    lines.extend(copperless)
+    offset = chosen.offset
+    if any(abs(value) > tolerance + library_compare._FLOAT_NOISE_MM for value in offset):
+        lines.append(tx("Origine diversa: l'origine del footprint generato cade in ({dx}; {dy}) nel "
+                        'footprint della libreria (stesso spostamento per tutti i pad).',
+                        dx=_mm_text(offset[0], True), dy=_mm_text(offset[1], True)))
+    pins = []
+    natural_key = library_compare.natural_key
+    pad_items, fabrication, pad_uncompared = [], [], set()
+    ordered = sorted(chosen.pairs, key=lambda pair: natural_key(generated.pads[pair[0]].number))
+    # «generated→library» names one land of a renumbered pair in a group;
+    # review LIB4-F4: a label whose generated number several pads share
+    # gets the generated pad's position, and so does the pad's own line;
+    # review RK3-F4: «several» counts every pad of the generated footprint.
+    repeated = _repeated_numbers(generated.pads)
+    labels = _positioned_labels(
+        (((_compared_pad_label(generated.pads[i].number) if generated.pads[i].number == reference.pads[j].number
+           else _join('→', [_compared_pad_label(generated.pads[i].number),
+                            _compared_pad_label(reference.pads[j].number)])),
+          (generated.pads[i].x, generated.pads[i].y), generated.pads[i].number) for i, j in ordered),
+        repeated)
+    own = _positioned_labels(((_compared_pad_label(generated.pads[i].number),
+                               (generated.pads[i].x, generated.pads[i].y), generated.pads[i].number)
+                              for i, _j in ordered), repeated)
+    for (i, j), label, own_label in zip(ordered, labels, own):
+        mine, theirs = generated.pads[i], reference.pads[j]
+        aligned = library_compare._board_pad(mine, chosen.mirrored, chosen.quarters, offset)
+        delta = library_compare._pad_delta(mine, aligned, theirs, tolerance)
+        pad_uncompared.update(delta.uncompared)
+        fabrication.append((label, delta.fabrication))
+        if mine.number != theirs.number and str(mine.number) and str(mine.number) not in pins:
+            pins.append(str(mine.number))
+        # Review RK3-F2: a pad whose non-informational fabrication property
+        # differs is in `pins` on this path too.
+        if delta.differences or _fabrication_pin(mine.number, delta.fabrication):
+            if str(mine.number) and str(mine.number) not in pins:
+                pins.append(str(mine.number))
+            texts = _pad_difference_texts(delta)
+            # Review N3-2: a blank number on either side has its own wording.
+            pad_items.append((label, _apart_pad_line(mine.number, own_label, (mine.x, mine.y), texts,
+                                                     other=theirs.number), texts, delta.differences))
+    # Review E-R1: pads with the same differences in one line, a bounded
+    # number of lines; review M3-3: the mounting lands and copperless pads
+    # compared apart share that one grouped, capped list (their count
+    # lines come first).
+    lines.extend(mounting)
+    lines.extend(_grouped_pad_lines(pad_items + mounting_items + copperless_items))
+    pins.extend(pin for pin in (*mounting_pins, *copperless_pins) if pin not in pins)
+    # Review RK3-F1: the mounting lands' and copperless pads' fabrication
+    # properties reach the fabrication line and the remedy like the others.
+    fabrication.extend(mounting_fabrication)
+    fabrication.extend(copperless_fabrication)
+    for layer in library_compare.COURTYARD_LAYERS:
+        if layer not in generated.courtyards and layer not in reference.courtyards:
+            continue
+        courtyard = library_compare._courtyard_delta(
+            layer, generated.courtyards.get(layer), reference.courtyards.get(layer),
+            chosen.mirrored, chosen.quarters, offset, tolerance)
+        if courtyard.different:
+            lines.append(tx('{aspect} {generated} invece di {reference}',
+                            aspect=tx('Courtyard') + ' ' + courtyard.layer,
+                            generated=_box_text(courtyard.generated),
+                            reference=_box_text(courtyard.reference)))
+    # Footprint-level settings, graphics and zones under the chosen
+    # correspondence: compared by geometry after its placement (review
+    # K7-2, E-R2/E-R4/E-R5); what cannot be placed is named as uncompared.
+    differences, uncompared, zone_aspects = library_compare._footprint_level(
+        generated, reference, chosen.mirrored, chosen.quarters, offset, tolerance)
+    uncompared = tuple(uncompared) + tuple(f'pad:{name}' for name in sorted(pad_uncompared))
+    lines.extend(_footprint_level_lines(differences, uncompared, zone_aspects))
+    lines.extend(_fabrication_lines(fabrication))
+    if fabrication_out is not None:
+        fabrication_out.extend(fabrication)
+    return lines, tuple(pins)
+
+
+def library_comparison_checks(footprint_text, reference, *, tolerance_mm=None, project_dir=None):
+    """@brief The «Confronto con la libreria KiCad» row: the footprint against a DECLARED library footprint.
+
+    @param footprint_text The component's .kicad_mod text (the bytes the
+        other footprint checks read), or None when it could not be read.
+    @param reference The library footprint the user declared for the
+        project, ``Library:Name`` (`library_compare.split_reference`); None
+        or blank when none was declared.
+    @param tolerance_mm Largest difference, mm, still «the same»; None for
+        `library_compare.DEFAULT_TOLERANCE_MM` (0 on lengths rounded to
+        KiCad's 1 nm unit, review L4-5: identical or different at the
+        resolution of the files, the deltas judged by the user).
+    @return [] without a declared reference (no row at all); otherwise ONE
+        row coded «library_compare», category «final», importance 3: OK when
+        the two footprints are the same within the tolerance; WARN with the
+        per-pad differences (reference minus generated, after the reported
+        turn, mirror and origin offset), the pads concerned as `pins` and a
+        remedy; SKIP when the reference is not a ``Library:Name``, cannot be
+        found through KiCad's library tables (the unknown path variable
+        named when one stopped the resolution), or a footprint cannot be
+        read.
+    @note Never an ERROR and never blocking: the official library may
+        differ on purpose (IPC lands against a datasheet's pattern, a
+        hand-soldering variant); the row is information for the final review.
+    @param project_dir Folder whose ``fp-lib-table`` is read first and
+        stands for ``${KIPRJMOD}`` (the component's project folder), or None
+        for KiCad's global table and the official layout only.
+    @note The reference is resolved with
+        `library_compare.resolve_reference_footprint`: the project table of
+        `project_dir` first, so a library registered only in the project
+        resolves, then KiCad's global table and the official layout.
+    @note CONTRACT CHANGED 2026-11-19: `project_dir` added; before, a
+        library registered only in the project's table was not found.
+    @note CONTRACT CHANGED 2026-11-20 (real run, defect 2 of agent B): when
+        the pairing BY NUMBER leaves moved pads or pads on one side only, the
+        pad SETS are also matched by position (`copper_correspondences`:
+        mirror X or not, quarter turns, centroid shift, every position on the
+        other pad's copper). When the copper matches under another numbering
+        the WARN says so, with the number map (every possible map when the
+        layout is symmetric), and gives the per-pad differences, origin and
+        courtyards under that correspondence, with a remedy that does not
+        call it a wrong geometry; `pins` are the generated pads renumbered or
+        differing. Before, the same copper numbered another way read only as
+        «Posizioni dei pad diverse» with pitch-sized offsets. A genuinely
+        different layout keeps the by-number report.
+    @note CONTRACT CHANGED 2026-11-20 (generality audit G3): «each centre on
+        the other pad's copper» only PROPOSES the pairs, among copper pads
+        only (NPTH holes and paste-only apertures left out and counted). The
+        row said «Stessa disposizione dei pad» only when every pair passed a
+        hole test (each hole contains the other's hole centre, both ways;
+        pads without a drill share their centre within `tolerance_mm`;
+        superseded by the next note);
+        otherwise it says the pads correspond one to one by position but
+        their positions differ by up to X mm. Both say the two numberings
+        differ and that the dimensioned drawing or the datasheet decides
+        which one is right; the remedy no longer calls it «not a geometry
+        error» nor asks to wire the symbol by the correspondence (a wrong
+        numbering of the GENERATED footprint looked harmless).
+    @note CONTRACT CHANGED 2026-11-20 (generality audit of G3b): ONE
+        criterion for every pad type. «Stessa disposizione dei pad» only
+        when every paired centre agrees within `tolerance_mm` (the by-number
+        comparison's own test) and no axis is a scaled copy; the hole-radius
+        verdict («each hole contains the other's centre») is gone -- it
+        called 2.50 vs 2.54 mm pitch rows the same layout. A systematic
+        scale gets its own line, «Passo diverso» / «Interasse delle file
+        diverso» along an axis with the estimated values and the accumulated
+        error. The map lists only the renumbered pairs (natural order, at
+        most `MAP_PAIRS_SHOWN`) and how many keep their number. Mounting
+        lands (blank or «MP») are paired apart and counted, so a generated
+        footprint without its plated pegs still gets a correspondence.
+    @note CONTRACT CHANGED 2026-11-21 (review E-R1, E-R2, E-R4, E-R5,
+        E-R6, E-R11): pads with the same differences share one line («N pad
+        (a, b, …): …»), at most `PAD_LINES_SHOWN` lines and then one line
+        listing the other differing pads; fabrication properties
+        (``pad_prop_*``) are one separate line that never makes the copper
+        differ (an OK row may carry it); graphics on copper, mask, paste
+        and ``Edge.Cuts`` and the zones are compared by geometry under the
+        same placement as the pads, the counts being items without a
+        partner and a zone line naming what differs; the uncompared line
+        no longer claims the footprints coincide; a ``KICAD<N>_*_DIR``
+        unresolved while an installation without a readable version exists
+        says so.
+    @note CONTRACT CHANGED 2026-11-21 (review L4-4, L4-7): a fabrication
+        property that changes KiCad's DRC or its assembly outputs
+        (castellated, fiducial, test point, press-fit, any property other
+        than ``pad_prop_bga``/``pad_prop_heatsink``,
+        `library_compare.INFORMATION_FABRICATION_PROPERTIES`) has a line of
+        its own and makes the row a WARN even when the copper is the same
+        («Rame uguale a …», the pads concerned as `pins`); the grouped pad
+        lines tell structural differences first and offsets last, the
+        closing line names the kinds left out (singular and plural apart);
+        the «Pad solo nel …» lists are capped (`_short_list`).
+    @note CONTRACT CHANGED 2026-11-21 (review LIB4-F1..F4, user decision
+        option b for F1): the fabrication properties are named by their
+        visible labels («meccanico», «castellato», …) and, when one makes
+        the row a WARN, the remedy names each such property and says that
+        KiCadGen writes no pad fabrication property, so it is set in KiCad's
+        footprint editor if the component needs it (`_fabrication_remedy`,
+        on every WARN path); before, it listed «castellato, fiducial, punto
+        di test, press-fit…» whatever differed and never «meccanico». A
+        label shared by several pads (thermal vias of one number) carries
+        the generated pad's position, «2 in (x; y)» (`_positioned_labels`;
+        the «Pad solo nel …» lists the position in their own footprint's
+        frame), and a label is named once per list (`_unique_labels`).
+    @note CONTRACT CHANGED 2026-11-21 (review RK3-F1, F2, F4, F5, F6, F8):
+        on the renumbered path the mounting lands and the copperless pads
+        left out of the correspondence are compared apart when as many are
+        on both sides (their differences, fabrication properties and pins
+        reach the row and the remedy), else the row says their shape and
+        fabrication properties were not compared; on every path a pad whose
+        non-informational fabrication property differs is in `pins`
+        (`_fabrication_pin`); a position is added to a label when its
+        number repeats among ALL the pads of that footprint, and every
+        position, the «Pad solo nel footprint della libreria» list's
+        included, is in the GENERATED footprint's frame; the fabrication
+        line says such properties «possono cambiare» (may change) KiCad's
+        DRC or the assembly files; the remedy names KiCad 10's own menu
+        path («Proprietà piazzola › Proprietà fabbricazione»); an absent
+        spoke angle reads as KiCad's default, «45 (predefinito)».
+    @note CONTRACT CHANGED 2026-11-22 (review M3-1..M3-7): on the
+        renumbered path a land paired apart whose number differs (blank
+        against «MP») is a difference («nessun numero invece di MP»), in
+        `pins` when the generated number is not blank, and not in place;
+        moved, renumbered or uncountable copperless pads qualify the «Stessa
+        disposizione dei pad» headline; the pads compared apart share the
+        row's grouped, capped pad list; a blank number reads «Pad senza
+        numero in (x; y)»; spoke angles are compared by their effective
+        values; a custom pad without an anchor has KiCad's circular one;
+        hatched fills, negative widths and ``gr_bbox`` read as KiCad 10
+        loads them (`library_compare`).
+    @note CONTRACT CHANGED 2026-11-22 (review N3-1..N3-5): pads compared
+        apart pair with the number in the cost (stacked front/back lands
+        pair by side); every blank-numbered pad line reads «Pad senza
+        numero in (x; y)», on the by-number path and on the renumbered one
+        («… (nella libreria 5)»; a blank library partner «Pad 5 (senza
+        numero nella libreria)»); spoke angles on the 45-degree grid are
+        compared in every pad frame and pads that cannot have spokes get
+        no default; on the by-number path, unmatched mounting lands and
+        copperless pads present on both sides in equal numbers are
+        compared apart (`_unmatched_apart_lines`) and leave the «Pad solo
+        nel …» lists, uneven ones are said not compared.
+    """
+    from . import library_compare
+    if not isinstance(reference, str) or not reference.strip():
+        return []
+    reference = reference.strip()
+    title = tx('Confronto con la libreria KiCad')
+    retry = tx('Scegli di nuovo il footprint di riferimento («Libreria:Nome») e controlla che le '
+               'librerie di KiCad siano installate.')
+    tolerance = library_compare.DEFAULT_TOLERANCE_MM if tolerance_mm is None else tolerance_mm
+
+    def skip(detail, remedy=retry):
+        """The one SKIP row of a comparison that could not be made."""
+        return [Check('SKIP', title, detail, 'final', IMPORTANCE_FINAL_REVIEW, remedy, None,
+                      'library_compare')]
+
+    parts = library_compare.split_reference(reference)
+    if parts is None:
+        return skip(tx('Riferimento dichiarato non valido: «{reference}» (atteso «Libreria:Nome»).',
+                       reference=reference))
+    if footprint_text is None:
+        return skip(tx('Footprint del componente non leggibile: confronto non eseguito.'), '')
+    try:
+        resolution = library_compare.resolve_reference_footprint(*parts, project_dir=project_dir)
+    except (OSError, ValueError):
+        resolution = library_compare.ReferenceResolution(None)
+    path = resolution.path
+    if path is None and resolution.unresolved and getattr(resolution, 'unversioned_installation', False):
+        # Review E-R11: an installation was found but its version cannot be
+        # read, so which KICAD<N> variables it defines is unknown and it is
+        # not used (`library_compare.installed_kicad_shares`): say so.
+        return skip(tx("Footprint {reference} non risolto: variabile {name} non risolta. È installato un "
+                       "KiCad di cui non si legge la versione: non si sa quali variabili KICAD<N> definisce, "
+                       "quindi non viene usato (impostala in KiCad, «Preferenze › Configura percorsi», o "
+                       "nell'ambiente).", reference=reference, name=', '.join(resolution.unresolved)))
+    if path is None and resolution.unresolved:
+        # A path variable KiCad would expand stayed unknown here: the library
+        # may well exist, so «not found» would be a false statement.
+        return skip(tx("Footprint {reference} non risolto: variabile {name} non risolta (impostala in "
+                       "KiCad, «Preferenze › Configura percorsi», o nell'ambiente).",
+                       reference=reference, name=', '.join(resolution.unresolved)))
+    if path is None:
+        return skip(tx('Footprint {reference} non trovato nelle librerie di KiCad.', reference=reference))
+    try:
+        generated = library_compare.read_footprint_text(footprint_text)
+        theirs = library_compare.read_footprint_file(path)
+        result = library_compare.compare_footprints(generated, theirs, tolerance)
+    except (OSError, ValueError):
+        # FootprintReadError is a ValueError: either side unreadable.
+        return skip(tx('Footprint {reference} non leggibile: confronto non eseguito.', reference=reference))
+    tolerance_text = _mm_text(result.tolerance_mm)
+    # The default tolerance is 0 on lengths rounded to KiCad's 1 nm unit
+    # (review L4-5): an exact comparison at the resolution of the files, said
+    # in words -- «tolleranza 0.000001 mm» (tolerance) read like a number
+    # nobody chose (D4 of 2026-11-20). A tolerance a caller declares is
+    # still printed.
+    exact = math.isclose(result.tolerance_mm, library_compare.DEFAULT_TOLERANCE_MM, rel_tol=0, abs_tol=1e-12)
+    # Review E-R1: fabrication properties are reported apart from the copper;
+    # review L4-4: only a property that changes DRC or outputs makes the
+    # row a WARN, the informational ones ride along with OK and WARN alike.
+    # Review LIB4-F4: a number shared by several compared pads gets the
+    # generated pad's position in every label of the row.
+    # Review RK3-F4: «shared» counts every pad of the generated footprint,
+    # matched or not, so a number repeated across a matched and an
+    # unmatched pad is positioned in both lists.
+    generated_repeated = _repeated_numbers(generated.pads)
+    pad_labels = dict(zip((id(pad) for pad in result.pads), _positioned_labels(
+        ((_compared_pad_label(pad.number), getattr(pad, 'position', None), pad.number) for pad in result.pads),
+        generated_repeated)))
+    entries = [(pad_labels[id(pad)], pad.fabrication) for pad in result.pads]
+    fabrication = _fabrication_lines(entries)
+    if result.identical and _fabrication_changes_outputs(entries):
+        # Review L4-4: the copper is the same, but a castellated, fiducial,
+        # test-point, press-fit or mechanical property (any one not declared
+        # informational) may change KiCad's DRC or its assembly outputs: WARN,
+        # the generated pads concerned as `pins`. Review LIB4-F1: the
+        # remedy names those properties and sends the user to KiCad, since
+        # KiCadGen writes none (`_fabrication_remedy`).
+        if exact:
+            detail = tx('Rame uguale a {reference} alla risoluzione dei file KiCad: {count} pad confrontati per '
+                        'numero, stessa origine e stesso courtyard.', reference=reference, count=len(result.pads))
+        else:
+            detail = tx('Rame uguale a {reference} entro {tolerance} mm: {count} pad confrontati per numero, '
+                        'stessa origine e stesso courtyard.', reference=reference, tolerance=tolerance_text,
+                        count=len(result.pads))
+        pins = tuple(dict.fromkeys(str(pad.number) for pad in result.pads
+                                   if _fabrication_pin(pad.number, pad.fabrication)))
+        return [Check('WARN', title, _join('\n', [detail, *fabrication]), 'final', IMPORTANCE_FINAL_REVIEW,
+                      _fabrication_remedy(entries), None, 'library_compare', pins)]
+    if result.identical:
+        if exact:
+            detail = tx('Uguale a {reference} alla risoluzione dei file KiCad: {count} pad confrontati per '
+                        'numero, stessa origine e stesso courtyard.', reference=reference, count=len(result.pads))
+        else:
+            detail = tx('Uguale a {reference} entro {tolerance} mm: {count} pad confrontati per numero, stessa '
+                        'origine e stesso courtyard.', reference=reference, tolerance=tolerance_text,
+                        count=len(result.pads))
+        detail = _join('\n', [detail, *fabrication])
+        return [Check('OK', title, detail, 'final', IMPORTANCE_FINAL_REVIEW, '', None, 'library_compare')]
+    lines = [tx('Differenze rispetto a {reference} (libreria meno generato, mm; confronto esatto alla '
+                'risoluzione dei file KiCad):', reference=reference) if exact else
+             tx('Differenze rispetto a {reference} (libreria meno generato, mm; tolleranza '
+                '{tolerance} mm):', reference=reference, tolerance=tolerance_text)]
+    renumbered = None
+    if result.moved_pads or result.only_generated or result.only_reference:
+        # The by-number pairing failed on positions or on the pad sets: the
+        # pads may still correspond by position under another numbering;
+        # which numbering is right is for the drawing to say, not the copper.
+        renumbered_fabrication = []
+        renumbered = _renumbered_comparison_lines(generated, theirs, reference, tolerance,
+                                                  fabrication_out=renumbered_fabrication)
+    if renumbered is not None:
+        more, pins = renumbered
+        lines.extend(more)
+        # Review LIB4-F1: a fabrication property KiCadGen cannot write is
+        # named in the remedy on this path too.
+        remedy = _join(' ', [part for part in (tx(
+            'Le due numerazioni dei pad non coincidono e la posizione dei pad non dice quale sia '
+            'giusta: lo decide il disegno quotato (o il datasheet) del componente. Controlla su quel '
+            'disegno la numerazione del footprint generato e confronta con esso anche le altre '
+            'differenze.'), _fabrication_remedy(renumbered_fabrication)) if part])
+        return [Check('WARN', title, _join('\n', lines), 'final', IMPORTANCE_FINAL_REVIEW, remedy, None,
+                      'library_compare', pins)]
+    if not result.transform_determined:
+        lines.append(tx('Meno di due pad con lo stesso numero: rotazione e origine non confrontabili.'))
+    if result.mirrored:
+        lines.append(tx('Il footprint generato coincide con quello della libreria solo specchiato: '
+                        'controlla se il disegno usato era una vista dal basso.'))
+    if result.rotation_deg:
+        lines.append(tx('Il footprint generato è ruotato: va girato di {angle}° per coincidere con '
+                        'quello della libreria.', angle=result.rotation_deg))
+    if result.origin_moved:
+        lines.append(tx("Origine diversa: l'origine del footprint generato cade in ({dx}; {dy}) nel "
+                        'footprint della libreria (stesso spostamento per tutti i pad).',
+                        dx=_mm_text(result.origin_offset[0], True),
+                        dy=_mm_text(result.origin_offset[1], True)))
+    elif result.transform_determined and len(result.moved_pads) >= 2:
+        # Several centres differ and no shift common to every pad explains
+        # them (`library_compare._common_offset`): a pitch or row-spacing
+        # error, never reported as an origin offset.
+        lines.append(tx("Posizioni dei pad diverse: nessuno spostamento comune dell'origine le spiega "
+                        '(scarti pad per pad, misurati dalle origini dei due footprint).'))
+    # Review L4-7: the lists are capped like the other pad lists
+    # (`_short_list`, «… e altri N»); every pad stays in `pins`.
+    # Review LIB4-F4/F2: pads of one number unmatched on one side carry
+    # their position, each label named once. Review RK3-F4: a number is
+    # «repeated» when more than one pad of that side's WHOLE footprint
+    # carries it, and every position of the row is in the GENERATED
+    # footprint's frame -- the one the user has open -- so a library-only
+    # pad is named where it would lie on the component's footprint (the
+    # inverse of the comparison's alignment, `to_generated_frame`).
+    def side_list(numbers, positions, repeated):
+        """The capped list of one side's unmatched pads, positioned where a number repeats."""
+        positions = tuple(positions) if len(positions) == len(numbers) else (None,) * len(numbers)
+        labels = _positioned_labels(((_compared_pad_label(number), position, number)
+                                     for number, position in zip(numbers, positions)), repeated)
+        return _short_list(_unique_labels(labels))
+
+    # Review N3-5: unmatched mounting lands and copperless pads present on
+    # both sides are compared apart (blank pegs against the library's «MP»)
+    # and leave the «Pad solo nel …» lists; their fabrication properties
+    # reach the fabrication line and the remedy.
+    apart_lines, apart_items, apart_pins, apart_fabrication, gen_apart, ref_apart = _unmatched_apart_lines(
+        generated, theirs, result, tolerance)
+    if apart_fabrication:
+        entries = entries + apart_fabrication
+        fabrication = _fabrication_lines(entries)
+
+    def still_unmatched(numbers, positions, indices, apart):
+        """(numbers, positions) of one side's unmatched pads not compared apart, in their order."""
+        numbers, positions, indices = tuple(numbers), tuple(positions), tuple(indices)
+        if not apart or len(indices) != len(numbers):
+            return numbers, positions
+        keep = [k for k, index in enumerate(indices) if index not in apart]
+        return (tuple(numbers[k] for k in keep),
+                tuple(positions[k] for k in keep) if len(positions) == len(numbers) else ())
+
+    only_generated, only_generated_at = still_unmatched(
+        result.only_generated, getattr(result, 'only_generated_positions', ()),
+        getattr(result, 'only_generated_indices', ()), gen_apart)
+    only_reference, only_reference_at = still_unmatched(
+        result.only_reference, getattr(result, 'only_reference_positions', ()),
+        getattr(result, 'only_reference_indices', ()), ref_apart)
+    if only_generated:
+        lines.append(tx('Pad solo nel footprint generato: {pads}', pads=side_list(
+            only_generated, only_generated_at, generated_repeated)))
+    if only_reference:
+        quarters = result.rotation_deg // 90
+        in_generated_frame = tuple(
+            library_compare.to_generated_frame(position, result.mirrored, quarters, result.origin_offset)
+            for position in only_reference_at)
+        lines.append(tx('Pad solo nel footprint della libreria: {pads}', pads=side_list(
+            only_reference, in_generated_frame, _repeated_numbers(theirs.pads))))
+    lines.extend(apart_lines)
+    pad_items = []
+    for pad in result.differing_pads:
+        texts = _pad_difference_texts(pad)
+        # Review N3-2: a blank number reads «Pad senza numero in (x; y)».
+        pad_items.append((pad_labels[id(pad)],
+                          _apart_pad_line(pad.number, pad_labels[id(pad)], getattr(pad, 'position', None),
+                                          texts), texts, pad.differences))
+    # Review E-R1: pads with the same differences in one line, a bounded
+    # number of lines (a 1925-ball BGA wrote one line per ball); review
+    # N3-5: the pads compared apart share that list.
+    lines.extend(_grouped_pad_lines(pad_items + apart_items))
+    for courtyard in result.courtyards:
+        if courtyard.different:
+            lines.append(tx('{aspect} {generated} invece di {reference}',
+                            aspect=tx('Courtyard') + ' ' + courtyard.layer,
+                            generated=_box_text(courtyard.generated),
+                            reference=_box_text(courtyard.reference)))
+    lines.extend(_footprint_level_lines(result.footprint_differences, result.uncompared,
+                                        getattr(result, 'zone_aspects', ())))
+    lines.extend(fabrication)
+    # CONTRACT CHANGED 2026-11-21 (review K7-4): `pins` are pads OF THE
+    # GENERATED footprint (the dialog labels them «pad»): the differing
+    # pads and the generated-only ones. A number only the library has is
+    # no pad of the component and stays in the detail text only.
+    # Review RK3-F2: and the pads whose non-informational fabrication
+    # property differs (`_fabrication_pin`), as on every other path.
+    # Review N3-5: the pads compared apart give their own pins
+    # (`_apart_pair_lines`: a numbered generated pad whose partner differs).
+    pins = tuple(dict.fromkeys(
+        str(number) for number in (*(pad.number for pad in result.pads
+                                     if pad.differences or _fabrication_pin(pad.number, pad.fabrication)),
+                                   *only_generated, *apart_pins) if str(number)))
+    # Review LIB4-F1: the copper remedy, then the fabrication properties
+    # KiCadGen cannot write, named, when one differs.
+    remedy = _join(' ', [part for part in (tx(
+        'La libreria ufficiale può differire di proposito (piazzole IPC, varianti per saldatura a '
+        'mano): confronta le differenze con il disegno quotato e correggi il footprint solo se è il '
+        'generato a sbagliare.'), _fabrication_remedy(entries)) if part])
+    return [Check('WARN', title, _join('\n', lines), 'final', IMPORTANCE_FINAL_REVIEW, remedy, None,
+                  'library_compare', pins)]
+
+
 @_stoppable_run
 def verify_component(directory, name, rows, *, pending=False, issues=(), emit=lambda result: None,
                      footprint_pending=False, model_offset=(0.0, 0.0, 0.0), document=None,
                      applied_symbol=None, footprint_missing=None, contact_witness=None,
                      pad_leads=None, installs=None, describe_error=None, estimated_pads=None,
-                     estimated_pad_numbers=None, stop_epoch=None):
+                     estimated_pad_numbers=None, stop_epoch=None, library_reference=None,
+                     library_tolerance_mm=None, exposed_pad_vias=None):
     """@brief Use scratch copies only; failed checks do not suppress independent checks.
 
     @param directory Component folder.
@@ -2801,6 +4901,16 @@ def verify_component(directory, name, rows, *, pending=False, issues=(), emit=la
     @param stop_epoch `current_stop_epoch()` captured when the caller
         created this run (its worker), or None for the epoch at entry; read
         by `_stoppable_run`, not by the body.
+    @param library_reference The KiCad library footprint the user DECLARED
+        for the project, ``Library:Name``, or None: with one, the row
+        «Confronto con la libreria KiCad» (`library_comparison_checks`,
+        never an ERROR) follows the footprint stage; without one, no row.
+    @param library_tolerance_mm Tolerance of that comparison, mm; None for
+        `library_compare.DEFAULT_TOLERANCE_MM`.
+    @param exposed_pad_vias Numbers of the exposed pads whose DECLARED
+        treatment has thermal vias (the footprint file carries no role):
+        a DRC hole finding on those vias names «Pad esposto…»; None or empty
+        keeps the general remedy (`drc_checks`).
     @note The three kicad-cli reads (footprint, applied symbol, symbol on
         disk) and the 3D import run on scratch COPIES, never on the project's
         files in place, each attempt in a fresh input and output folder whose
@@ -2935,7 +5045,7 @@ def verify_component(directory, name, rows, *, pending=False, issues=(), emit=la
         # could not be understood).
         add('WARN', tx('Modifiche non applicate'),
             tx('Il simbolo ha modifiche non ancora salvate: il controllo usa il simbolo salvato.'),
-            remedy=tx('Premi «Applica» nella scheda Simbolo elettrico per salvarle, poi ricontrolla.'),
+            remedy=tx('Premi «Applica» nella scheda Simbolo per salvarle, poi ricontrolla.'),
             code='symbol_draft_pending')
     if footprint_pending:
         add('WARN', tx('Modifiche non applicate'),
@@ -3399,8 +5509,13 @@ def verify_component(directory, name, rows, *, pending=False, issues=(), emit=la
             # so the check reads the footprint the library will receive.
             text = _decode_utf8(data, fp)
             _single_footprint(text)
-            pads = [_pad_geometry(pad) for pad in _children(text, 'pad')]
-            pad_ids = {p[0] for p in pads if len(p) > 2 and p[1] != 'np_thru_hole' and p[0]}
+            for pad in _children(text, 'pad'):
+                _pad_geometry(pad)
+            # The electrical numbers are those of COPPER lands, the same rule
+            # as the «Pad senza numero» row below (review of D1, 2026-11-22):
+            # a numbered paste-only or mask-only aperture is no pin, so it
+            # never shows as «solo footprint» against the symbol.
+            pad_ids = {pad.number for pad in _file_copper_pads(text) if pad.number and _has_copper(pad)}
             if not pad_ids:
                 raise ValueError(tx('Nessun pad elettrico trovato.'))
             add('OK', tx('Footprint su disco'), str(fp), code='footprint_file')
@@ -3419,7 +5534,11 @@ def verify_component(directory, name, rows, *, pending=False, issues=(), emit=la
             # The declared terminals against the holes the library receives.
             for result in lead_hole_checks(text, pad_leads):
                 publish(result)
-            if any(not p[0] and p[1] != 'np_thru_hole' for p in pads):
+            # Only a COPPER land without a number is excluded from the
+            # electrical match: a paste-only aperture («F.Paste», as the
+            # exposed-pad windows KiCadGen writes itself) carries no copper
+            # and is not a pad the warning talks about (real run 2026-11-22, D1).
+            if any(not pad.number and _has_copper(pad) for pad in _file_copper_pads(text)):
                 add('WARN', tx('Pad senza numero'), tx('Pad di rame senza numero esclusi dalla corrispondenza elettrica.'))
             models = _children(text, 'model')
             if not models and step.is_file() and installs is None:
@@ -3507,13 +5626,26 @@ def verify_component(directory, name, rows, *, pending=False, issues=(), emit=la
         except (OSError, ValueError, RuntimeError) as exc:
             add('ERROR', tx('Footprint su disco'), exc, code='footprint_file')
 
+        # The footprint against the library footprint the user declared
+        # (item 24): information for the final review, never an ERROR, so no
+        # entry in `BLOCKING_CHECKS`; no declared reference, no row.
+        # The component's own folder first, so a library registered only in
+        # its project table resolves.
+        for result in library_comparison_checks(footprint_text, library_reference,
+                                                tolerance_mm=library_tolerance_mm, project_dir=root):
+            publish(result)
+
         try:
             pins, body = symbol_inputs(rows, primary_names=primary_names)
-            from ..generators.symbol import symbol_pin_names_hidden
+            from ..generators.symbol import symbol_fields, symbol_pin_names_hidden
+            # The user's own fields belong to the file like the pins (item
+            # 15): a fallback written without them would compare equal to a
+            # file that lost them.
             symbol = applied_symbol if isinstance(applied_symbol, str) and applied_symbol else \
                 serialize_symbol(name, pins, footprint=f'KiCadGen:{name}', body=body,
                                  properties=symbol_property_positions(rows),
-                                 pin_names_hidden=symbol_pin_names_hidden(rows))
+                                 pin_names_hidden=symbol_pin_names_hidden(rows),
+                                 fields=symbol_fields(rows))
             ids = {str(p.number) for p in pins}
             if pad_ids is None:
                 add('SKIP', tx('Corrispondenza pin-pad'), tx('Footprint non leggibile.'), code='pin_pad')
@@ -3539,7 +5671,7 @@ def verify_component(directory, name, rows, *, pending=False, issues=(), emit=la
                     return ('WARN', detail, IMPORTANCE_BEFORE_PRODUCTION, export_remedy,
                             ACTION_REEXPORT_SYMBOL)
                 return ('ERROR', detail, IMPORTANCE_BLOCKS_USE,
-                        tx('Correggi il simbolo nella scheda «Simbolo elettrico» e premi «Applica», '
+                        tx('Correggi il simbolo nella scheda «Simbolo» e premi «Applica», '
                            'poi ripeti la verifica.'), None)
 
             # Defined before the reads: `symbol_problem` names it.
@@ -3740,7 +5872,8 @@ def verify_component(directory, name, rows, *, pending=False, issues=(), emit=la
                     board_pads, outline = preview_board_pads(preview.board_path.read_text(encoding='utf-8'))
                 except (OSError, ValueError, IndexError):
                     board_pads, outline = [], set()
-                for result in drc_checks(report, board_pads, overlap_pairs, outline):
+                for result in drc_checks(report, board_pads, overlap_pairs, outline,
+                                         frozenset(exposed_pad_vias or ())):
                     publish(result)
 
         # ERC of the preview schematic: the applied symbol placed alone.

@@ -31,6 +31,7 @@ from kicadgen.cad3d import kicad_models as km
 from kicadgen.cad3d import model_size_cache, process_log, step_generator
 from kicadgen.cad3d.body_params import Body3DParams
 from kicadgen.cad3d.step_generator import Cad3DError
+from tests.fake_step import FREECAD_STEP
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -656,7 +657,7 @@ def test_h7_an_ordinary_run_removes_its_parameter_file(monkeypatch, tmp_path):
     """@brief Negative: the normal path still writes the file for the child and removes it."""
     import tempfile
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    _arm_step(monkeypatch, tmp_path, "ISO-10303-21;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n")
+    _arm_step(monkeypatch, tmp_path, FREECAD_STEP)
     result = step_generator._run_freecad("Demo", [], Body3DParams(10.0, 8.0, 2.0), tmp_path / "out",
                                          freecadcmd_path=sys.executable)
     assert result["step_path"].is_file()
@@ -680,10 +681,17 @@ def test_h8_a_step_without_its_trailer_fails_and_ships_nothing(monkeypatch, tmp_
 
 def test_h8_a_complete_step_with_trailing_whitespace_is_accepted(monkeypatch, tmp_path):
     """@brief Negative: blank lines after the trailer are tolerated."""
-    _arm_step(monkeypatch, tmp_path, "ISO-10303-21;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\r\n\n  \n")
+    _arm_step(monkeypatch, tmp_path, FREECAD_STEP.rstrip("\n") + "\r\n\n  \n")
     result = step_generator._run_freecad("Demo", [], Body3DParams(10.0, 8.0, 2.0), tmp_path / "out",
                                          freecadcmd_path=sys.executable)
     assert result["step_path"].is_file()
+    # The same tolerance holds for the identity labelling: the file is named
+    # after its component, blank lines after the trailer kept.
+    data = result["step_path"].read_bytes()
+    assert b"PRODUCT('Demo','Demo'," in data
+    assert data.rstrip().endswith(b"END-ISO-10303-21;")
+    assert data[len(data.rstrip()):].count(b"\n") == 3
+    assert not any("nomi predefiniti" in warning for warning in result["warnings"])
 
 
 def _child_function(name):

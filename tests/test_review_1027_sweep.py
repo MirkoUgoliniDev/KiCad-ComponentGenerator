@@ -38,6 +38,7 @@ from kicadgen.cad3d.body_params import Body3DParams
 from kicadgen.core.package_geometry import PackageGeometry, PinSpec
 from kicadgen.generators.castellated_module import CastellatedModuleParams, CastellatedSide
 from kicadgen.generators.pin_header import PinHeaderParams
+from tests.fake_step import FREECAD_STEP
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -110,8 +111,11 @@ class FakeFreecadProcess:
 #: CONTRACT CHANGED 2026-10-29 (review H8): `_run_freecad` refuses a STEP
 #: without the closing ``END-ISO-10303-21;``, the structural proof that the
 #: writer finished, so the fake child writes a complete file, as FreeCAD does.
-COMPLETE_STEP_TEXT = ("ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\n"
-                      "END-ISO-10303-21;\n")
+#: CONTRACT CHANGED 2026-11-18: the run also names the model after its
+#: component, which needs FreeCAD's header and product chain; the text is the
+#: shared stand-in of a FreeCAD export (tests/fake_step.py), so a faked run
+#: carries no warning a real one would not have.
+COMPLETE_STEP_TEXT = FREECAD_STEP
 
 
 def fake_freecad_writing_the_step(monkeypatch, seen):

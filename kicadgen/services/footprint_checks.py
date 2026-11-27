@@ -51,6 +51,33 @@ Rules:
   only the footprint ITSELF from its own keepout, not the footprint's pads
   (pcbnew/drc/drc_engine.cpp, branch 10.0: «A footprint's own keepout never
   applies to that footprint», tested as item == parent footprint).
+- paste_opening (warning): pads with a paste layer whose aperture the local
+  margin and ratio make vanish. paste_oversize (warning): pads whose paste
+  aperture is larger than the copper. Both structural, no threshold.
+- mask_opening (warning): pads whose mask opening a negative margin makes
+  vanish. mask_bridge (warning, not a KLC rule): two pads of different
+  numbers whose mask openings touch or merge although their copper is
+  apart (KiCad's DRC reports the merged ones on a board, see
+  `check_mask_opening`). The remaining web of the other pairs is
+  a VALUE (`mask_webs`), judged by no constant here: the minimum a board
+  house keeps is its own figure.
+- Exposed pads (`check_exposed_pad`), judged on the pads' layers, so any
+  footprint holding the KiCad library's convention is judged (paste windows
+  = pads with a paste layer and no copper; thermal vias = plated pads
+  numbered like an SMD land whose copper holds their hole):
+  paste_window_outside (error): a window that overlaps a land's copper but
+  does not lie inside it -- paste printed beyond the copper. thermal_via_edge
+  (warning): a thermal via whose copper sticks out of every land of its
+  number -- it widens the land on every copper layer. thermal_via_paste
+  (warning): a paste aperture over or touching a thermal via's hole -- the
+  solder flows into the hole on reflow (wicking). All three are structural,
+  no threshold. The achieved paste coverage is a VALUE
+  (`exposed_pad_coverage`), judged by no constant, like the mask web.
+
+The mask and paste openings are the EFFECTIVE ones: the pad's local
+overrides, else the footprint's, else 0 (`core.footprint.solder_mask_margin`,
+`solder_paste_margins`; `mask_opening`, `paste_opening` here give the shape).
+The silk rule also reports ink inside a mask opening wider than the copper.
 """
 from __future__ import annotations
 
@@ -61,10 +88,12 @@ from types import SimpleNamespace
 from typing import Iterable, Optional, Sequence
 
 from ..core.footprint import (DIMENSION_TEXT_THICKNESS_MM, FpArc, FpCircle, FpCurve, FpDimension, FpLine,
-                              FpPoly, FpRect, FpText, FpTextBox, FpZone, Footprint, Pad, bezier_points,
-                              pad_copper_centre)
+                              FpPoly, FpRect, FpText, FpTextBox, FpZone, Footprint, LocalOverrides, Pad,
+                              bezier_points, pad_copper_centre, pad_mask_sides,
+                              pad_paste_sides, same_kicad_length, solder_mask_margin, solder_paste_margins)
 from ..core.kicad_text import KICAD_PEN_CLAMP_RATIO
-from ..core.package_geometry import _rotate_kicad, overlapping_pad_pairs, pad_copper_shape
+from ..core.package_geometry import (ROUNDRECT_RRATIO, _rotate_kicad, copper_separation, overlapping_pad_pairs,
+                                     pad_copper_shape, pad_outline)
 from ..core.silk import SILK_PAD_CLEARANCE_MM, pin_one
 from ..core.tht_estimates import MIN_ANNULAR_RING_MM, lead_passes, unverified_values
 from .klc_checks import Finding
@@ -144,7 +173,7 @@ _EPS = 1e-6
 
 #: Code -> Italian source of the remedy (translated through `tx`).
 GEOMETRY_HINTS = {
-    'pads_overlap': ('Nella scheda «Anteprima footprint» sposta uno dei due pad (trascinalo o scrivi la '
+    'pads_overlap': ('Nella scheda «Footprint» sposta uno dei due pad (trascinalo o scrivi la '
                      'posizione nel suo dialog) finché il rame non si tocca più.'),
     'silk_clearance': ('Sposta o accorcia il disegno sulla serigrafia (tasto destro sul disegno) oppure '
                        'portalo sul layer di fabbricazione: la serigrafia stampata sopra il rame non si legge '
@@ -176,6 +205,26 @@ GEOMETRY_HINTS = {
                        '0.80 mm, oppure spostalo sul layer di fabbricazione: il DRC di KiCad, con i valori '
                        'predefiniti della scheda, segnala i testi di serigrafia più bassi di 0.80 mm o con '
                        'tratto sotto 0.08 mm.'),
+    'paste_opening': ('Rivedi il margine e il rapporto della pasta saldante impostati sul pad o sul footprint: '
+                      'un rapporto di -0.5 (-50 %) o inferiore toglie tutta la pasta. Se il pad deve davvero '
+                      'restare senza pasta, puoi ignorare questo avviso.'),
+    'paste_oversize': ('Rivedi il margine e il rapporto della pasta saldante impostati sul pad o sul footprint: '
+                       'di norma la pasta è uguale al rame o più piccola. Lasciala più grande solo se il '
+                       'costruttore del componente lo chiede.'),
+    'mask_opening': ('Rivedi il margine del solder mask impostato sul pad o sul footprint: un margine negativo '
+                     'pari a metà del lato minore del pad chiude del tutto l’apertura e il pad non si può '
+                     'saldare.'),
+    'mask_bridge': ('Riduci il margine del solder mask impostato sui due pad o sul footprint finché tra le due '
+                    'aperture resta maschera. Se l’apertura unica è voluta (pad a passo molto fine), puoi '
+                    'ignorare questo avviso.'),
+    'paste_window_outside': ('Riduci la copertura della pasta o la misura delle finestre del pad esposto, oppure '
+                             'riporta le finestre dentro il pad: la pasta stampata fuori dal rame non salda e può '
+                             'lasciare sfere di lega sulla scheda.'),
+    'thermal_via_edge': ('Riduci il passo o il numero delle via termiche del pad esposto finché il loro rame resta '
+                         'dentro il pad: il rame che sporge allarga il pad verso i pad vicini.'),
+    'thermal_via_paste': ('Aumenta la distanza delle finestre di pasta dai fori delle via, oppure cambia il passo '
+                          'delle via perché cadano tra le finestre. Se le via sono riempite e chiuse in superficie '
+                          '(«filled and capped»), puoi ignorare questo avviso.'),
 }
 
 #: The silkscreen layers and the outer copper layer each one prints over.
@@ -265,25 +314,111 @@ def pad_copper(pad: Pad) -> tuple:
     """
     cx, cy = pad_copper_centre(pad)
     if pad.shape == "trapezoid" and pad.rect_delta is not None:
-        # KiCad (PAD::TransformShapeToPolygon): with delta (dx, dy) the
-        # corners of the half-size box move by dy/2 along X on the top and
-        # bottom sides, by dx/2 along Y on the left and right sides.
-        half_x, half_y = float(pad.size[0]) / 2, float(pad.size[1]) / 2
-        dx, dy = (float(v) for v in pad.rect_delta)
-        local = [(-half_x - dy / 2, half_y + dx / 2), (-half_x + dy / 2, -half_y - dx / 2),
-                 (half_x - dy / 2, -half_y + dx / 2), (half_x + dy / 2, half_y - dx / 2)]
-        angle = math.radians(float(pad.rotation or 0.0))
-        cos_a, sin_a = math.cos(angle), math.sin(angle)
-        core = []
-        for x, y in local:
-            rx, ry = _rotate_kicad(x, y, cos_a, sin_a)
-            core.append((cx + rx, cy + ry))
-        return core, 0.0
-    shape = pad.shape if pad.shape in ("circle", "oval", "roundrect", "rect") else "rect"
+        return _placed(_trapezoid_corners(pad), cx, cy, float(pad.rotation or 0.0)), 0.0
+    if pad.shape == "roundrect":
+        # The pad's OWN corner ratio (`_corner_ratio`), which a pad built
+        # directly may set to another value than the generators' 0.25.
+        width, height = float(pad.size[0]), float(pad.size[1])
+        return _box_shape(cx, cy, width, height, min(width, height) * _corner_ratio(pad),
+                          float(pad.rotation or 0.0))
+    shape = pad.shape if pad.shape in ("circle", "oval", "rect") else "rect"
     probe = SimpleNamespace(x_mm=cx, y_mm=cy, pad_length_mm=float(pad.size[0]),
                             pad_width_mm=float(pad.size[1]), shape=shape,
                             rotation_deg=float(pad.rotation or 0.0))
     return pad_copper_shape(probe)
+
+
+def _trapezoid_corners(pad: Pad) -> list:
+    """The four corners of a trapezoid pad in its own frame (centre at the origin, not rotated), mm.
+
+    KiCad (PAD::TransformShapeToPolygon): with delta (dx, dy) the corners
+    of the half-size box move by dy/2 along X on the top and bottom sides,
+    by dx/2 along Y on the left and right sides.
+    """
+    half_x, half_y = float(pad.size[0]) / 2, float(pad.size[1]) / 2
+    dx, dy = (float(v) for v in pad.rect_delta)
+    return [(-half_x - dy / 2, half_y + dx / 2), (-half_x + dy / 2, -half_y - dx / 2),
+            (half_x - dy / 2, -half_y + dx / 2), (half_x + dy / 2, half_y - dx / 2)]
+
+
+def _placed(local: Sequence, cx: float, cy: float, rotation_deg: float) -> list:
+    """Points of a pad's own frame turned by the KiCad pad angle and moved to the pad centre, mm."""
+    angle = math.radians(rotation_deg)
+    cos_a, sin_a = math.cos(angle), math.sin(angle)
+    placed = []
+    for x, y in local:
+        rx, ry = _rotate_kicad(x, y, cos_a, sin_a)
+        placed.append((cx + rx, cy + ry))
+    return placed
+
+
+def _corner_ratio(pad: Pad) -> float:
+    """Corner radius of a roundrect pad as a fraction of its smaller side, within KiCad's 0..0.5.
+
+    The pad's `roundrect_rratio`; `ROUNDRECT_RRATIO` (0.25, also KiCad's
+    default) when the pad does not state one.
+    """
+    ratio = getattr(pad, "roundrect_rratio", None)
+    try:
+        ratio = ROUNDRECT_RRATIO if ratio is None else float(ratio)
+    except (TypeError, ValueError):
+        ratio = ROUNDRECT_RRATIO
+    return min(max(ratio, 0.0), 0.5) if math.isfinite(ratio) else ROUNDRECT_RRATIO
+
+
+def _box_shape(cx: float, cy: float, width: float, height: float, radius: float, rotation_deg: float) -> tuple:
+    """A `width` x `height` mm box with corners of `radius` mm, as (core, radius) like `pad_copper_shape`.
+
+    The core is the box shrunk by the radius on every side; a degenerate
+    core (a disc's centre, a stadium's axis) keeps only its distinct points.
+    """
+    corners = pad_outline(cx, cy, width - 2 * radius, height - 2 * radius, rotation_deg)
+    core = []
+    for point in corners:
+        if all(math.hypot(point[0] - q[0], point[1] - q[1]) > 1e-12 for q in core):
+            core.append(point)
+    return core, radius
+
+
+def _inset_convex(points: Sequence, distance: float) -> Optional[list]:
+    """A convex polygon moved inwards by `distance` mm on every side, corners kept sharp; None when nothing is left.
+
+    Each side's line is moved inwards and the polygon is clipped by it
+    (Sutherland-Hodgman), so a side that the others overtake disappears: a
+    trapezoid can end as a triangle, as KiCad's own deflation does.
+    """
+    count = len(points)
+    centre = (sum(p[0] for p in points) / count, sum(p[1] for p in points) / count)
+    result = list(points)
+    for index in range(count):
+        (ax, ay), (bx, by) = points[index], points[(index + 1) % count]
+        nx, ny = by - ay, ax - bx
+        norm = math.hypot(nx, ny)
+        if norm == 0:
+            continue
+        nx, ny = nx / norm, ny / norm
+        # The normal that points to the inside, whatever the winding.
+        if (centre[0] - ax) * nx + (centre[1] - ay) * ny < 0:
+            nx, ny = -nx, -ny
+        depth = [(p[0] - ax) * nx + (p[1] - ay) * ny - distance for p in result]
+        clipped = []
+        for i, point in enumerate(result):
+            j = (i + 1) % len(result)
+            if depth[i] >= 0:
+                clipped.append(point)
+            if (depth[i] > 0 > depth[j]) or (depth[i] < 0 < depth[j]):
+                t = depth[i] / (depth[i] - depth[j])
+                clipped.append((point[0] + t * (result[j][0] - point[0]),
+                                point[1] + t * (result[j][1] - point[1])))
+        result = clipped
+        if len(result) < 3:
+            return None
+    # Corners that the clipping left on top of each other are one corner.
+    distinct = []
+    for point in result:
+        if all(math.hypot(point[0] - q[0], point[1] - q[1]) > _EPS for q in distinct):
+            distinct.append(point)
+    return distinct if len(distinct) >= 3 else None
 
 
 def copper_box(pad: Pad) -> tuple:
@@ -293,9 +428,279 @@ def copper_box(pad: Pad) -> tuple:
     @return The box; exact for the shapes `pad_copper` describes.
     """
     core, radius = pad_copper(pad)
+    return _shape_box((core, radius))
+
+
+def _shape_box(shape: tuple) -> tuple:
+    """Axis-aligned box (x0, y0, x1, y1), mm, of a (core, radius) shape."""
+    core, radius = shape
     xs = [point[0] for point in core]
     ys = [point[1] for point in core]
     return (min(xs) - radius, min(ys) - radius, max(xs) + radius, max(ys) + radius)
+
+
+# ── Solder mask and paste openings ─────────────────────────────────────────
+
+def pad_opening(pad: Pad, margin_x: float, margin_y: float) -> Optional[tuple]:
+    """@brief A pad's shape grown (or shrunk) by a margin per side, as (core points, radius), mm.
+
+    @param pad A `core.footprint.Pad`.
+    @param margin_x Margin along the pad's local X, mm per side (negative shrinks).
+    @param margin_y Margin along the pad's local Y, mm per side.
+    @return (core, radius) like `pad_copper`: the outline KiCad plots for
+        the pad on a mask or paste layer with these margins; None when
+        nothing is plotted (a side ``size + 2 x margin`` is not positive, or
+        a trapezoid is deflated away). With both margins 0 it is the copper
+        of `pad_copper`.
+    @note Every rule below was MEASURED on the outlines kicad-cli 10.0
+        plots (`fp export svg` on F.Mask and F.Paste, 2026-11-19: 2 x 1,
+        1 x 2, 1 x 1 and 3 x 1 mm pads, corner ratios 0.1, 0.25 and 0.5,
+        margins of both signs, equal and different on the two axes); none
+        is assumed. The mask and the paste layer follow the SAME rules: the
+        mask margin is simply always equal on the two axes. With
+        W x H = size + 2 x margin on each axis:
+        - circle: a disc of diameter W. oval: the stadium W x H (it turns
+          by 90 degrees when H exceeds W).
+        - rect: the rectangle W x H with corners rounded by the X margin
+          when that is POSITIVE (margin 0.05 -> arcs of 0.05; margins
+          0.1 / 0.2 on a 1 x 2 pad -> arcs of 0.1, not 0.2), sharp when it
+          is zero or negative, whatever the Y margin (0.1 / -0.1 -> arcs
+          of 0.1; -0.1 / 0.1 -> sharp).
+        - roundrect, margins EQUAL at the file's resolution (always so on
+          the mask): the true offset of the copper, corner radius = the
+          copper's + margin, sharp once that is not positive (2 x 1, ratio
+          0.25: +0.2 -> 0.45, -0.2 -> 0.05, -0.3 -> sharp).
+        - roundrect, margins DIFFERENT (a paste ratio on a pad that is not
+          square): the corner RATIO is kept on the new size, radius =
+          ratio x min(W, H) (2 x 1, ratio 0.25, paste ratio -0.2 -> 1.2 x
+          0.6 with corners of 0.15; a difference of 1 nm between the two
+          margins is enough to switch rule).
+        - trapezoid: the polygon offset by the X margin alone, the Y margin
+          ignored: outwards with corners rounded by the margin, inwards
+          with sharp corners, losing the sides that close (2 x 1 with
+          delta 0.4: -0.45 leaves a triangle).
+    @note Declared limit: a rect whose positive X margin exceeds half the
+        new height (possible only for paste, with a positive ratio and a
+        negative margin that nearly closes the other axis: 2 x 1, margins
+        +0.3 / -0.4) is plotted by KiCad as a self-crossing outline; it is
+        given here as the stadium W x H. No check measures a distance from
+        a paste aperture, so nothing depends on it.
+    """
+    margin_x, margin_y = float(margin_x), float(margin_y)
+    width = float(pad.size[0]) + 2 * margin_x
+    height = float(pad.size[1]) + 2 * margin_y
+    if width <= _EPS or height <= _EPS:
+        return None
+    cx, cy = pad_copper_centre(pad)
+    rotation = float(pad.rotation or 0.0)
+    if pad.shape == "trapezoid" and pad.rect_delta is not None:
+        local = _trapezoid_corners(pad)
+        if margin_x < 0:
+            local = _inset_convex(local, -margin_x)
+            if local is None:
+                return None
+        return _placed(local, cx, cy, rotation), max(margin_x, 0.0)
+    if pad.shape == "circle":
+        return [(cx, cy)], width / 2
+    if pad.shape == "oval":
+        radius = min(width, height) / 2
+    elif pad.shape == "roundrect":
+        ratio = _corner_ratio(pad)
+        if same_kicad_length(margin_x, margin_y):
+            radius = max(min(float(pad.size[0]), float(pad.size[1])) * ratio + margin_x, 0.0)
+        else:
+            radius = min(width, height) * ratio
+    else:
+        radius = max(margin_x, 0.0)
+    return _box_shape(cx, cy, width, height, min(radius, min(width, height) / 2), rotation)
+
+
+def mask_opening(pad: Pad, footprint_overrides: Optional[LocalOverrides] = None,
+                 board_margin_mm: float = 0.0) -> Optional[tuple]:
+    """@brief The solder mask opening of a pad as (core points, radius), mm.
+
+    @param pad A `core.footprint.Pad`.
+    @param footprint_overrides The footprint's `overrides`, or None.
+    @param board_margin_mm The board's mask expansion, used when neither the
+        pad nor the footprint sets one (`core.footprint.solder_mask_margin`).
+    @return The opening (`pad_opening` with the effective margin); None for
+        a pad without a mask layer or whose opening vanished.
+    """
+    if not pad_mask_sides(pad):
+        return None
+    margin = solder_mask_margin(pad, footprint_overrides, board_margin_mm)
+    return pad_opening(pad, margin, margin)
+
+
+def paste_opening(pad: Pad, footprint_overrides: Optional[LocalOverrides] = None,
+                  board_margin_mm: float = 0.0, board_ratio: float = 0.0) -> Optional[tuple]:
+    """@brief The solder paste aperture of a pad as (core points, radius), mm.
+
+    @param pad A `core.footprint.Pad`.
+    @param footprint_overrides The footprint's `overrides`, or None.
+    @param board_margin_mm The board's absolute paste clearance.
+    @param board_ratio The board's relative paste clearance.
+    @return The aperture (`pad_opening` with the effective margins of
+        `core.footprint.solder_paste_margins`); None for a pad without a
+        paste layer or whose aperture vanished.
+    """
+    if not pad_paste_sides(pad):
+        return None
+    return pad_opening(pad, *solder_paste_margins(pad, footprint_overrides, board_margin_mm, board_ratio))
+
+
+def mask_web(first: Pad, second: Pad, footprint_overrides: Optional[LocalOverrides] = None,
+             board_margin_mm: float = 0.0) -> Optional[float]:
+    """@brief Solder mask left between the openings of two pads, mm.
+
+    @param first A `core.footprint.Pad`.
+    @param second Another pad of the same footprint.
+    @param footprint_overrides The footprint's `overrides`, or None.
+    @param board_margin_mm The board's mask expansion (0 by default).
+    @return The distance between the two openings: positive when a strip of
+        mask (the «web», or mask dam) remains, zero or negative when the
+        openings touch or merge. None when the pads open the mask on no
+        common side, or one of them has no opening.
+    """
+    if not pad_mask_sides(first) & pad_mask_sides(second):
+        return None
+    openings = [mask_opening(pad, footprint_overrides, board_margin_mm) for pad in (first, second)]
+    if openings[0] is None or openings[1] is None:
+        return None
+    return copper_separation(openings[0], openings[1])
+
+
+def _box_gap(first: tuple, second: tuple) -> float:
+    """Distance, mm, between two axis-aligned boxes (0 when they overlap): a lower bound of the shapes' distance.
+
+    A lower bound of a web only where the web is positive: two overlapping
+    boxes give 0 whatever the (negative) web of the merged openings inside
+    them, so a search for the narrowest web prunes against
+    `_prune_floor`, never against a negative best web.
+    """
+    dx = max(first[0] - second[2], second[0] - first[2], 0.0)
+    dy = max(first[1] - second[3], second[1] - first[3], 0.0)
+    return math.hypot(dx, dy)
+
+
+def _prune_floor(best_web: float) -> float:
+    """The value a box distance must EXCEED for its pair to be skipped, given the best web found, mm.
+
+    Box distances are never negative (`_box_gap`), so they bound only the
+    positive part of a web: once the best web is negative (openings that
+    merge), a pair whose boxes overlap may still merge DEEPER and must be
+    measured. Pruning against the best web itself skipped those pairs
+    (review 2026-11-19: three pads with one deeper merge gave the shallower
+    one as the narrowest).
+    """
+    return max(best_web, 0.0)
+
+
+def _same_pin(first: Pad, second: Pad) -> bool:
+    """Whether two pads are pieces of one electrical pin: the same non-empty number."""
+    return bool(str(first.number).strip()) and str(first.number) == str(second.number)
+
+
+def mask_webs(footprint: Footprint, board_margin_mm: float = 0.0) -> list:
+    """@brief The solder mask web between each pad and its nearest neighbour, narrowest first.
+
+    @param footprint The footprint measured; its `overrides` and each pad's
+        are applied.
+    @param board_margin_mm The board's mask expansion, for pads that inherit
+        it (0 by default).
+    @return (web mm, pad index, pad index) tuples, one per pair that is the
+        nearest neighbour of at least one of its two pads, sorted by web;
+        [] with fewer than two openings. The first entry is the footprint's
+        smallest web.
+    @note Pads sharing one non-empty number are pieces of one pin (a split
+        exposed pad) and are not paired: mask between them separates no net.
+    @note NO THRESHOLD is applied here: the smallest mask web a board house
+        can keep depends on its process and on the mask colour, and KiCad's
+        own «solder mask minimum web width» is a board setting whose default
+        is 0. The value is exposed for the interface to show; judging it
+        belongs to a fab profile, not to a constant of this module.
+    @note COST: every pad is sorted against every other, O(n^2 log n) --
+        11.8 s on a 48 x 48 grid of 2304 pads (measured 2026-11-18). It is
+        a report to ask for, NOT something to run at every refresh of the
+        preview. For the one number an interface shows all the time, the
+        footprint's smallest web, use `narrowest_mask_web`, which sweeps.
+    """
+    openings = [mask_opening(pad, footprint.overrides, board_margin_mm) for pad in footprint.pads]
+    sides = [pad_mask_sides(pad) for pad in footprint.pads]
+    boxes = [None if opening is None else _shape_box(opening) for opening in openings]
+    present = [index for index, opening in enumerate(openings) if opening is not None]
+    exact: dict = {}
+    nearest: dict = {}
+    for i in present:
+        # Candidates by increasing box distance: a positive web can only be
+        # larger than it, so the scan stops at the first box farther than
+        # the best web found -- or than 0 once that web is negative
+        # (`_prune_floor`: overlapping boxes may hide a deeper merge).
+        candidates = sorted((_box_gap(boxes[i], boxes[j]), j) for j in present
+                            if j != i and sides[i] & sides[j]
+                            and not _same_pin(footprint.pads[i], footprint.pads[j]))
+        best = None
+        for bound, j in candidates:
+            if best is not None and bound > _prune_floor(best[0]):
+                break
+            key = (min(i, j), max(i, j))
+            if key not in exact:
+                exact[key] = copper_separation(openings[i], openings[j])
+            if best is None or exact[key] < best[0]:
+                best = (exact[key], key)
+        if best is not None:
+            nearest[best[1]] = best[0]
+    return sorted((web, i, j) for (i, j), web in nearest.items())
+
+
+def narrowest_mask_web(footprint: Footprint, board_margin_mm: float = 0.0) -> Optional[tuple]:
+    """@brief The footprint's smallest solder mask web, cheap enough for every refresh.
+
+    @param footprint The footprint measured; its `overrides` and each pad's
+        are applied.
+    @param board_margin_mm The board's mask expansion, for pads that inherit
+        it (0 by default).
+    @return (web mm, pad index, pad index) with the lower index first: the
+        same web as the first entry of `mask_webs` (the pair may be another
+        one when several pairs share that web); None when no two pads of
+        different pins open the mask on a common side.
+    @note The same pairing rules as `mask_webs` (pieces of one pin and pads
+        on opposite faces are not paired) and, like it, no threshold.
+    @note The openings' boxes are swept along the axis where the pads
+        spread wider, as `core.package_geometry.overlapping_pad_pairs`
+        does: a pair whose boxes are farther apart along that axis than the
+        best web found (than 0 once that web is negative: boxes that overlap
+        may enclose a deeper merge, see `_prune_floor`) cannot be narrower,
+        so each pad is measured against its neighbours only. The first pairs
+        met give a first web, and on a regular field that is already the
+        pitch gap.
+    """
+    openings = [mask_opening(pad, footprint.overrides, board_margin_mm) for pad in footprint.pads]
+    present = [index for index, opening in enumerate(openings) if opening is not None]
+    if len(present) < 2:
+        return None
+    sides = {index: pad_mask_sides(footprint.pads[index]) for index in present}
+    boxes = {index: _shape_box(openings[index]) for index in present}
+    spread_x = max(box[2] for box in boxes.values()) - min(box[0] for box in boxes.values())
+    spread_y = max(box[3] for box in boxes.values()) - min(box[1] for box in boxes.values())
+    lo, hi = (0, 2) if spread_x >= spread_y else (1, 3)
+    order = sorted(present, key=lambda index: boxes[index][lo])
+    best = None
+    for position, first in enumerate(order):
+        for second in order[position + 1:]:
+            if best is not None and boxes[second][lo] - boxes[first][hi] > _prune_floor(best[0]):
+                # Sorted by the low edge: every later box is farther still.
+                break
+            if not sides[first] & sides[second] or _same_pin(footprint.pads[first], footprint.pads[second]):
+                continue
+            # The box distance is a lower bound of a positive web only
+            # (`_prune_floor`).
+            if best is not None and _box_gap(boxes[first], boxes[second]) > _prune_floor(best[0]):
+                continue
+            web = copper_separation(openings[first], openings[second])
+            if best is None or web < best[0]:
+                best = (web, min(first, second), max(first, second))
+    return best
 
 
 # ── Distances ──────────────────────────────────────────────────────────────
@@ -540,11 +945,33 @@ def check_silk_clearance(footprint: Footprint, clearance: float = SILK_PAD_CLEAR
         B.SilkS ink against the pads with back copper (`SILK_COPPER_SIDE`,
         `pad_copper_sides`): ink printed on one face cannot cover copper on
         the other, so a back-only pad under front silk is not a finding.
+    @note The KLC clearance stays measured from the COPPER. A pad whose
+        effective mask margin is positive (`core.footprint.solder_mask_margin`)
+        opens the mask beyond its copper: ink that keeps the clearance but
+        lies inside that opening (possible only when the margin exceeds the
+        clearance, e.g. a fiducial) gets its own warning: silkscreen over a
+        mask opening is normally removed in fabrication, and KiCad's own
+        plotter offers it («Subtract soldermask from silkscreen», kicad-cli
+        `pcb export gerbers --subtract-soldermask`). Structural: the ink is
+        inside the opening or it is not; no threshold is added.
+        NOT a KLC rule (F5.1 speaks of pads and exposed copper) and NOT
+        confirmed by KiCad's DRC: kicad-cli 10.0 `pcb drc` reported nothing
+        for a silk ring inside the 0.5 mm mask expansion of a pad of its
+        own footprint (2026-11-18). A DECLARED extension of this rule to
+        the effective opening; remove it if it proves noisy.
     """
     # A mechanical hole has no copper for the silk to clash with.
     coppers = [pad_copper(pad) if has_copper(pad) else None for pad in footprint.pads]
     sides = [pad_copper_sides(pad) for pad in footprint.pads]
     boxes = [copper_box(pad) for pad in footprint.pads]
+    # The mask opening of the pads that open it WIDER than their copper (a
+    # positive effective margin): ink inside it is printed on bare laminate
+    # and clipped. With no margin the opening is the copper, already judged.
+    margins = [solder_mask_margin(pad, footprint.overrides) if has_copper(pad) else 0.0
+               for pad in footprint.pads]
+    openings = [mask_opening(pad, footprint.overrides) if margin > _EPS else None
+                for pad, margin in zip(footprint.pads, margins)]
+    mask_sides = [pad_mask_sides(pad) for pad in footprint.pads]
     findings = []
     for index, graphic in enumerate(footprint.graphics):
         copper_side = SILK_COPPER_SIDE.get(getattr(graphic, 'layer', None))
@@ -555,12 +982,13 @@ def check_silk_clearance(footprint: Footprint, clearance: float = SILK_PAD_CLEAR
             continue
         half_stroke = float(getattr(graphic, 'width', 0.0) or 0.0) / 2
         gx0, gy0, gx1, gy1 = graphic_box(graphic)
-        reach = clearance + half_stroke + _EPS
         for pad_index, copper in enumerate(coppers):
             if copper is None or copper_side not in sides[pad_index]:
                 continue
             # Boxes farther apart than the reach cannot violate it: the exact
             # distance is measured only for the few graphics near each pad.
+            # The reach covers the mask opening too when it is the wider.
+            reach = max(clearance, margins[pad_index]) + half_stroke + _EPS
             px0, py0, px1, py1 = boxes[pad_index]
             if gx0 > px1 + reach or px0 > gx1 + reach or gy0 > py1 + reach or py0 > gy1 + reach:
                 continue
@@ -579,6 +1007,19 @@ def check_silk_clearance(footprint: Footprint, clearance: float = SILK_PAD_CLEAR
                 findings.append(_finding('silk_clearance', 'warning', tx(
                     'Serigrafia a {gap:.2f} mm dal rame del pad {number} (KLC F5.1: almeno {minimum:.2f} mm).',
                     gap=max(gap, 0.0), number=number, minimum=clearance),
+                    pads=(pad_index,), graphics=(index,)))
+                continue
+            opening = openings[pad_index]
+            if opening is None or copper_side[0] not in mask_sides[pad_index]:
+                continue
+            # Far enough from the copper for the KLC, yet inside a mask
+            # opening wider than the clearance (a fiducial's): the ink
+            # overlaps the opening when its edge is inside it.
+            if min(segment_copper_distance(a, b, opening) for a, b in segments) - half_stroke < -_EPS:
+                number = footprint.pads[pad_index].number or '«»'
+                findings.append(_finding('silk_clearance', 'warning', tx(
+                    'Serigrafia dentro l’apertura del solder mask del pad {number}: dove la maschera è aperta '
+                    'la serigrafia di norma viene tolta in fabbricazione.', number=number),
                     pads=(pad_index,), graphics=(index,)))
     return findings
 
@@ -1359,6 +1800,403 @@ def check_pad_in_keepout(footprint: Footprint) -> list:
     return findings
 
 
+def _pad_numbers(footprint: Footprint, indices) -> str:
+    """The numbers of the pads at `indices`, comma separated, an unnumbered pad as «»."""
+    return ', '.join(str(footprint.pads[index].number) or '«»' for index in indices)
+
+
+def check_paste_opening(footprint: Footprint) -> list:
+    """@brief Paste apertures that the local margins make vanish, or larger than their pad.
+
+    @param footprint The footprint checked; its `overrides` and each pad's
+        are applied (`paste_opening`, board values 0).
+    @return At most two warnings. «paste_opening»: the pads that HAVE a
+        paste layer and for which KiCad plots no paste (`paste_opening` is
+        None: a side closed, or a trapezoid deflated away).
+        «paste_oversize»: the pads whose aperture is larger than the copper
+        (a positive effective margin on an axis; for a trapezoid the X
+        margin, the only one KiCad applies to it, see `pad_opening`).
+    @note Both are structural, not thresholds: an aperture exists or it
+        does not, and it is either inside the copper or beyond it. Both are
+        warnings, never errors: a pad left without paste on purpose, or
+        overprinted on purpose (some connectors ask for it), is a legitimate
+        explicit choice that the user must see. A pad without a paste layer
+        (through-hole, edge finger) and a paste-only aperture drawn as a pad
+        (no copper: KiCad applies no margin to it) are never listed.
+    """
+    vanished, oversize = [], []
+    for index, pad in enumerate(footprint.pads):
+        if not pad_paste_sides(pad):
+            continue
+        margins = solder_paste_margins(pad, footprint.overrides)
+        if pad_opening(pad, *margins) is None:
+            vanished.append(index)
+        elif margins[0] > _EPS / 2 or (margins[1] > _EPS / 2 and pad.shape != "trapezoid"):
+            # Half the tolerance per side: the aperture exceeds the copper
+            # by more than the tolerance over the whole axis.
+            oversize.append(index)
+    findings = []
+    if vanished:
+        findings.append(_finding('paste_opening', 'warning', tx(
+            'Pasta saldante: con il margine e il rapporto impostati l’apertura si annulla sui pad {numbers}, '
+            'che restano senza pasta.', numbers=_pad_numbers(footprint, vanished)), pads=vanished))
+    if oversize:
+        findings.append(_finding('paste_oversize', 'warning', tx(
+            'Pasta saldante: sui pad {numbers} l’apertura è più grande del rame (margine positivo).',
+            numbers=_pad_numbers(footprint, oversize)), pads=oversize))
+    return findings
+
+
+def check_mask_opening(footprint: Footprint) -> list:
+    """@brief Mask openings that a negative margin makes vanish, and openings of different pins that merge.
+
+    @param footprint The footprint checked; its `overrides` and each pad's
+        are applied (`mask_opening`, board expansion 0).
+    @return Warnings. «mask_opening» (at most one): the pads that have a
+        mask layer and for which KiCad plots no opening (a side closed, or
+        a trapezoid deflated away), so the pad stays under the mask and
+        cannot be soldered. «mask_bridge» (one per pair): two
+        pads with different non-empty numbers whose openings touch or
+        overlap on a common side, so no mask separates them.
+    @note «mask_bridge» uses no fab threshold: it reports only a web that
+        is gone (<= 0). Measured with kicad-cli 10.0 `pcb drc` (2026-11-18,
+        two 1 x 2 mm pads with 0.2 mm of copper gap): with 0.11 mm of
+        expansion on each (openings overlapping) KiCad reports
+        «solder_mask_bridge»; with 0.10 mm (openings exactly touching) and
+        with 0.05 mm it reports nothing. Corner to corner the web depends
+        on the ROUNDED corners of the openings (`pad_opening`): two 1 x 1
+        mm rect pads at (0, 0) and (1.15, 1.15) keep 0.052 mm of mask with
+        0.08 mm of expansion (KiCad's DRC reports nothing; sharp corners
+        would have merged) and merge with 0.11 mm (KiCad reports the
+        bridge; 2026-11-19). This check ALSO reports the
+        touching case, which KiCad does not: no mask is left there either,
+        so the message does not claim the DRC. It is a warning because the
+        bridge may be wanted (a gang opening over a fine-pitch row); the
+        remaining web of every other pair is a value, not a finding: see
+        `mask_webs`.
+    @note Declared limits: pads without a number (mechanical holes,
+        fiducials) are not paired, since they belong to no net; and the
+        verdict assumes the board adds no expansion of its own to the pads
+        that inherit it.
+    @note COST: the openings' boxes are swept along the axis where they
+        spread wider, as `core.package_geometry.overlapping_pad_pairs` does,
+        so only pairs whose boxes come within `_EPS` along that axis are
+        looked at: the same verdicts, in the same order, as testing every
+        pair, without the all-against-all loop on the GUI thread
+        (`check_footprint_geometry` runs at every refresh of the preview).
+    """
+    findings = []
+    vanished = []
+    for index, pad in enumerate(footprint.pads):
+        if pad_mask_sides(pad) and mask_opening(pad, footprint.overrides) is None:
+            vanished.append(index)
+    if vanished:
+        findings.append(_finding('mask_opening', 'warning', tx(
+            'Solder mask: con il margine impostato l’apertura si annulla sui pad {numbers}, che restano '
+            'coperti dalla maschera.', numbers=_pad_numbers(footprint, vanished)), pads=vanished))
+    # Openings merge only where one is WIDER than its copper: without a
+    # positive effective margin every opening lies within its pad, and pads
+    # whose copper is apart cannot bridge. The common footprint stops here.
+    if not any(solder_mask_margin(pad, footprint.overrides) > _EPS for pad in footprint.pads):
+        return findings
+    openings = [mask_opening(pad, footprint.overrides) for pad in footprint.pads]
+    sides = [pad_mask_sides(pad) for pad in footprint.pads]
+    boxes = [None if opening is None else _shape_box(opening) for opening in openings]
+    numbered = [index for index, pad in enumerate(footprint.pads)
+                if openings[index] is not None and str(pad.number).strip()]
+    if len(numbered) < 2:
+        return findings
+    spread_x = max(boxes[i][2] for i in numbered) - min(boxes[i][0] for i in numbered)
+    spread_y = max(boxes[i][3] for i in numbered) - min(boxes[i][1] for i in numbered)
+    lo, hi = (0, 2) if spread_x >= spread_y else (1, 3)
+    order = sorted(numbered, key=lambda index: boxes[index][lo])
+    candidates = []
+    for position, first in enumerate(order):
+        for second in order[position + 1:]:
+            # Sorted by the low edge: once a box starts more than `_EPS`
+            # past this one's end, every later box does too, and their box
+            # distance (at least that gap) is beyond `_EPS` as well.
+            if boxes[second][lo] - boxes[first][hi] > _EPS:
+                break
+            candidates.append((min(first, second), max(first, second)))
+    # Judged in pad order, the order an all-pairs loop meets them in, so the
+    # findings come out in the same order as before the sweep.
+    for i, j in sorted(candidates):
+        a, b = footprint.pads[i], footprint.pads[j]
+        if str(a.number) == str(b.number) or not sides[i] & sides[j]:
+            continue
+        # Boxes that are apart enclose openings that are apart: the exact
+        # distance is measured only for the few that are not.
+        if _box_gap(boxes[i], boxes[j]) > _EPS:
+            continue
+        if copper_separation(openings[i], openings[j]) > _EPS:
+            continue
+        # Copper that already touches is the «pads_overlap» error: the
+        # merged openings are its consequence, not a second finding. So a
+        # footprint without margins (opening = copper) never bridges.
+        if copper_separation(pad_copper(a), pad_copper(b)) <= _EPS:
+            continue
+        findings.append(_finding('mask_bridge', 'warning', tx(
+            'Pad {a} e pad {b}: le aperture del solder mask si toccano o si uniscono, tra i due non '
+            'resta maschera.', a=a.number, b=b.number),
+            pads=(i, j)))
+    return findings
+
+
+# ── Exposed pads: paste windows and thermal vias ───────────────────────────
+
+#: The paste side of a pad -> the copper layer its paste prints on.
+_PASTE_COPPER = {'F': 'F.Cu', 'B': 'B.Cu'}
+
+
+def _core_edges(core: Sequence) -> list:
+    """The edges of a (core, radius) core: one segment for two points, the closed outline for three or more."""
+    if len(core) == 2:
+        return [(core[0], core[1])]
+    return [(core[i], core[(i + 1) % len(core)]) for i in range(len(core))]
+
+
+def shape_depth(point, shape: tuple) -> float:
+    """@brief How far a point lies inside a (core, radius) shape, mm: positive inside, negative outside.
+
+    @param point (x, y), mm.
+    @param shape (core, radius) as `pad_copper` or `paste_opening` give it
+        (a convex core of 1, 2 or more points).
+    @return The distance from the point to the shape's edge, signed: a disc
+        of radius d centred at the point lies inside the shape exactly when
+        the depth is >= d.
+    """
+    core, radius = shape
+    if len(core) == 1:
+        return radius - math.hypot(point[0] - core[0][0], point[1] - core[0][1])
+    edges = _core_edges(core)
+    nearest = min(_point_segment_distance(point, a, b) for a, b in edges)
+    if len(core) >= 3 and _inside_convex(point, core):
+        return radius + nearest
+    return radius - nearest
+
+
+def shape_inside(inner: tuple, outer: tuple) -> bool:
+    """@brief Whether a (core, radius) shape lies inside another, within `_EPS`.
+
+    @param inner The shape tested (a paste aperture, a via's copper).
+    @param outer The convex shape that should hold it (a land's copper).
+    @return True when every disc of radius `inner` radius centred on a core
+        point of `inner` lies inside `outer`: exact for convex shapes, since
+        `inner` is the convex hull of those discs. Touching the edge counts
+        as inside (the library's vias are flush with the EP edge).
+    """
+    core, radius = inner
+    return all(shape_depth(point, outer) >= radius - _EPS for point in core)
+
+
+def shape_area(shape: tuple) -> float:
+    """@brief Area, mm2, of a (core, radius) shape: the convex core grown by its radius.
+
+    @param shape (core, radius): a point (disc), two points (stadium) or a
+        convex polygon (a rectangle with rounded corners, a trapezoid).
+    @return core area + core perimeter x radius + pi x radius^2 (Steiner's
+        formula for a convex set grown by a disc); a two-point core has no
+        area and a perimeter of twice its length.
+    """
+    core, radius = shape
+    area = 0.0
+    if len(core) >= 3:
+        count = len(core)
+        area = abs(sum(core[i][0] * core[(i + 1) % count][1] - core[(i + 1) % count][0] * core[i][1]
+                       for i in range(count))) / 2
+    if len(core) == 1:
+        perimeter = 0.0
+    elif len(core) == 2:
+        perimeter = 2 * math.hypot(core[1][0] - core[0][0], core[1][1] - core[0][1])
+    else:
+        perimeter = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in _core_edges(core))
+    return area + perimeter * radius + math.pi * radius * radius
+
+
+def _boxes_meet(first: tuple, second: tuple) -> bool:
+    """Whether two (x0, y0, x1, y1) boxes overlap or come within `_EPS`."""
+    return not (first[0] > second[2] + _EPS or second[0] > first[2] + _EPS
+                or first[1] > second[3] + _EPS or second[1] > first[3] + _EPS)
+
+
+def _smd_lands(footprint: Footprint) -> list:
+    """(index, copper, box, outer copper sides) of every SMD pad with outer copper: the pads a paste window or a thermal via can belong to."""
+    lands = []
+    for index, pad in enumerate(footprint.pads):
+        sides = pad_copper_sides(pad)
+        if pad.pad_type == 'smd' and sides:
+            copper = pad_copper(pad)
+            lands.append((index, copper, _shape_box(copper), sides))
+    return lands
+
+
+def paste_windows_by_land(footprint: Footprint) -> dict:
+    """@brief The paste windows of each land: paste apertures drawn as pads without copper, by the land they print on.
+
+    @param footprint The footprint read.
+    @return {land pad index: [window pad indices]}: a window (a pad with a
+        paste layer and no outer copper, the KiCad library's EP convention)
+        belongs to the FIRST SMD pad, in pad order, whose copper on the
+        paste's side it overlaps. A window that overlaps no such copper is
+        in no list (a paste-only pad may serve another purpose, e.g. a
+        pin-in-paste overprint around a through-hole pad).
+    """
+    candidates = [index for index, pad in enumerate(footprint.pads)
+                  if pad_paste_sides(pad) and not pad_copper_sides(pad)]
+    if not candidates:
+        # The common footprint stops here, before any copper is built: the
+        # rule runs at every refresh of the preview.
+        return {}
+    lands = _smd_lands(footprint)
+    result: dict = {}
+    for index in candidates:
+        pad = footprint.pads[index]
+        aperture = paste_opening(pad, footprint.overrides)
+        if aperture is None:
+            continue
+        box = _shape_box(aperture)
+        copper_sides = {_PASTE_COPPER[side] for side in pad_paste_sides(pad)}
+        for land, copper, land_box, sides in lands:
+            if sides & copper_sides and _boxes_meet(box, land_box) and copper_separation(aperture, copper) < -_EPS:
+                result.setdefault(land, []).append(index)
+                break
+    return result
+
+
+def exposed_pad_coverage(footprint: Footprint) -> list:
+    """@brief The paste coverage each land with paste windows achieves: a VALUE for the interface to show.
+
+    @param footprint The footprint measured; the footprint's and each pad's
+        paste overrides are applied (`paste_opening`, board values 0).
+    @return [(land pad index, coverage, window pad indices)] in land order,
+        for the lands that have at least one window (`paste_windows_by_land`):
+        coverage = (area of the windows' apertures + the land's own paste
+        aperture, if it keeps one) / the land's copper area, a fraction.
+    @note NO threshold judges it here, as for `mask_webs`: the coverage a
+        process wants depends on the stencil, the paste and the part, and the
+        user declares it (`core.exposed_pad.PasteWindows.coverage`). A
+        window that sticks out of the copper is counted whole (it is also
+        the error `paste_window_outside`); windows are assumed not to
+        overlap each other (the writer never makes them overlap).
+    """
+    result = []
+    for land, windows in sorted(paste_windows_by_land(footprint).items()):
+        pad = footprint.pads[land]
+        area = sum(shape_area(paste_opening(footprint.pads[index], footprint.overrides)) for index in windows)
+        own = paste_opening(pad, footprint.overrides) if pad_paste_sides(pad) else None
+        if own is not None:
+            area += shape_area(own)
+        result.append((land, area / shape_area(pad_copper(pad)), tuple(windows)))
+    return result
+
+
+def _hole_shape(pad: Pad) -> Optional[tuple]:
+    """The drilled hole of a pad as (core, radius), mm, at the hole position `at`; None without a hole."""
+    sides = _hole_sides(pad)
+    if sides is None:
+        return None
+    probe = SimpleNamespace(x_mm=float(pad.at[0]), y_mm=float(pad.at[1]), pad_length_mm=sides[0],
+                            pad_width_mm=sides[1], shape='circle' if sides[0] == sides[1] else 'oval',
+                            rotation_deg=float(pad.rotation or 0.0))
+    return pad_copper_shape(probe)
+
+
+def thermal_vias(footprint: Footprint) -> dict:
+    """@brief The thermal vias of a footprint, with the lands they sit in.
+
+    @param footprint The footprint read.
+    @return {via pad index: [land pad indices]}: a thermal via is a plated
+        pad («thru_hole») with a non-empty number whose hole centre lies in
+        the copper of at least one SMD pad of the SAME number -- the KiCad
+        library's convention (vias numbered like the EP). A plated pin of
+        its own number, or a via beside its land, is not one.
+    """
+    smd_numbers = {str(pad.number) for pad in footprint.pads if pad.pad_type == 'smd' and str(pad.number).strip()}
+    candidates = [index for index, pad in enumerate(footprint.pads)
+                  if pad.pad_type == 'thru_hole' and str(pad.number) in smd_numbers and _hole_sides(pad) is not None]
+    if not candidates:
+        # No plated pad shares a number with an SMD pad: no copper is built.
+        return {}
+    lands = _smd_lands(footprint)
+    result: dict = {}
+    for index in candidates:
+        pad = footprint.pads[index]
+        number = str(pad.number)
+        centre = (float(pad.at[0]), float(pad.at[1]))
+        holders = [land for land, copper, box, _sides in lands
+                   if str(footprint.pads[land].number) == number
+                   and box[0] - _EPS <= centre[0] <= box[2] + _EPS and box[1] - _EPS <= centre[1] <= box[3] + _EPS
+                   and shape_depth(centre, copper) >= -_EPS]
+        if holders:
+            result[index] = holders
+    return result
+
+
+def check_exposed_pad(footprint: Footprint) -> list:
+    """@brief Paste windows outside their land, thermal vias outside it, paste over a via hole.
+
+    @param footprint The footprint checked; the paste overrides are applied.
+    @return «paste_window_outside» (error, one per land): windows of the
+        land (`paste_windows_by_land`) that do not lie inside its copper --
+        paste printed beyond the copper does not solder and leaves solder
+        balls. «thermal_via_edge» (warning, one per number): thermal vias
+        (`thermal_vias`) whose copper lies inside no land of their number --
+        it widens the land on every copper layer, towards the neighbouring
+        pads. «thermal_via_paste» (warning, one per number): thermal vias
+        whose HOLE a paste aperture (a window or a land's own paste) covers
+        or touches -- the solder flows into the hole on reflow (wicking)
+        and the joint is starved.
+    @note All three are structural, without a threshold: inside or not,
+        covered or not. The distance the program's own windows keep from
+        the holes (`core.exposed_pad.DEFAULT_VIA_PASTE_CLEARANCE_MM`) is a
+        declared default of the writer, not a rule judged here. A via that
+        is filled and capped may take paste: the remedy says so.
+    """
+    findings = []
+    for land, windows in sorted(paste_windows_by_land(footprint).items()):
+        copper = pad_copper(footprint.pads[land])
+        outside = [index for index in windows
+                   if not shape_inside(paste_opening(footprint.pads[index], footprint.overrides), copper)]
+        if outside:
+            findings.append(_finding('paste_window_outside', 'error', tx(
+                'Pad {number}: {count} finestre di pasta escono dal rame del pad.',
+                number=footprint.pads[land].number or '«»', count=len(outside)), pads=(land, *outside)))
+    vias = thermal_vias(footprint)
+    if not vias:
+        return findings
+    edge: dict = {}
+    for via, holders in vias.items():
+        copper = pad_copper(footprint.pads[via])
+        if not any(shape_inside(copper, pad_copper(footprint.pads[land])) for land in holders):
+            edge.setdefault(str(footprint.pads[via].number), []).append(via)
+    for number, indices in edge.items():
+        findings.append(_finding('thermal_via_edge', 'warning', tx(
+            'Pad {number}: {count} via termiche escono dal rame del pad.', number=number, count=len(indices)),
+            pads=indices))
+    apertures = []
+    for index, pad in enumerate(footprint.pads):
+        if pad_paste_sides(pad):
+            aperture = paste_opening(pad, footprint.overrides)
+            if aperture is not None:
+                apertures.append((index, aperture, _shape_box(aperture)))
+    covered: dict = {}
+    for via in vias:
+        hole = _hole_shape(footprint.pads[via])
+        box = _shape_box(hole)
+        over = [index for index, aperture, aperture_box in apertures
+                if _boxes_meet(box, aperture_box) and copper_separation(hole, aperture) <= _EPS]
+        if over:
+            vias_of, apertures_of = covered.setdefault(str(footprint.pads[via].number), ([], set()))
+            vias_of.append(via)
+            apertures_of.update(over)
+    for number, (indices, over) in covered.items():
+        findings.append(_finding('thermal_via_paste', 'warning', tx(
+            'Pad {number}: la pasta saldante copre o tocca il foro di {count} via termiche: in rifusione la '
+            'lega scende nel foro.', number=number, count=len(indices)), pads=(*indices, *sorted(over))))
+    return findings
+
+
 def check_footprint_geometry(footprint: Footprint) -> list:
     """@brief Run every geometric rule on a footprint: errors first, then warnings.
 
@@ -1370,6 +2208,7 @@ def check_footprint_geometry(footprint: Footprint) -> list:
     findings = []
     for check in (check_pads_overlap, check_hole_vs_lead, check_silk_clearance, check_courtyard_enclosure,
                   check_annular_ring, check_estimated_pads, check_pin_one_marker, check_silk_stroke_width,
-                  check_silk_text_size, check_pad_in_keepout):
+                  check_silk_text_size, check_pad_in_keepout, check_paste_opening, check_mask_opening,
+                  check_exposed_pad):
         findings.extend(check(footprint))
     return sorted(findings, key=lambda f: 0 if f.severity == 'error' else 1)

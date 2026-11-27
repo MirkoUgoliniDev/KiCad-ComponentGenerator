@@ -533,13 +533,31 @@ def test_the_stroke_width_menu_dialog_has_the_shared_bounds(fp, monkeypatch):
 
 # ── P7: E with several pads ────────────────────────────────────────────
 
-def test_e_with_several_selected_pads_opens_the_first(fp, monkeypatch):
+def _two_pads_with_spies(fp, monkeypatch):
+    """Two package pads; the single-pad and multi-pad dialogs replaced by recorders."""
     fp.package_geometry = PackageGeometry(family="soic", body_length_mm=15, body_width_mm=10,
                                           pins=[PinSpec("1", -3.0, -2.0, 1.2, .6), PinSpec("2", 3.0, -2.0, 1.2, .6)])
     fp._draw_preview()
-    opened = []
-    monkeypatch.setattr(fp, "_edit_package_pad", lambda index: opened.append(index))
+    single, several = [], []
+    monkeypatch.setattr(fp, "_edit_package_pad", lambda index: single.append(index))
+    monkeypatch.setattr(fp, "_edit_package_pads_dialog", lambda indices: several.append(list(indices)))
+    return single, several
+
+
+def test_e_with_several_selected_pads_opens_one_dialog_for_all(fp, monkeypatch):
+    """CONTRACT CHANGED 2026-11-19 (item 9): E with several pads opens ONE dialog of their
+    shared fields for every selected pad, no longer the first pad's own dialog."""
+    single, several = _two_pads_with_spies(fp, monkeypatch)
     fp._select_footprint_pad(1)
     fp._select_footprint_pad(0, additive=True)
     assert len(fp._fp_selected_pads()) == 2
-    assert fp._edit_footprint_target_properties() is True and opened == [fp._fp_selected_pads()[0]]
+    assert fp._edit_footprint_target_properties() is True
+    assert several == [list(fp._fp_selected_pads())] and single == []
+
+
+def test_e_with_one_selected_pad_opens_its_own_dialog(fp, monkeypatch):
+    """Negative twin: one selected pad keeps its own dialog, never the multi-pad one."""
+    single, several = _two_pads_with_spies(fp, monkeypatch)
+    fp._select_footprint_pad(1)
+    assert fp._edit_footprint_target_properties() is True
+    assert single == [1] and several == []

@@ -21,6 +21,10 @@ same body. A height that is an estimate (`component_state.height_is_estimated`)
 is marked «stimata» in its cell; changing it by hand records it as the
 user's reading (`component_state.mark_height_measured`).
 
+Identity: the stable uid of a row (`component_state.COMPONENT_UID_KEY`)
+travels with the row's hidden data through every edit made here, a removed
+row takes its uid away with it, and a body added by hand gets a new one.
+
 A cell nobody edited gives back the SOURCE value exactly as it was, missing
 or None included: the cell has to show something (a missing height shows the
 new body's 0.6 mm, a missing colour #303030, a rotation of -90 reads 270°),
@@ -31,7 +35,8 @@ from copy import deepcopy
 
 from PyQt6.QtCore import pyqtSignal
 
-from .component_state import height_is_estimated, mark_height_measured, mark_height_placeholder
+from .component_state import (COMPONENT_UID_KEY, height_is_estimated, mark_height_measured,
+                              mark_height_placeholder, new_component_uid)
 from ..services.smd_component_classifier import drop_classifier_identity
 from .theme import spin_box_width_for_values
 from PyQt6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QDialogButtonBox,
@@ -209,6 +214,9 @@ class ComponentEditorDialog(QDialog):
         """Add a body by hand; its height is a placeholder until typed."""
         component = dict(NEW_COMPONENT)
         mark_height_placeholder(component)
+        # A new body is a new identity, born with the row: no edit made in
+        # this dialog before «Applica» (Apply) can then be taken for another body.
+        component[COMPONENT_UID_KEY] = new_component_uid()
         self._add_row(component, original=False)
 
     def _remove_selected(self) -> None:

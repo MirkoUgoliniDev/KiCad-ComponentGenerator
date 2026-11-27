@@ -54,8 +54,16 @@ def test_five_workflow_tabs_include_electrical_symbol(window):
     """
     from kicadgen.gui.component_state import BoundedValue
     assert window.tabs.count() == 6
-    assert (gui.TAB_PROJECT, gui.TAB_PREVIEW, gui.TAB_SYMBOL, gui.TAB_MODEL_3D, gui.TAB_KICAD, gui.TAB_EXPORTS) == (0, 1, 2, 3, 4, 5)
-    assert window.tabs.tabText(gui.TAB_MODEL_3D) == window.i18n.tr("tab.model3d.name")
+    # Symbol before footprint (user, 2026-11-27): the order KiCad works in.
+    assert (gui.TAB_PROJECT, gui.TAB_SYMBOL, gui.TAB_PREVIEW, gui.TAB_MODEL_3D, gui.TAB_KICAD, gui.TAB_EXPORTS) == (0, 1, 2, 3, 4, 5)
+    for index, key in gui.TAB_TITLE_KEYS.items():
+        assert window.tabs.tabText(index) == window.i18n.tr(key), key
+    # Each page sits at its constant: the footprint view at TAB_PREVIEW, the symbol tab at TAB_SYMBOL.
+    assert window.tabs.widget(gui.TAB_PREVIEW).isAncestorOf(window.preview_view)
+    assert window.tabs.widget(gui.TAB_SYMBOL).isAncestorOf(window.symbol_tab)
+    # Negative twin: neither page sits in the other's tab.
+    assert not window.tabs.widget(gui.TAB_SYMBOL).isAncestorOf(window.preview_view)
+    assert not window.tabs.widget(gui.TAB_PREVIEW).isAncestorOf(window.symbol_tab)
     for name in ('footprint_subtabs', 'label_summary', 'btn_generate', 'table_sides',
                  'table_components', 'table_annotations', 'log_text',
                  'model_3d_settings_scroll'):
@@ -121,6 +129,13 @@ def test_3d_data_is_kept_without_editors(window):
     assert window.btn_terminal_detail.isHidden() and window.btn_lead_refinement.isHidden()
 
 
+#: Estimated pads each acquired layout leaves on its footprint, declared (review of
+#: 2026-11-27, T4: the expectation was read from the state under test). The matrix
+#: reads every pad from its data; the castellated fixture's three half-hole pads carry
+#: the assumed overhang, marked as an estimate (`castellated_module`, «Pad stimati»).
+ESTIMATED_PADS = {'matrix': 0, 'castellated': 3}
+
+
 @pytest.mark.parametrize('layout', ['matrix', 'castellated'])
 def test_standard_starts_exactly_once_after_extract_thread_finished(window, monkeypatch, layout):
     begin(window, monkeypatch)
@@ -147,7 +162,12 @@ def test_standard_starts_exactly_once_after_extract_thread_finished(window, monk
     overlay = window.analysis_overlay
     assert overlay.is_holding_completed()
     assert overlay._step_current == len(overlay._step_labels) == 4
-    assert "✓ 3" in overlay.steps_plain_text()
+    # Every step ends ticked «✓»; only the footprint step may read «⚠», and only when
+    # the footprint has estimated pads to check (2026-11-27).
+    marks = [line[0] for line in overlay.steps_plain_text().splitlines() if not line.startswith(" ")]
+    footprint = window._generation_step_of["footprint"]
+    assert window._held_card_estimated_pads == ESTIMATED_PADS[layout]
+    assert marks == ["⚠" if index == footprint and ESTIMATED_PADS[layout] else "✓" for index in range(4)]
     assert not overlay.is_abortable()
     overlay.close_button.click()
     assert overlay.isHidden()
@@ -409,8 +429,13 @@ def test_the_proposed_name_waits_for_a_click_and_never_opens_a_modal(window, mon
 
     _rename_to(window, monkeypatch, 'AutoModule')
     assert window._component_name() == 'AutoModule'
-    assert any('Rinomina automatica' in line for line in
-               window.ai_progress_text.toPlainText().splitlines())
+    # CONTRACT CHANGED 2026-11-22 (real run, D4): the rename is the user's,
+    # so the line says «Progetto rinominato», never «Rinomina automatica».
+    lines = window.ai_progress_text.toPlainText().splitlines()
+    assert any('Progetto rinominato' in line and 'documenti spostati' in line for line in lines)
+    assert not any('Rinomina automatica' in line for line in lines)
+    # One line says the rename (review of D4): never a bare twin beside the documents line.
+    assert sum('Progetto rinominato' in line for line in lines) == 1
     window._on_error('test stopped')
     window._on_generation_finished()
 

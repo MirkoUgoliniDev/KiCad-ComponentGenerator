@@ -37,6 +37,14 @@ the exact files, the lens, the forbidden actions, the output format and the
 limit (15 findings). Brief them as peers: what is already known (open items
 in HANDOFF), what to ignore.
 
+**Each brief names the agent's test slot** (binding user rule, 2026-11-20,
+`.claude/rules/tests.md`): «run tests only with
+`--basetemp=.venv/pytest-work/agent-<N>`», with a different N (1-8) for
+each agent running at the same time. Agents beyond the eighth are told to
+give no `--basetemp` at all (pytest's own temp folder). Never let an agent
+invent a base temp name: tests/conftest.py refuses it, and a slot shared by
+two concurrent runs is refused as busy.
+
 ## 3. While they run
 
 Do not read or edit files inside their scopes. Work on `.claude/`, docs

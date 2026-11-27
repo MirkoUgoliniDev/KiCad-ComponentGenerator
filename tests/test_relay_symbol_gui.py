@@ -7,7 +7,7 @@ made, and the «Simbolo funzionale» toggle goes back to the box or recomposes.
 import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from kicadgen.generators.symbol import PIN_NAMES_HIDDEN_KEY
+from kicadgen.generators.symbol import PIN_NAMES_HIDDEN_KEY, PIN_STACK_HIDDEN_KEY
 from kicadgen.generators.symbol_relay import COMPOSED_KEY
 from tests.ui_flow_helpers import package_extraction, prepare, run_extraction, soic_geometry
 
@@ -102,6 +102,52 @@ def test_the_toggle_reflects_the_rows_not_the_option(window, monkeypatch, tmp_pa
     window._toggle_functional_symbol(True)
     assert window._functional_symbol() is False and not _action(window).isChecked()
     assert window.pinout[0]["symbol_position"] == [-12.7, 7.62], "the symbol is unchanged"
+
+
+def _stack_the_nc_pins(window, user_hidden=()):
+    """Composed relay rows with pins 4 and 7 (both «NC») stacked as «Impila i pin selezionati» does.
+
+    Pin 4 stays visible, pin 7 takes pin 4's point and is hidden BY the stack (provenance key); every
+    pin of `user_hidden` is hidden by the user (hidden flag, no provenance) before the stack.
+    """
+    rows = [dict(row) for row in window.pinout]
+    by_pin = {row["pin"]: row for row in rows}
+    for number in user_hidden:
+        by_pin[number]["symbol_pin_hidden"] = True
+    anchor = by_pin["4"]
+    stacked = by_pin["7"]
+    stacked["symbol_position"] = list(anchor["symbol_position"])
+    stacked["symbol_angle"] = anchor.get("symbol_angle")
+    if not stacked.get("symbol_pin_hidden"):
+        stacked["symbol_pin_hidden"] = True
+        stacked[PIN_STACK_HIDDEN_KEY] = True
+    window.pinout = rows
+
+
+def test_the_box_shows_again_a_pin_hidden_only_by_a_stack(window, monkeypatch, tmp_path):
+    """Review finding 3 (2026-11-19): going back to the box drops the stack, so the pin it hid is shown
+    again; the pin the user hid on purpose stays hidden (no provenance, a declared attribute)."""
+    prepare(window, monkeypatch, tmp_path, "K8")
+    run_extraction(window, package_extraction(soic_geometry(), pinout=DPDT))
+    _stack_the_nc_pins(window, user_hidden=("5",))
+    window._toggle_functional_symbol(False)
+    rows = {row["pin"]: row for row in window.pinout}
+    assert not rows["7"].get("symbol_pin_hidden"), "a stack member must not stay hidden alone on the box"
+    assert not any(row.get(PIN_STACK_HIDDEN_KEY) for row in rows.values())
+    assert rows["5"].get("symbol_pin_hidden") is True, "the user's own hidden pin stays hidden"
+    assert not any(key.startswith("symbol_") for number, row in rows.items() if number != "5" for key in row)
+
+
+def test_a_stack_member_the_user_had_hidden_stays_hidden_on_the_box(window, monkeypatch, tmp_path):
+    """Negative: pin 7 was hidden by the user BEFORE the stack (no provenance): the stack did not hide
+    it, so dropping the stack does not show it."""
+    prepare(window, monkeypatch, tmp_path, "K9")
+    run_extraction(window, package_extraction(soic_geometry(), pinout=DPDT))
+    _stack_the_nc_pins(window, user_hidden=("7",))
+    window._toggle_functional_symbol(False)
+    rows = {row["pin"]: row for row in window.pinout}
+    assert rows["7"].get("symbol_pin_hidden") is True
+    assert not rows["7"].get(PIN_STACK_HIDDEN_KEY)
 
 
 def test_every_relay_reason_template_is_a_catalogue_key():

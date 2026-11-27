@@ -110,7 +110,7 @@ def test_a_symbol_draft_names_the_symbol_tab_as_the_remedy(window, monkeypatch, 
     window.field_reference.setText("RLY")
     window._refresh_output_actions()
     reason = window._install_block_reason()
-    assert "scheda «Simbolo elettrico»" in reason
+    assert "scheda «Simbolo»" in reason
     window.btn_apply_metadata.click()
     assert _symbol_property(symbol, "Reference") != "RLY"   # the save refused the draft
     assert window._metadata_not_applied()

@@ -31,6 +31,7 @@ from kicadgen.generators.castellated_module import (
 from kicadgen.generators.package import ESTIMATED_BODY_CENTRE_NOTE, build_package
 from kicadgen.generators.pin_header import PinHeaderParams, build_pin_header
 from kicadgen.services import kicad_library, messages
+from tests.fake_step import FREECAD_STEP
 
 
 # -- helpers -----------------------------------------------------------------
@@ -391,10 +392,11 @@ write("mesh", data["mesh_path"], MESH)
 print("KICADGEN_MESH_OK:" + data["mesh_path"], flush=True)
 """
 
-_STEP = ("ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n"
-         "#1 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) );\n"
-         "#10 = MANIFOLD_SOLID_BREP('Body',#11);\n#11 = CLOSED_SHELL('',());\n"
-         "ENDSEC;\nEND-ISO-10303-21;\n")
+#: CONTRACT CHANGED 2026-11-18: a run also names the STEP after its component
+#: (`step_generator.label_step_file`). The child writes a file shaped like a
+#: FreeCAD export, so that step succeeds as on a real model and the ONLY
+#: thing that can warn here is the preview JSON under test.
+_STEP = FREECAD_STEP
 
 
 @pytest.mark.parametrize("mesh,coloured", [
@@ -412,7 +414,10 @@ def test_a_bad_preview_json_only_skips_the_colours(monkeypatch, tmp_path, mesh, 
     step = out / "Demo.3dshapes" / "Demo.step"
     assert step.is_file() and result["step_path"] == step
     assert ("COLOUR_RGB" in step.read_text(encoding="utf-8")) is coloured
-    assert bool(result["warnings"]) is not coloured
+    # A valid preview gives a run without ANY warning; a bad one exactly the
+    # warning of the colours, and nothing else rides along with it.
+    assert ["senza colori" in warning for warning in result["warnings"]] == (
+        [] if coloured else [True])
 
 
 def test_shield_can_is_checked_like_a_board_module():

@@ -24,7 +24,8 @@ def setup_board(window, monkeypatch):
 
 def test_symbol_tab_saves_pinout_types_and_exports_matching_ids(window, monkeypatch, tmp_path):
     setup_board(window, monkeypatch)
-    assert TAB_PREVIEW < TAB_SYMBOL < TAB_MODEL_3D
+    # Symbol before footprint before STEP model (user, 2026-11-27): the order KiCad works in.
+    assert TAB_SYMBOL < TAB_PREVIEW < TAB_MODEL_3D
     tab = window.symbol_tab
     before = deepcopy(window.pinout)
     tab.table.item(0, 1).setText('VCC')
@@ -59,7 +60,14 @@ def test_save_failure_restores_pinout_and_export_rechecks_physical_mapping(windo
     assert window.symbol_tab.has_pending_edits()
     assert 'non salvato' in window.symbol_tab.status.text()
     window.symbol_tab.cancel_button.click()
-    monkeypatch.setattr(window, '_symbol_pad_ids', lambda: ['unexpected'])
+    # CONTRACT CHANGED (review 2026-11-19, M1): the export re-checks the
+    # physical mapping against the pads of the APPLIED footprint -- the
+    # .kicad_mod the symbol file ships beside -- read by
+    # `_applied_symbol_pad_ids`, no longer against the pads the preview
+    # shows (`_symbol_pad_ids`, which include an unapplied footprint draft).
+    # The protection is the same: pads that changed since the rows were
+    # applied refuse the export before the file dialog opens.
+    monkeypatch.setattr(window, '_applied_symbol_pad_ids', lambda: ['unexpected'])
     monkeypatch.setattr(QFileDialog, 'getSaveFileName', lambda *a: (_ for _ in ()).throw(AssertionError('invalid export')))
     window._export_electrical_symbol()
     assert 'corrispondere' in window.symbol_tab.status.text()

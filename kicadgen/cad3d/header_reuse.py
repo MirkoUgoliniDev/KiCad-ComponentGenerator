@@ -33,6 +33,30 @@ def _digest(value):
                                      default=_default).encode('utf-8')).hexdigest()
 
 
+def _physical_inputs(inputs):
+    """Drop from the keyed inputs what says who a mounted body is, not what it is.
+
+    `inputs` is the JSON form `[type name, params, body, context]`. The
+    mounted components of the parameters and of the body are `ComponentBox`
+    records; their identity (uid) and the declared provenance of their
+    height are not inputs of the build -- the same solid comes out whatever
+    they say -- so they take no part in the key: a snapshot saved before
+    those fields existed stays valid, and a project whose rows got their
+    uids only in memory keeps the fast path. The field names are the
+    owner's (`component_state.COMPONENT_BOX_PROVENANCE_FIELDS`), never a
+    second list here. Changed in place and returned.
+    """
+    # Pure data, no widget: the rows' module names the fields once.
+    from ..gui.component_state import COMPONENT_BOX_PROVENANCE_FIELDS
+    for owner in inputs[1:3]:
+        components = owner.get('components') if isinstance(owner, dict) else None
+        for component in components if isinstance(components, list) else ():
+            if isinstance(component, dict):
+                for field in COMPONENT_BOX_PROVENANCE_FIELDS:
+                    component.pop(field, None)
+    return inputs
+
+
 def _stamp(path):
     info = Path(path).stat()
     return [info.st_size, info.st_mtime_ns]
@@ -63,8 +87,9 @@ class HeaderModelReuse:
         try:
             physical = asdict(body)
             physical.pop('show_pins_3d', None)
-            self.inputs = json.loads(json.dumps([type(params).__name__, params, physical, context],
-                                               default=_default, allow_nan=False))
+            self.inputs = _physical_inputs(json.loads(json.dumps(
+                [type(params).__name__, params, physical, context],
+                default=_default, allow_nan=False)))
             self.key = _digest(self.inputs)
         except (ValueError, TypeError, OverflowError):
             pass

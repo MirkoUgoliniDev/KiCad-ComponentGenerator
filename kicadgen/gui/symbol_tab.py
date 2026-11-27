@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import Path
+import csv
 import hashlib
 import json
 import math
@@ -12,15 +13,32 @@ import tempfile
 import time
 from PyQt6 import sip
 from PyQt6.QtCore import QEvent, Qt, pyqtSignal, QSize, QPoint, QRectF, QPointF, QItemSelectionModel
-from PyQt6.QtGui import (QPalette, QAction, QColor, QContextMenuEvent, QFont, QPainter, QPen, QIcon)
-from PyQt6.QtWidgets import (QHBoxLayout, QGridLayout, QFrame, QScrollArea, QAbstractItemView, QComboBox, QGraphicsScene, QGraphicsView, QHeaderView, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QLabel, QMenu, QToolButton, QSplitter, QTableWidget, QTableWidgetItem, QListWidget, QToolBar, QSizePolicy, QVBoxLayout, QWidget, QLineEdit, QCheckBox)
+from PyQt6.QtGui import (QPalette, QAction, QColor, QContextMenuEvent, QFont, QKeySequence, QPainter, QPen, QIcon)
+from PyQt6.QtWidgets import (QHBoxLayout, QGridLayout, QFrame, QScrollArea, QAbstractItemView, QComboBox, QGraphicsScene, QGraphicsView, QHeaderView, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QLabel, QMenu, QPushButton, QToolButton, QSplitter, QTableWidget, QTableWidgetItem, QListWidget, QToolBar, QSizePolicy, QVBoxLayout, QWidget, QLineEdit, QCheckBox)
 
 from ..generators.symbol import (ELECTRICAL_TYPES, PIN_GRID_MM, PIN_NAMES_HIDDEN_KEY, PROPERTIES_KEY, PROPERTY_KEYS,
                                  symbol_pin_names_hidden,
                                  PROPERTY_ANCHOR_BOTTOM_LEFT, PROPERTY_ANCHOR_FIELD, property_anchors,
                                  normalize_pins, property_texts, symbol_inputs, layout_symbol,
                                  symbol_property_positions, primary_pin_names_enabled,
-                                 set_primary_pin_names, summarize_pin_notes)
+                                 set_primary_pin_names, summarize_pin_notes,
+                                 DEFAULT_PIN_GRAPHIC_STYLE, PIN_GRAPHIC_STYLES, PIN_GRAPHIC_STYLE_KEY,
+                                 pin_graphic_style_of, pin_style_marks,
+                                 LAYOUT_ROW_KEYS, PIN_RAIL_KEY, PIN_RAILS, POWER_PIN_TYPES,
+                                 arrange_by_function, pin_rail_of, pin_stack_problem, pin_stacks,
+                                 PIN_STACK_HIDDEN_KEY, PIN_STACK_SHOWN_KEY, PinStackError, lone_hidden_power_pins,
+                                 rows_without_orphan_stack_flags, SYMBOL_FIELDS_KEY, custom_field_positions,
+                                 fields_to_rows_value, pin_side, row_stack_groups, symbol_fields,
+                                 validate_symbol_fields, readable_symbol_fields, FIELDS_INCONSISTENT,
+                                 two_column_side)
+from . import symbol_pin_table
+from .symbol_pin_table import (COLUMN_HIDDEN, COLUMN_KEYS, COLUMN_NAME, COLUMN_NUMBER, COLUMN_RAIL, COLUMN_SIDE,
+                               COLUMN_SOURCES, COLUMN_STACK, COLUMN_STYLE, COLUMN_TYPE, RAIL_NONE_TOKEN,
+                               ChoiceDelegate, CsvDamagedUtf8Error, CsvEncodingError, CsvFormatError,
+                               clipboard_cell, header_word,
+                               natural_key, plan_paste, records_text, split_tsv_reading, vocabulary)
+from .symbol_fields_editor import SymbolFieldsEditor
+from .status_row import ElidedLabel, StatusRowLayout
 from ..core.kicad_text import KICAD_PIN_NUMBER_ANCHOR_MM, SCHEMATIC_DEFAULT_PEN_MM, kicad_unescape
 from .kicad_text_item import REFERENCE_PX, cap_height_px, kicad_text_item, reference_font, text_baseline_px
 from . import canvas_menus
@@ -46,10 +64,19 @@ from .theme import BLUE
 #: never overlap (a pointing area, like a pad's copper in the footprint).
 PIN_MEASURE_HIT_MM = 0.635
 
+from .footprint_view import SIDE_PANEL_WIDTH_PX, TOOL_ICON_PX
+
 #: Width in px of the right column (palette above, «Proprietà» below; plan
 #: docs/footprint-drawing-kicad-plan.md C3). It was 150 px for the palette
-#: alone; 200 px leaves the properties fields readable at three icons a row.
-PANEL_COLUMN_WIDTH = 200
+#: alone, then 200 px. CONTRACT CHANGED 2026-11-19 (item 6): the width of the
+#: footprint preview's side panel, one value for the three tabs
+#: (`footprint_view.SIDE_PANEL_WIDTH_PX`, 250 px).
+PANEL_COLUMN_WIDTH = SIDE_PANEL_WIDTH_PX
+
+#: Tooltip of «Tabella pin/pad» (item 19), the same text in the symbol and
+#: the footprint bars (Italian source).
+PIN_PAD_TABLE_TOOLTIP = ('Tabella pin/pad: ogni pin del simbolo accanto al pad del footprint con lo stesso '
+                         'numero; segnala i pin senza pad e i pad senza pin.')
 
 #: Magnet radius of the object snap, in SCREEN pixels (plan B1): an alias of
 #: the ONE reach both tabs use (`object_snap.SNAP_REACH_PX`), converted to mm
@@ -156,6 +183,55 @@ def _copy_rows(value, memo):
     return deepcopy(value)
 
 
+def _rename_pin_anchors(graphics, renames):
+    """Rename, in place, the pin numbers named by the wire-point anchors of `graphics` (`{"kind": "pin", "number"}`)."""
+    for instance in graphics:
+        if not isinstance(instance, dict):
+            continue
+        for primitive in instance.get('primitives') or ():
+            if not isinstance(primitive, dict):
+                continue
+            for point in primitive.get('points') or ():
+                anchor = point.get('anchor') if isinstance(point, dict) else None
+                if isinstance(anchor, dict) and anchor.get('kind') == 'pin':
+                    number = str(anchor.get('number', '')).strip()
+                    if number in renames:
+                        anchor['number'] = renames[number]
+
+
+def renumbered_symbol_rows(rows, renames):
+    """@brief Symbol rows with their pin numbers renamed all at once, wire anchors included.
+
+    @param rows Symbol editor rows (dicts with "pin"); not modified.
+    @param renames {old number: new number}, stripped texts, applied at once
+        (a swap 1 <-> 2 stays a swap).
+    @return An independent copy (`copy_rows`, the shared `symbol_graphics`
+        list stays shared) where every row's "pin" in `renames` carries its
+        new number and every wire point anchored to a renamed pin names the
+        new number; None when two rows would end on one number (a row whose
+        number is a rename target without being renamed itself).
+    @note The wire anchors follow the pin they were attached to: renamed,
+        a wire drawn to pin 1 stays on that pin under its new number instead
+        of jumping to the pin that took the number 1.
+    """
+    result = copy_rows([row for row in rows if isinstance(row, dict)])
+    renamed_graphics = set()
+    for row in result:
+        number = str(row.get('pin', '')).strip()
+        if number in renames:
+            row['pin'] = renames[number]
+        graphics = row.get('symbol_graphics')
+        # One shared list for every row (`_share_graphics`): renamed once.
+        if isinstance(graphics, list) and id(graphics) not in renamed_graphics:
+            renamed_graphics.add(id(graphics))
+            _rename_pin_anchors(graphics, renames)
+    numbers = [str(row.get('pin', '')).strip() for row in result]
+    numbers = [number for number in numbers if number]
+    if len(numbers) != len(set(numbers)):
+        return None
+    return result
+
+
 def _without_graphics(rows):
     """Shallow copies of `rows` whose `symbol_graphics` value is None, keeping the key order.
 
@@ -232,6 +308,295 @@ _TYPE_LABELS = {
     'unspecified': 'Non specificato', 'power_in': 'Ingresso alimentazione',
     'power_out': 'Uscita alimentazione', 'open_collector': 'Collettore aperto',
     'open_emitter': 'Emettitore aperto', 'no_connect': 'Non connesso',
+}
+
+#: Italian source label of every pin graphic style (`PIN_GRAPHIC_STYLES`),
+#: shown translated in the «Stile grafico» (graphic style) combo of the pin dialog.
+_STYLE_LABELS = {
+    'line': 'Linea', 'inverted': 'Invertito (pallino)', 'clock': 'Clock',
+    'inverted_clock': 'Clock invertito', 'input_low': 'Ingresso attivo basso',
+    'clock_low': 'Clock attivo basso', 'output_low': 'Uscita attiva bassa',
+    'edge_clock_high': 'Clock sul fronte di discesa', 'non_logic': 'Non logico',
+}
+
+#: Italian source label of every declared supply rail (`PIN_RAILS`) and of
+#: «none declared» (the empty key), shown translated in the combo
+#: «Polarità alimentazione» (supply rail) of the pin dialog.
+_RAIL_LABELS = {'': 'Non dichiarata', 'positive': 'Positiva (in alto)', 'ground': 'Massa (in basso)',
+                'negative': 'Negativa (in basso)'}
+
+#: Italian source label of every body side (`symbol.pin_side`), shown in
+#: the read-only «Lato» (side) column of the pin table.
+_SIDE_LABELS = {'left': 'Sinistra', 'right': 'Destra', 'top': 'Sopra', 'bottom': 'Sotto'}
+
+#: Italian source of the placeholder of the pin table's filter box.
+PIN_FILTER_SOURCE = 'Filtra per numero o nome del pin'
+#: Italian sources of the CSV buttons under the pin table.
+PIN_CSV_IMPORT_SOURCE = 'Importa CSV…'
+PIN_CSV_EXPORT_SOURCE = 'Esporta CSV…'
+#: Italian source of the file filter of «Importa CSV…»: Excel saves its
+#: «Testo Unicode» (Unicode text, UTF-16 with tabs) as .txt, which a filter
+#: of *.csv alone hid (R3-L4 of 2026-11-21); the reader takes either. The
+#: first entry, the one the dialog preselects, shows both kinds (review
+#: 2026-11-21, S3-F4: preselecting «CSV (*.csv)» still hid the .txt files).
+PIN_CSV_IMPORT_FILTER_SOURCE = 'CSV / Testo (*.csv *.txt);;CSV (*.csv);;Testo (*.txt);;Tutti i file (*)'
+#: Italian sources of the button that moves the pin panel into a window of
+#: its own and back (user request 2026-11-21: the panel was cut in the narrow
+#: column; a separate, NON-modal window keeps the drawing live beside it).
+PIN_TABLE_DETACH_SOURCE = 'Finestra separata'
+PIN_TABLE_DETACH_TIP_SOURCE = ('Apre la tabella pin in una finestra separata, da allargare o spostare su un altro '
+                               'schermo; il disegno resta attivo accanto.')
+PIN_TABLE_DOCK_SOURCE = 'Riaggancia'
+PIN_TABLE_DOCK_TIP_SOURCE = 'Rimette la tabella pin nella scheda Simbolo. Anche chiudere la finestra la riaggancia.'
+#: Italian source of the title of the detached pin table window.
+PIN_TABLE_WINDOW_TITLE_SOURCE = 'Tabella pin'
+#: Italian source of the tooltip of the pin table: how sorting, the bulk
+#: edit and the clipboard work (one convention, said where it is used).
+PIN_TABLE_TOOLTIP_SOURCE = ('Clic su un’intestazione: ordina la vista (di nuovo: inverso, una terza volta: ordine '
+                            'dei pin). Con più righe selezionate, il tipo, lo stile, «Nascosto» e la polarità '
+                            'scelti in una di esse valgono per tutte. Ctrl+C copia le righe selezionate, Ctrl+V '
+                            'incolla testo separato da tabulazioni.')
+#: Italian sources of the words a pasted header may use for a column besides
+#: its title (`SymbolTab._paste_header_names`): the column's own word where
+#: the grid titles it otherwise. The name column is titled «Funzione»
+#: (function) while its key, and the word a spreadsheet heading usually
+#: carries, is «name» («Nome» in Italian).
+HEADER_WORD_SOURCES = {'name': ('Nome',)}
+#: Italian sources of the outcome of a paste (status line).
+PASTE_APPLIED_SOURCE = 'Valori incollati su {count} pin: premi Applica per confermare.'
+# CHANGED 2026-11-19 (review finding 2): a single column is a valid paste
+# (one value per line), so the remedy no longer asks for tab-separated cells.
+PASTE_NOTHING_SOURCE = ('Nessun valore da incollare: copia dal foglio di calcolo una o più colonne (una riga per '
+                        'pin) e incolla di nuovo.')
+PASTE_REFUSED_SOURCE = ('Riga {line} rifiutata (pin {pin}): «{text}» non è un valore valido per «{column}». '
+                        'Correggi la cella e incolla di nuovo.')
+PASTE_IGNORED_SOURCE = ('{count} righe in più rispetto alle righe selezionate non sono state usate: seleziona '
+                        'più righe e incolla di nuovo.')
+#: Italian source of header columns that name a column already named by an
+#: earlier cell of the same header (e.g. «Name» and «Function»): their values
+#: were not used, the first column's were (review of 2026-11-20).
+PASTE_DUPLICATE_COLUMN_SOURCE = ('Colonne {columns} non usate: nell’intestazione nominano una colonna già indicata '
+                                 'da una cella precedente, e vale la prima. Se servono quei valori, incolla quella '
+                                 'colonna da sola.')
+#: Italian source of a paste with no row to receive its lines (no current
+#: row and no pin column): both ways of pasting are named.
+PASTE_NO_TARGET_SOURCE = ('Nessuna riga selezionata: {count} righe non sono state usate. Seleziona le righe da '
+                          'riempire, oppure una cella della colonna «Pin» se la prima colonna incollata contiene i '
+                          'numeri dei pin, e incolla di nuovo.')
+#: Italian source of the note under a paste whose text stops being CSV
+#: quoting at some line (`symbol_pin_table.split_tsv_reading`): that line
+#: and the later ones were read literally, quotes kept (review 2026-11-21,
+#: S3-F2). Lines are numbered as in `PASTE_REFUSED_SOURCE`.
+PASTE_READ_LITERALLY_SOURCE = ('Dalla riga {line} il testo incollato è stato letto così com’è, con le virgolette '
+                               'nei valori: una virgoletta non è chiusa o è seguita da altro testo. Se le '
+                               'virgolette non fanno parte dei nomi, correggi quella riga e incolla di nuovo.')
+#: Italian sources of the outcome of a CSV import (status line): the same
+#: outcomes as a paste, with the remedy of a file.
+IMPORT_APPLIED_SOURCE = 'Valori importati su {count} pin: premi Applica per confermare.'
+IMPORT_NOTHING_SOURCE = ('Nessun valore da importare: ogni riga del file deve avere il numero del pin e almeno un '
+                         'valore, come nel file scritto da «Esporta CSV…».')
+IMPORT_REFUSED_SOURCE = ('Riga {line} rifiutata (pin {pin}): «{text}» non è un valore valido per «{column}». '
+                         'Correggi il file CSV e importalo di nuovo.')
+IMPORT_IGNORED_SOURCE = ('{count} righe senza il numero del pin non sono state usate: aggiungi la colonna «pin» '
+                         '(come nel file scritto da «Esporta CSV…») e importa di nuovo.')
+#: Italian source of a pasted or imported line left out because it would
+#: make a pin stack illegal; `{reason}` is the stack's own message.
+STACK_LINE_REFUSED_SOURCE = 'Riga {line} non applicata (pin {pin}): {reason}'
+#: Italian sources of the CSV file outcomes: import and export say different things.
+CSV_UNREADABLE_SOURCE = ('File CSV non leggibile: {error}. Chiudi il file se è aperto in un altro programma e '
+                         'importalo di nuovo.')
+CSV_ENCODING_SOURCE = ('Il file CSV non è in UTF-8 né nella codifica di Windows: salvalo dal foglio di calcolo '
+                       'come «CSV UTF-8» e importalo di nuovo.')
+CSV_FALLBACK_SOURCE = ('File letto con la codifica di Windows {encoding}, non UTF-8: controlla le lettere '
+                       'accentate dei nomi; per evitarlo salva il file come «CSV UTF-8».')
+#: Italian source of a UTF-8 CSV file with a few bytes that do not decode
+#: (`symbol_pin_table.CsvDamagedUtf8Error`): refused, never read in the
+#: Windows code page; the first bad byte is named.
+CSV_DAMAGED_UTF8_SOURCE = ('Il file CSV è in UTF-8 ma contiene un byte non valido alla riga {line} (byte {position}): '
+                           'correggi quella riga oppure salva il file dal foglio di calcolo come «CSV UTF-8», poi '
+                           'importalo di nuovo.')
+#: Italian source of a CSV file with a quoting defect
+#: (`symbol_pin_table.CsvFormatError` with `quote` True): the line where
+#: the record starts is named, never the reader's own English text (review
+#: 2026-11-21, C3-L2), and so is the defect itself (S3-F3).
+CSV_MALFORMED_SOURCE = ('Il file CSV non si legge come tabella alla riga {line}: una virgoletta non è chiusa o è '
+                        'seguita da altro testo. Correggi quella riga, oppure salva il file dal foglio di calcolo '
+                        'come «CSV UTF-8», e importalo di nuovo.')
+#: Italian source of a CSV record that is not a quoting defect (a cell
+#: longer than the CSV reader's size limit, `quote` False): the earlier
+#: wording of `CSV_MALFORMED_SOURCE`, kept with its catalog entry.
+CSV_UNPARSABLE_RECORD_SOURCE = ('Il file CSV non si legge come tabella alla riga {line}: salvalo dal foglio di '
+                                'calcolo come «CSV UTF-8» e importalo di nuovo.')
+#: Italian source of the tooltip of «Esporta CSV…»: what the file is (UTF-8
+#: with its mark, comma-separated) and how a spreadsheet whose list
+#: separator is «;» (the Italian Excel) opens it in columns (review
+#: 2026-11-21, C3-L1).
+PIN_CSV_EXPORT_TOOLTIP_SOURCE = ('Salva tutti i pin in un file CSV UTF-8 con i valori separati da virgola. In un Excel '
+                                 'che separa con «;» aprilo da Dati › Da testo/CSV.')
+#: Italian source of a pasted or imported line whose supply rail was not
+#: written: after the other lines the pin is no longer a power pin (review E).
+RAIL_LINE_REFUSED_SOURCE = ('Riga {line} non applicata (pin {pin}): la polarità «{rail}» vale solo per un pin di '
+                            'alimentazione e, con le altre righe, il pin diventa di tipo «{type}». Dai al pin un '
+                            'tipo di alimentazione e ripeti l’operazione.')
+#: Italian source of a pasted or imported line refused because an earlier
+#: line gave the same pin (or its stack) another electrical type (review F).
+TYPE_CONFLICT_LINE_SOURCE = ('Riga {line} non applicata (pin {pin}): la riga {first} dà già il tipo «{first_type}» '
+                             'a questo pin o alla sua pila, questa dà «{type}». Lascia un solo tipo e ripeti '
+                             'l’operazione.')
+#: Italian source of the status line when a renumbering of the pins (the
+#: footprint pads were renumbered) drops undo steps that named other pins (review C).
+RENUMBER_HISTORY_SOURCE = ('Pin rinumerati come le piazzole del footprint; passi di annullamento tolti perché '
+                           'riferiti a pin che non esistono più: {count}.')
+CSV_WRITE_FAILED_SOURCE = ('File CSV non salvato: {error}. Chiudi il file se è aperto in un altro programma o '
+                           'scegli un’altra cartella, poi esporta di nuovo.')
+CSV_WRITTEN_SOURCE = 'Tabella dei pin salvata in {path}.'
+#: Italian sources of the status line when the stored user fields cannot be
+#: read as one list (`readable_symbol_fields`): what the «Campi» section
+#: shows and the action that settles it.
+FIELDS_INCONSISTENT_SOURCE = ('Campi del simbolo diversi fra i pin: la sezione «Campi» mostra quelli del pin {pin}. '
+                              'Correggili o toglili lì (la modifica vale per tutti i pin), poi premi «Applica».')
+FIELDS_MALFORMED_SOURCE = ('Campi del simbolo non validi nei dati salvati: la sezione «Campi» mostra quelli '
+                           'leggibili. Correggili o toglili lì (la modifica vale per tutti i pin), poi premi '
+                           '«Applica».')
+
+
+class _MirroredLabel(QLabel):
+    """@brief A `QLabel` that also announces every text set from Python, for a second view of the same status.
+
+    @note The symbol tab writes its status line in several places; the
+        detached pin window shows the same line (review of the detachable
+        table, 2026-11-21, finding 1) without each writer knowing about it.
+    """
+
+    #: Emitted after every `setText`, with the text now shown.
+    text_set = pyqtSignal(str)
+
+    def setText(self, text):
+        """@brief Set the text, then emit `text_set`.
+
+        @param text The new text.
+        """
+        super().setText(text)
+        self.text_set.emit(self.text())
+
+
+class _PinTableWindow(QWidget):
+    """@brief Non-modal top-level window that hosts the detached pin panel.
+
+    @note Owned by the symbol tab (destroyed with it) but shown as a window of
+        its own, so it can be resized or moved to another screen while the
+        drawing stays usable. Closing it never discards the panel: `on_close`
+        hands the panel back to the tab first (`SymbolTab._pin_table_window_closed`).
+    @note Known and accepted: the main window's menu shortcuts (Ctrl+N,
+        Ctrl+O, F1...) are window-context shortcuts and do not fire while
+        this window is the active one; undo is bound to the drawing view in
+        both layouts, so it behaves the same docked or detached.
+    """
+
+    def __init__(self, on_close, parent):
+        """@brief Build the window: room for the panel above, the tab's status line below.
+
+        @param on_close Called on every close, before the window hides.
+        @param parent The symbol tab that owns the window.
+        """
+        super().__init__(parent, Qt.WindowType.Window)
+        self._on_close = on_close
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 6, 6, 6)
+        #: The symbol tab's status line, repeated here: the outcome of an
+        #: import, a paste or a refused edit is read where it was made.
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        self.status.setProperty('i18n_skip', True)
+        layout.addWidget(self.status)
+
+    def set_panel(self, panel):
+        """@brief Put the pin panel above the status line.
+
+        @param panel The symbol tab's pin panel.
+        """
+        self.layout().insertWidget(0, panel, 1)
+
+    def closeEvent(self, event):
+        """@brief Give the panel back to the tab, then close as usual.
+
+        @param event The close event.
+        """
+        self._on_close()
+        super().closeEvent(event)
+
+
+class _PinTable(QTableWidget):
+    """The pin grid: a `QTableWidget` whose Ctrl+C and Ctrl+V act on whole pin rows.
+
+    Qt's own item views copy only the current cell; the symbol tab copies
+    the selected rows as tab-separated text and pastes such text into the
+    draft (`SymbolTab.copy_pin_rows`, `SymbolTab.paste_pin_rows`). An open
+    cell editor keeps its own clipboard keys.
+    """
+
+    #: Ctrl+C pressed on the grid.
+    copy_requested = pyqtSignal()
+    #: Ctrl+V pressed on the grid.
+    paste_requested = pyqtSignal()
+
+    def event(self, event):
+        """@brief Claim Copy and Paste before a window-wide shortcut takes them.
+
+        @param event The Qt event.
+        @return Qt's result.
+        """
+        if event.type() == QEvent.Type.ShortcutOverride and (
+                event.matches(QKeySequence.StandardKey.Copy) or event.matches(QKeySequence.StandardKey.Paste)):
+            event.accept()
+            return True
+        return super().event(event)
+
+    def keyPressEvent(self, event):
+        """@brief Copy or paste whole pin rows; every other key as Qt handles it.
+
+        @param event The key event.
+        """
+        if event.matches(QKeySequence.StandardKey.Copy):
+            self.copy_requested.emit()
+            event.accept()
+            return
+        if event.matches(QKeySequence.StandardKey.Paste):
+            self.paste_requested.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+#: Source of the «Disponi per funzione» (arrange by function) button: its
+#: name and what it does, shown as the tooltip while the command is enabled.
+ARRANGE_SOURCE = ('Disponi per funzione: ingressi a sinistra, uscite a destra, alimentazioni in alto e masse '
+                  'in basso, secondo il tipo elettrico dichiarato di ogni pin')
+#: Why «Disponi per funzione» is disabled when no pin it could place has a
+#: confirmed electrical type (`SymbolTab._arrangeable_pins`): the reason and
+#: the remedy, as the tooltip and on the status line.
+ARRANGE_UNCONFIRMED_SOURCE = ('Disponi per funzione: nessun pin ha il tipo elettrico confermato, quindi nessuno ha '
+                              'un lato dato dalla sua funzione e non c’è nulla da disporre. Conferma il tipo nella '
+                              'colonna «Tipo elettrico» della tabella dei pin, poi ripeti il comando.')
+#: Italian sources of the confirmation «Impila i pin selezionati» (stack the
+#: selected pins) asks before stacking pins that are not power pins
+#: (`SymbolTab.stack_pins`): its title, its question with the pin numbers,
+#: and the status line when the user cancels.
+STACK_CONFIRM_TITLE_SOURCE = 'Impila i pin selezionati'
+STACK_CONFIRM_SOURCE = ('I pin {pins} non sono pin di alimentazione: impilati diventano un solo punto di '
+                        'connessione, cioè una sola rete nello schema, e saranno collegati fra loro. Impilarli '
+                        'comunque?')
+STACK_CANCELLED_SOURCE = 'Pin non impilati: {pins} restano separati.'
+#: Italian source of the tooltip of a stack's visible pin, with the count
+#: and the numbers of the stacked pins.
+STACK_TOOLTIP_SOURCE = 'Pila di {count} pin: {pins}'
+#: Why «Impila i pin selezionati» (stack the selected pins) is disabled, by
+#: reason code (`SymbolTab.stack_refusal`): Italian sources for the tooltip.
+_STACK_REFUSAL_SOURCES = {
+    'count': 'Seleziona almeno due pin da impilare.',
+    'stacked': 'I pin selezionati sono già una pila.',
+    'names': 'I pin selezionati hanno nomi diversi: una pila di pin ha un solo nome (KLC S4.3).',
+    'types': 'I pin selezionati hanno tipi elettrici diversi: i pin di una pila hanno lo stesso tipo (KLC S4.3).',
+    'no_connect': 'I pin non connessi non si impilano (KLC S4.3).',
 }
 
 
@@ -1495,6 +1860,19 @@ class SymbolTab(QWidget):
     #: The canvas colour scheme changed (`set_kicad_colors`): other views that
     #: borrow `theme` (the footprint selection highlight) restyle on it.
     theme_changed = pyqtSignal()
+    #: The «draft differs from the applied state» flag flipped: True when a
+    #: draft becomes pending, False when it stops (applied, undone back,
+    #: cancelled, or the tab's data replaced). Emitted only on a flip, so a
+    #: drag or a run of edits on an already pending draft emits nothing.
+    draft_pending_changed = pyqtSignal(bool)
+    #: The selected pins changed (item 17, cross-probing): their numbers, in
+    #: row order ([] when nothing is selected). Emitted by `_draw`, the one
+    #: place every selection change passes through, only when the set differs
+    #: from the last one told.
+    pins_selection_changed = pyqtSignal(list)
+    #: «Tabella pin/pad» pressed (item 19): the owner opens the table, which
+    #: needs the footprint pads the tab does not have.
+    pin_pad_table_requested = pyqtSignal()
 
     def __init__(self, parent=None, tx=None):
         """@brief Build the symbol tab: editor canvas, pin table and toolbar.
@@ -1513,6 +1891,21 @@ class SymbolTab(QWidget):
         self._premigration_baseline = None
         self._original = []
         self._loading = False
+        #: Last value of «the draft differs from the applied baseline» told
+        #: through `draft_pending_changed` (`_changed`).
+        self._draft_pending = False
+        #: Pin numbers whose stored graphic style was unknown and was put
+        #: back to the plain line when the rows entered the editor
+        #: (`_repair_stored_styles`); the status line names them until the
+        #: repaired rows are applied or other data is loaded.
+        self._style_repairs = []
+        #: {pin: stored value} of the unknown graphic styles the last
+        #: `set_data` took out of the editor's rows: the applied baseline
+        #: keeps them (`_with_stored_styles`) until the repair is applied.
+        self._stored_styles = {}
+        #: How the stacked pins of the drawn symbol are shown
+        #: (`_stack_marks_of`), refreshed by every `_draw`.
+        self._stack_marks = {}
         self._name = ''
         #: Designator prefix drawn as «U?» (KiCad's symbol editor shows the
         #: Reference property that way); see `set_reference`.
@@ -1523,6 +1916,31 @@ class SymbolTab(QWidget):
         self._history = []
         self._history_index = -1
         self._replaying = False
+        #: Pin numbers REQUESTED by another view's selection (item 17,
+        #: `set_probe_pins`): a VIEW state, never in the draft, the history or
+        #: a file. Which of them are ringed is decided at draw time from the
+        #: drawn symbol (`_probe_split`), so a pin that appears later gets
+        #: its ring (review of W5b, probe 6).
+        self._probe_numbers = frozenset()
+        #: The probe rings drawn by the last `_draw` (Python-built items),
+        #: forgotten with the scene (`_forget_scene_items`).
+        self._probe_items = []
+        #: The selection last told through `pins_selection_changed`.
+        self._announced_selection = frozenset()
+        #: True after another view took the cross-probe over
+        #: (`probe_taken_elsewhere`): the next pin selection the user makes
+        #: here is told again even when it equals `_announced_selection`, so
+        #: re-selecting the same pin takes the probe back (probe 4).
+        self._retell_selection = False
+        #: Depth of the program actions that redraw a selection the user did
+        #: not change (`renumber_pins`): while > 0, `_draw` tells nothing and
+        #: keeps the probe, so the cross-probe is never taken without a user
+        #: action (review R2 of 2026-11-19, L2).
+        self._selection_untold = 0
+        #: Why the last pin-table edit was refused ('' when it was not):
+        #: `_commit_table_rows` writes it, `set_pin_name`/`set_pin_type`
+        #: return it to the pin/pad table (review of W5b, table 6).
+        self._table_refusal = ''
         #: Rows the running drag started from (its steps are rebuilt from
         #: them), None outside a drag: the model snapshot stays in the tab,
         #: the drag state itself is the controller's (`_gestures`).
@@ -1563,6 +1981,15 @@ class SymbolTab(QWidget):
         #: Project id (`project_id_path`) read when `_draft_owner` was bound:
         #: recognises the same project after its folder moved.
         self._draft_owner_id = None
+        #: (recovery file, project id) of the project the pin table's filter
+        #: text and view sort were set on, None while no recovery file was
+        #: bound. Kept apart from `_draft_owner`, which `set_data` clears on
+        #: a new name: the view's identity is decided by the next recovery
+        #: file, so a rename keeps the view (R3-L6 of 2026-11-21).
+        self._pin_view_owner = None
+        #: True while `set_data` loaded another component name and left the
+        #: view to the next `set_recovery_path` to judge.
+        self._pin_view_pending = False
         #: The last `set_data` load WITHOUT the wires frozen on the strength of
         #: the component name, until `set_recovery_path` confirms the project.
         self._unconfirmed_plain = None
@@ -1572,6 +1999,16 @@ class SymbolTab(QWidget):
         #: Draft carried over by `set_data`, confirmed or dropped by the next
         #: `set_recovery_path`: {'old_baseline', 'draft', 'kept'}.
         self._carry = None
+        #: The renamed baseline `renumber_pins` rebound the recovery file to,
+        #: or None: `_refresh_offer` tries it when the file does not match the
+        #: baseline loaded after the renumbering (review A, 2026-11-19).
+        self._renumbered_binding = None
+        #: (number, copper identity) of the footprint pads the applied rows
+        #: and the draft are numbered for, as the owner said (`set_draft_pads`),
+        #: or None when unknown. Written into the recovery file, so a NEW
+        #: process can renumber a crash draft made for pads the footprint
+        #: draft had renumbered (`_crash_draft_for_other_pads`).
+        self._draft_pads = None
         self._applying = False
         self._text_bounds = []
         #: Drawn pins kept between redraws (`_draw_pins`): pin number ->
@@ -1582,8 +2019,9 @@ class SymbolTab(QWidget):
         self._body_item = None
         #: Whether the current draft hides the pin names (read in `_draw`).
         self._names_hidden = False
-        #: (pins, body, layout) `_accept_geometry` validated, read once by the
-        #: `_changed` it calls (`_changed` lays out again on any difference).
+        #: (pins, body, layout, names_hidden) `_accept_geometry` validated,
+        #: read once by the `_changed` it calls (`_changed` lays out again on
+        #: any difference, the hidden-names flag included).
         self._accepted_layout = None
         self._symbol = None
         #: Selected elements (shared `canvas_selection.IndexSelection`): its
@@ -1631,7 +2069,7 @@ class SymbolTab(QWidget):
         #: True while settings are being applied from the configuration (no save back).
         self._restoring_settings = False
         layout = QVBoxLayout(self)
-        self.title = QLabel(self.tx('Simbolo elettrico'))
+        self.title = QLabel(self.tx('Simbolo'))
         layout.addWidget(self.title)
         self.hint = QLabel(self.tx('Verifica nomi e tipi elettrici prima di esportare. I tipi non confermati sono passivi.'))
         self.hint.setWordWrap(True)
@@ -1642,19 +2080,86 @@ class SymbolTab(QWidget):
         splitter = QSplitter(Qt.Orientation.Horizontal)
         self._splitter = splitter
         self._table_width = 400
-        self.table = QTableWidget(0, 3)
-        self.table.setHorizontalHeaderLabels([self.tx('Pin'), self.tx('Funzione'), self.tx('Tipo elettrico')])
+        #: True while the program writes pin-table cells from the draft
+        #: (`_write_pin_cells`, `_refresh_pin_cells`): no handler reacts.
+        self._writing_cells = False
+        #: View sort of the pin table: (column, descending) or None for the
+        #: row order. Only the vertical header's visual order changes: the
+        #: draft, the table's logical rows and every command keep the row
+        #: order («Disponi per funzione», the default layout, `draft_rows`).
+        self._pin_sort = None
+        # The pin grid (item 12, 2026-11-19): number, name, electrical type,
+        # graphic style, side, hidden, rail, stack. Columns 0-2 keep their
+        # place and widgets (the type stays a combo per row).
+        self.table = _PinTable(0, len(COLUMN_KEYS))
         self.table.verticalHeader().hide()
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        self.table.setColumnWidth(0, 55)
-        self.table.setColumnWidth(1, 150)
-        self.table.setColumnWidth(2, 180)
-        self.table.setMaximumWidth(405)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(COLUMN_NAME, QHeaderView.ResizeMode.Interactive)
+        header.setSectionsClickable(True)
+        header.setSortIndicatorShown(False)
+        header.sectionClicked.connect(self._sort_clicked)
+        for column, width in ((COLUMN_NUMBER, 55), (COLUMN_NAME, 150), (COLUMN_TYPE, 180), (COLUMN_STYLE, 150),
+                              (COLUMN_SIDE, 70), (COLUMN_HIDDEN, 70), (COLUMN_RAIL, 150), (COLUMN_STACK, 70)):
+            self.table.setColumnWidth(column, width)
         self.table.setMinimumWidth(260)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.EditKeyPressed | QAbstractItemView.EditTrigger.SelectedClicked)
+        self._style_delegate = ChoiceDelegate(
+            lambda _row: [(self.tx(_STYLE_LABELS[style]), style) for style in PIN_GRAPHIC_STYLES], self.table)
+        self._rail_delegate = ChoiceDelegate(
+            lambda _row: [(self.tx(source), rail) for rail, source in _RAIL_LABELS.items()], self.table)
+        self.table.setItemDelegateForColumn(COLUMN_STYLE, self._style_delegate)
+        self.table.setItemDelegateForColumn(COLUMN_RAIL, self._rail_delegate)
         self.table.itemChanged.connect(self._name_changed)
         self.table.itemSelectionChanged.connect(self._table_selection)
-        splitter.addWidget(self.table)
+        self.table.copy_requested.connect(self.copy_pin_rows)
+        self.table.paste_requested.connect(self.paste_pin_rows)
+        # The panel around the grid: filter box above, CSV buttons below;
+        # the toolbar toggle shows and hides it as a whole.
+        self.table_panel = QWidget()
+        panel_column = QVBoxLayout(self.table_panel)
+        panel_column.setContentsMargins(0, 0, 0, 0)
+        panel_column.setSpacing(2)
+        self.pin_filter = QLineEdit()
+        self.pin_filter.setClearButtonEnabled(True)
+        self.pin_filter.textChanged.connect(self._apply_pin_filter)
+        # The filter shares its row with the button that moves the whole
+        # panel into a window of its own and back (user request 2026-11-21).
+        filter_row = QHBoxLayout()
+        filter_row.setContentsMargins(0, 0, 0, 0)
+        filter_row.setSpacing(4)
+        filter_row.addWidget(self.pin_filter, 1)
+        #: Detaches the pin panel into `_table_window`, or docks it back.
+        self.table_detach_button = QPushButton()
+        self.table_detach_button.setProperty('i18n_skip', True)
+        self.table_detach_button.clicked.connect(lambda _checked=False: self.toggle_pin_table_window())
+        filter_row.addWidget(self.table_detach_button)
+        panel_column.addLayout(filter_row)
+        #: The window of the detached panel, built on first use (None before).
+        self._table_window = None
+        #: True while the pin panel lives in `_table_window` instead of the splitter.
+        self._table_detached = False
+        #: Geometry of the detached window, kept for this session (None: never shown).
+        self._table_window_geometry = None
+        #: True when the detached window was hidden because the tab was
+        #: (another main tab chosen, the project closed): shown again with it.
+        self._table_window_hidden_with_tab = False
+        panel_column.addWidget(self.table, 1)
+        csv_row = QHBoxLayout()
+        csv_row.setContentsMargins(0, 0, 0, 0)
+        self.import_csv_button = QPushButton(self.tx(PIN_CSV_IMPORT_SOURCE))
+        self.import_csv_button.clicked.connect(lambda: self.import_pin_csv())
+        self.export_csv_button = QPushButton(self.tx(PIN_CSV_EXPORT_SOURCE))
+        self.export_csv_button.setToolTip(self.tx(PIN_CSV_EXPORT_TOOLTIP_SOURCE))
+        self.export_csv_button.clicked.connect(lambda: self.export_pin_csv())
+        csv_row.addWidget(self.import_csv_button)
+        csv_row.addWidget(self.export_csv_button)
+        csv_row.addStretch(1)
+        panel_column.addLayout(csv_row)
+        self.table_panel.setMinimumWidth(260)
+        self.table_panel.setMaximumWidth(1000)
+        splitter.addWidget(self.table_panel)
         preview = QWidget()
         preview_layout = QVBoxLayout(preview)
         toolbar = QToolBar()
@@ -1672,7 +2177,9 @@ class SymbolTab(QWidget):
             button.setProperty('i18n_skip', True)
             button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
             button.setIcon(QIcon(str(Path(__file__).parent / 'assets' / asset)))
-            button.setIconSize(QSize(20, 20))
+            # The icon size of the three tab bars (item 6, `TOOL_ICON_PX`;
+            # was 20 px here); the 32 px button holds it with a 5 px border.
+            button.setIconSize(QSize(TOOL_ICON_PX, TOOL_ICON_PX))
             button.setFixedSize(32, 32)
             button.setToolTip(self.tx(text))
             button.setAccessibleName(self.tx(text))
@@ -1712,10 +2219,11 @@ class SymbolTab(QWidget):
         self._measure.router = self._router
         self.view.measure = self._measure
         self.view.setToolTip(self.tx('Sinistro sullo spazio vuoto: sposta la vista. Rotella: zoom sul cursore. Adatta: mostra tutto.'))
-        self.table_toggle = icon_button('pinout-table.svg', 'Mostra/nascondi tabella pin')
-        self.table_toggle.defaultAction().setCheckable(True)
-        self.table_toggle.defaultAction().toggled.connect(self._toggle_pin_table)
-        separator()
+        # Item 6 (2026-11-19): the footprint preview's grouping order, the
+        # same in the three tabs -- view (zoom, fit, grid, measure), undo and
+        # redo, the draft (Annulla, Applica, Recupera bozza), the tables, then
+        # the tab's own commands. CONTRACT CHANGED: the pin-table toggle was
+        # the first button and «Recupera bozza» sat among the checks.
         icon_button('zoom-in.svg', 'Zoom avanti', lambda: self.view.zoom(1.2))
         icon_button('zoom-out.svg', 'Zoom indietro', lambda: self.view.zoom(1 / 1.2))
         icon_button('view-fit.svg', 'Adatta', self.view.fit)
@@ -1737,12 +2245,41 @@ class SymbolTab(QWidget):
         self.redo_button = icon_button('edit-redo.svg', 'Ripeti modifica', self.redo)
         self.undo_button.setProperty('shortcut_hint', 'Ctrl+Z')
         self.redo_button.setProperty('shortcut_hint', 'Ctrl+Shift+Z / Ctrl+Y')
+        separator()
+        self.cancel_button = icon_button('cancel.svg', 'Annulla', self._cancel_edits)
+        self.apply_button = icon_button('confirm-use.svg', 'Applica', self.apply)
+        # «Recupera bozza» beside Annulla/Applica, as in the footprint bar.
+        self.recovery_button = icon_button('project-open.svg', 'Recupera bozza', self.recover_draft)
+        self.recovery_button.defaultAction().setEnabled(False)
+        # Click: recover. Arrow: the explicit discard, the only other way an
+        # offered draft goes away (`discard_draft`).
+        recovery_menu = QMenu(self.recovery_button)
+        for text, callback in (('Recupera bozza', self.recover_draft), ('Scarta bozza', self.discard_draft)):
+            action = recovery_menu.addAction(self.tx(text))
+            action.setData(text)
+            action.triggered.connect(lambda checked=False, run=callback: run())
+        self.discard_draft_action = recovery_menu.actions()[1]
+        self.discard_draft_action.setEnabled(False)
+        self.recovery_button.setMenu(recovery_menu)
+        self.recovery_button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.recovery_button.setFixedSize(44, 32)
+        separator()
+        self.table_toggle = icon_button('pinout-table.svg', 'Mostra/nascondi tabella pin')
+        self.table_toggle.defaultAction().setCheckable(True)
+        self.table_toggle.defaultAction().toggled.connect(self._toggle_pin_table)
+        # The one pin/pad table (item 19), the same command as the footprint
+        # bar's: the owner opens it, with the footprint's pads.
+        self.pin_pad_table_button = icon_button('pin-pad-table.svg', PIN_PAD_TABLE_TOOLTIP,
+                                                lambda: self.pin_pad_table_requested.emit())
+        separator()
         self.layout_reset_button = icon_button('tab-symbol.svg', 'Ripristina disposizione', self.reset_layout)
+        # «Disponi per funzione» (arrange by function, KLC S4.2): an explicit
+        # command beside the restore, never the default layout, so a project
+        # opens as it was saved. Disabled with the reason as its tooltip for
+        # a composed symbol or without pins (`_refresh_arrange_action`).
+        self.arrange_button = icon_button('pin-type-apply.svg', ARRANGE_SOURCE, self.arrange_by_function)
         self.reset_button = icon_button('wf-regenerate.svg', 'Ripristina gli ultimi valori caricati.',
                                         lambda: self._populate(self._original))
-        separator()
-        self.cancel_button = icon_button('cancel.svg', 'Annulla', self.discard_edits)
-        self.apply_button = icon_button('confirm-use.svg', 'Applica', self.apply)
         # The export command is hosted by the dedicated KiCad tab. This button
         # is NOT in the toolbar (no duplicate command, nothing in the overflow
         # menu) and stays hidden; its action carries the editor's validity
@@ -1776,8 +2313,6 @@ class SymbolTab(QWidget):
         self.lock_button.defaultAction().toggled.connect(self._set_body_locked)
         self.review_button = icon_button('wf-review.svg', 'Controlla simbolo', self.show_review)
         self.pin_types_ai_button = icon_button('wf-relaunch-ai.svg', 'Suggerisci tipi pin con AI', self.pin_types_ai_requested.emit)
-        self.recovery_button = icon_button('project-open.svg', 'Recupera bozza', self.recover_draft)
-        self.recovery_button.defaultAction().setEnabled(False)
         # The only way out of «pin assenti dal footprint» (review pass 3, H1):
         # before it, rows of pads a regenerated footprint no longer has could
         # not be removed anywhere, «Applica» stayed disabled and the symbol
@@ -1785,18 +2320,6 @@ class SymbolTab(QWidget):
         self.absent_pins_button = icon_button('cancel.svg', 'Rimuovi i pin assenti dal footprint',
                                               self.remove_absent_pins)
         self.absent_pins_button.defaultAction().setEnabled(False)
-        # Click: recover. Arrow: the explicit discard, the only other way an
-        # offered draft goes away (`discard_draft`).
-        recovery_menu = QMenu(self.recovery_button)
-        for text, callback in (('Recupera bozza', self.recover_draft), ('Scarta bozza', self.discard_draft)):
-            action = recovery_menu.addAction(self.tx(text))
-            action.setData(text)
-            action.triggered.connect(lambda checked=False, run=callback: run())
-        self.discard_draft_action = recovery_menu.actions()[1]
-        self.discard_draft_action.setEnabled(False)
-        self.recovery_button.setMenu(recovery_menu)
-        self.recovery_button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
-        self.recovery_button.setFixedSize(44, 32)
         self.properties_button = icon_button('sliders.svg', 'Posizione e orientamento del pin', self._edit_selected_pin)
         separator()
         # Palette of graphic elements (user, 2026-10-10): KiCad's own drawings
@@ -1881,15 +2404,21 @@ class SymbolTab(QWidget):
         # live «Proprietà» of the selection below (plan C3, shared widget).
         side = QWidget()
         side.setFixedWidth(PANEL_COLUMN_WIDTH)
+        #: The right column (item 6: the same width as the footprint's and the STEP tab's panels).
+        self.side_panel = side
         side_column = QVBoxLayout(side)
         side_column.setContentsMargins(0, 0, 0, 0)
         side_column.setSpacing(2)
         side_column.addWidget(self.palette, 1)
-        self.properties_title = QLabel(self.tx('Proprietà'))
+        # «Proprietà» as the footprint panel's group (item 6): a collapsible
+        # group box whose title folds it, open here as it always was (the
+        # symbol's panel has no other group to make room for).
+        # `properties_title` names the group: its title is the old label.
+        from .collapsible_group import CollapsibleGroupBox
+        self.properties_title = CollapsibleGroupBox(self.tx('Proprietà'), expanded=True)
         self.properties_title.setProperty('i18n_skip', True)
-        title_font = QFont(self.properties_title.font())
-        title_font.setBold(True)
-        self.properties_title.setFont(title_font)
+        properties_column = QVBoxLayout(self.properties_title.body)
+        properties_column.setContentsMargins(0, 4, 0, 0)
         side_column.addWidget(self.properties_title)
         self.properties_panel = PropertiesPanel(mixed_placeholder=self.tx(MIXED_PLACEHOLDER))
         self.properties_panel.set_empty(self.tx(EMPTY_TEXT))
@@ -1898,7 +2427,12 @@ class SymbolTab(QWidget):
         # preview): the first restores a typed field, the second ends the
         # armed drawing tool exactly as Escape on the canvas.
         bind_panel_escape(self.properties_panel, self.view, self.view.tool_armed)
-        side_column.addWidget(self.properties_panel)
+        properties_column.addWidget(self.properties_panel)
+        # «Campi» (item 15, 2026-11-19): the user's own fields of the symbol,
+        # under the properties; each action commits once (`set_symbol_fields`).
+        self.fields_editor = SymbolFieldsEditor(self.tx)
+        self.fields_editor.fields_edited.connect(self.set_symbol_fields)
+        side_column.addWidget(self.fields_editor)
         #: What the panel shows: ('none',), ('element', index), ('elements', indices) or ('pins', numbers).
         self._properties_subject = ('none',)
         canvas_row.addWidget(side)
@@ -1946,24 +2480,209 @@ class SymbolTab(QWidget):
         splitter.addWidget(preview)
         splitter.setSizes([400, 800])
         splitter.setStretchFactor(1, 1)
-        self.table.hide()
+        self.table_panel.hide()
         layout.addWidget(splitter, 1)
-        self.readout = QLabel()
+        # Elided, not clipped, when a long message leaves it less than its
+        # text (`status_row.StatusRowLayout` gives the message the width first).
+        self.readout = ElidedLabel()
         self.readout.setProperty('i18n_skip', True)
-        layout.addWidget(self.readout)
-        self.status = QLabel()
+        # A mirrored label: the detached pin window repeats this line.
+        self.status = _MirroredLabel()
         self.status.setWordWrap(True)
-        layout.addWidget(self.status)
+        # One status line under the canvas, the footprint preview's (item 6):
+        # the message on the left, taking the free width, the pointer readout
+        # on the right. CONTRACT CHANGED: the readout was a line of its own
+        # ABOVE the status, on the left (the footprint had it on the right).
+        # The message gets the width it needs on one line first, the readout
+        # the rest (`StatusRowLayout`): in a plain QHBoxLayout the message
+        # wrapped and unwrapped with the readout's width at every pointer
+        # move or longer step hint, the canvas changed height and its
+        # auto-fit moved the drawing under the pointer while drawing.
+        status_row = StatusRowLayout(spacing=12)
+        status_row.addWidget(self.status)
+        status_row.addWidget(self.readout)
+        #: The status row (item 6): `status` left, `readout` right.
+        self.status_row = status_row
+        layout.addLayout(status_row)
         self.set_data('', [])
         self.retranslate()
 
     def _toggle_pin_table(self, visible):
+        """@brief «Mostra/nascondi tabella pin»: show or hide the pin panel where it lives.
+
+        @param visible The new state of the toolbar toggle.
+        @note While the panel is detached, «show» brings its window to the
+            front and «hide» docks it back hidden: the toggle always says
+            whether the table is on screen, docked or not.
+        """
         self.view.cancel_interaction()
+        if self._table_detached:
+            if visible:
+                self._raise_pin_table_window()
+            else:
+                self._dock_pin_table(visible=False)
+            return
         if not visible:
-            self._table_width = max(260, self.table.width())
-        self.table.setVisible(visible)
+            self._table_width = max(260, self.table_panel.width())
+        self.table_panel.setVisible(visible)
         if visible:
             self._splitter.setSizes([self._table_width, max(260, self._splitter.width() - self._table_width)])
+
+    def pin_table_detached(self):
+        """@brief Whether the pin panel is in its own window.
+
+        @return True while the panel lives in the detached window, False while it is in the tab.
+        """
+        return self._table_detached
+
+    def toggle_pin_table_window(self):
+        """@brief The panel's «Finestra separata» / «Riaggancia» button: detach it, or dock it back shown."""
+        if self._table_detached:
+            self._dock_pin_table(visible=True)
+        else:
+            self._detach_pin_table()
+
+    def _set_table_toggle(self, checked):
+        """Set the toolbar toggle without running `_toggle_pin_table` (the caller already did the move)."""
+        action = self.table_toggle.defaultAction()
+        blocked = action.blockSignals(True)
+        try:
+            action.setChecked(checked)
+        finally:
+            action.blockSignals(blocked)
+
+    def _detach_pin_table(self):
+        """@brief Move the pin panel into a non-modal window of its own and show it.
+
+        @note The panel object moves as it is (filter, grid, selection, sort,
+            CSV buttons): every signal it is wired to keeps working, so the
+            drawing and the table stay linked while the window is open.
+        """
+        self.view.cancel_interaction()
+        if self._table_detached:
+            self._raise_pin_table_window()
+            return
+        if self._table_window is None:
+            self._table_window = _PinTableWindow(self._pin_table_window_closed, self)
+            self.status.text_set.connect(self._table_window.status.setText)
+        self._table_window.status.setText(self.status.text())
+        if self.table_panel.isVisible():
+            self._table_width = max(260, self.table_panel.width())
+        # The tab's column caps the panel at 1000 px; a window of its own may be wider.
+        self.table_panel.setMaximumWidth(16777215)
+        self._table_window.set_panel(self.table_panel)
+        self.table_panel.show()
+        self._table_detached = True
+        self._table_window_hidden_with_tab = False
+        self._set_table_toggle(True)
+        self._retranslate_pin_table_window()
+        if self._table_window_geometry is not None:
+            self._table_window.restoreGeometry(self._table_window_geometry)
+        else:
+            self._place_new_pin_table_window()
+        self._raise_pin_table_window()
+
+    def _place_new_pin_table_window(self):
+        """@brief First opening: wide enough for every column, never larger than the screen, centred on the main window.
+
+        @note Bounded by the available area of the main window's screen
+            (review of the detachable table, finding 4: on a scaled laptop
+            the full column width opened partly off-screen).
+        """
+        window = self._table_window
+        header = self.table.horizontalHeader()
+        columns = sum(header.sectionSize(column) for column in range(self.table.columnCount()))
+        width, height = max(640, columns + 60), max(420, self.height() // 2)
+        host = self.window()
+        screen = host.screen() if host is not None else None
+        if screen is None:
+            window.resize(width, height)
+            return
+        area = screen.availableGeometry()
+        # A margin for the frame and title bar the window manager adds.
+        width = min(width, max(320, area.width() - 40))
+        height = min(height, max(240, area.height() - 80))
+        window.resize(width, height)
+        centre = host.frameGeometry().center()
+        left = min(max(area.left(), centre.x() - width // 2), area.right() - width)
+        top = min(max(area.top(), centre.y() - height // 2), area.bottom() - height)
+        window.move(max(area.left(), left), max(area.top(), top))
+
+    def _raise_pin_table_window(self):
+        """Show the detached window in front of the others, restored if it was minimised."""
+        if self._table_window is None:
+            return
+        state = self._table_window.windowState()
+        if state & Qt.WindowState.WindowMinimized:
+            self._table_window.setWindowState(state & ~Qt.WindowState.WindowMinimized)
+        self._table_window.show()
+        self._table_window.raise_()
+        self._table_window.activateWindow()
+
+    def hideEvent(self, event):
+        """@brief Qt override: the detached pin window leaves with the tab (another main tab, project closed).
+
+        @param event The hide event.
+        @note A child `Qt.Window` is not hidden with its parent widget
+            (review of the detachable table, finding 2): without this the
+            symbol's pin table floated over the Footprint or 3D tab, or over
+            the start page with an empty table.
+        """
+        super().hideEvent(event)
+        window = self._table_window
+        if self._table_detached and window is not None and window.isVisible():
+            self._table_window_hidden_with_tab = True
+            window.hide()
+
+    def showEvent(self, event):
+        """@brief Qt override: the detached pin window comes back with the tab.
+
+        @param event The show event.
+        """
+        super().showEvent(event)
+        if self._table_detached and self._table_window_hidden_with_tab and self._table_window is not None:
+            self._table_window_hidden_with_tab = False
+            self._table_window.show()
+
+    def _dock_pin_table(self, visible):
+        """@brief Put the detached pin panel back into the tab, shown or hidden.
+
+        @param visible True to show it in the tab («Riaggancia»), False to
+            keep it hidden (the window closed, or the toolbar toggle off).
+        """
+        if not self._table_detached:
+            return
+        self._table_detached = False
+        self._table_window_hidden_with_tab = False
+        window = self._table_window
+        if window is not None:
+            self._table_window_geometry = window.saveGeometry()
+        self.table_panel.setMaximumWidth(1000)
+        self._splitter.insertWidget(0, self.table_panel)
+        self.table_panel.setVisible(visible)
+        if visible:
+            self._splitter.setSizes([self._table_width, max(260, self._splitter.width() - self._table_width)])
+        self._set_table_toggle(visible)
+        if window is not None and window.isVisible():
+            window.hide()
+        self._retranslate_pin_table_window()
+
+    def _pin_table_window_closed(self):
+        """The detached window is closing (its X, Alt+F4): the panel goes back to the tab, hidden."""
+        self._dock_pin_table(visible=False)
+
+    def _retranslate_pin_table_window(self):
+        """Texts of the detach button and of the detached window in the current language and state."""
+        if self._table_detached:
+            text, tip = PIN_TABLE_DOCK_SOURCE, PIN_TABLE_DOCK_TIP_SOURCE
+        else:
+            text, tip = PIN_TABLE_DETACH_SOURCE, PIN_TABLE_DETACH_TIP_SOURCE
+        self.table_detach_button.setText(self.tx(text))
+        self.table_detach_button.setToolTip(self.tx(tip))
+        self.table_detach_button.setAccessibleName(self.tx(text))
+        if self._table_window is not None:
+            title = self.tx(PIN_TABLE_WINDOW_TITLE_SOURCE)
+            self._table_window.setWindowTitle(f'{title} · {self._name}' if self._name else title)
 
     def set_data(self, name, pinout, footprint='', pad_ids=None, force=False):
         """@brief Load a changed project baseline without ever losing an unapplied draft.
@@ -1989,6 +2708,15 @@ class SymbolTab(QWidget):
             recovery file bound to the new baseline; kept: a superseded
             snapshot, `superseded_draft_paths`), or drops the carried draft
             when the path is another project's.
+        @note The pin filter text and the view sort belong to a project
+            (review 2026-11-21, C3-L3): another project clears them
+            (`_reset_pin_view`). The identity is the recovery file whenever
+            there is one (R3-L6): with the same name, or with another name
+            after a view set on a project with a recovery file, they stay
+            until `set_recovery_path` tells whether it is the same project
+            (a rename keeps them) or another one (cleared there, also when
+            that call binds no file). Without any recovery file the name
+            decides here: another name clears them at once.
         """
         # Steps of an auto-repeated key still unwritten belong to the current project.
         self._checkpoint.flush()
@@ -2038,7 +2766,23 @@ class SymbolTab(QWidget):
         self._unconfirmed_plain = None
         if not same_project:
             # Another component: whatever the editor held belongs elsewhere.
+            if self._draft_owner is not None:
+                # The view's owner with its id as last known (`_claim_project_id`
+                # may have written it after the binding).
+                self._pin_view_owner = (self._draft_owner, self._draft_owner_id)
             self._draft_owner = None
+            self._renumbered_binding = None
+            if self._pin_view_owner is not None and str(name):
+                # The pin filter and the view sort were set on a project with
+                # a recovery file, and a named component has one too: the
+                # next `set_recovery_path` tells whether this is the same
+                # project under a new name (a rename keeps the view) or
+                # another one (R3-L6 of 2026-11-21).
+                self._pin_view_pending = True
+            else:
+                # No recovery file to decide by: the name is all the
+                # identity there is (C3-L3, 2026-11-21).
+                self._reset_pin_view()
         self._name, self._footprint = str(name), str(footprint)
         self.footprint_label.setText(f"{self.tx('Footprint associato')}: {footprint}" if footprint else '')
         source = [deepcopy(row) for row in pinout if isinstance(row, dict)]
@@ -2063,7 +2807,23 @@ class SymbolTab(QWidget):
                 row['electrical_type'] = 'passive'
                 row['electrical_type_reviewed'] = False
                 row.pop('electrical_type_evidence', None)
-            row.setdefault('symbol_side', 'left' if index < (len(source) + 1) // 2 else 'right')
+            # The editor's two-column rule, shared with the symbol generator
+            # (`two_column_side`, review of H2, finding 8).
+            row.setdefault('symbol_side', two_column_side(index, len(source)))
+        # A stored graphic style KiCad does not have is put back to the plain
+        # line in the rows the EDITOR works on, here, so that every step
+        # below lays out a valid symbol. The applied baseline keeps the
+        # value as it is stored (`_with_stored_styles`, where the baseline
+        # is copied): the repair is then an unapplied edit like any other,
+        # «Applica» is enabled and writing it removes the value for good.
+        # Repaired before the baseline instead, the draft looked clean while
+        # the project file still held the bad value, and the notice came
+        # back at every opening with nothing to press (review 2026-11-19).
+        stored_styles = self._repair_stored_styles(source)
+        repaired = list(stored_styles)
+        if repaired and (not same_project or repaired != self._style_repairs):
+            self.log_message.emit(self._style_repair_notice(repaired))
+        self._style_repairs = repaired
         # Legacy records (no `id`) get their stable id HERE, before the
         # baseline is copied, and the same id at every load
         # (`_assign_legacy_ids`), so an upstream change is not a graphics
@@ -2108,7 +2868,7 @@ class SymbolTab(QWidget):
         # drew them; texts carry no terminal, so the wire steps above are
         # unaffected. The unmigrated rows are kept: a recovery file written
         # before the migration is bound to them (`_refresh_offer`).
-        unmigrated = deepcopy(source)
+        unmigrated = self._with_stored_styles(deepcopy(source), stored_styles)
         self._premigration_baseline = unmigrated if self._migrate_text_anchors(source) else None
         if self._unconfirmed_plain is not None:
             self._migrate_text_anchors(self._unconfirmed_plain)
@@ -2132,9 +2892,17 @@ class SymbolTab(QWidget):
         # One graphics list for every row (review 2026-10-29, C1): the
         # baseline and the draft copied from it then copy in O(pins + elements).
         self._share_graphics(source)
-        self._baseline = deepcopy(source)
+        # The baseline is what is STORED: the rows of the editor with the
+        # unknown graphic styles back in place, so the repaired draft below
+        # differs from it and can be applied. Without a repair the two are
+        # equal, as before. «Ripristina gli ultimi valori caricati» (restore
+        # the last loaded values) goes back to the repaired rows.
+        self._stored_styles = stored_styles
+        self._baseline = self._with_stored_styles(deepcopy(source), stored_styles)
         self._original = deepcopy(source)
-        self.title.setText(f"{self.tx('Simbolo elettrico')} · {self._name}" if name else self.tx('Simbolo elettrico'))
+        self.title.setText(f"{self.tx('Simbolo')} · {self._name}" if name else self.tx('Simbolo'))
+        # The detached pin window names the project too (another project, another title).
+        self._retranslate_pin_table_window()
         if pending is None:
             self._populate(source)
             return
@@ -2144,7 +2912,15 @@ class SymbolTab(QWidget):
             # still bound to its own (unchanged) baseline.
             self._populate(source)
             return
-        rebased, conflicts = self._rebase_rows(old_baseline, draft, source)
+        # The draft was made on the REPAIRED rows (`_loaded_rows`) and the new
+        # data is repaired too (`_repair_stored_styles` above): compared with
+        # the stored baseline, the repair would read as the same field changed
+        # on both sides and turn a style the user chose into a conflict.
+        # `old_baseline` itself stays the stored rows: the carried draft is
+        # bound to them (`set_recovery_path`).
+        repaired_old = copy_rows(old_baseline)
+        self._repair_stored_styles(repaired_old)
+        rebased, conflicts = self._rebase_rows(repaired_old, draft, source)
         same_pins = [str(r.get('pin', '')) for r in draft] == [str(r.get('pin', '')) for r in source]
         # Each side may be valid alone and the merge not (two pins moved onto
         # one point, one by the draft and one by the new data): that is a
@@ -2177,6 +2953,63 @@ class SymbolTab(QWidget):
             self.set_status(self.tx('Pinout aggiornato con pin diversi: la bozza non applicata è conservata, '
                                     'usa Recupera bozza per riprendere le modifiche dei pin rimasti.'))
 
+    @staticmethod
+    def _repair_stored_styles(rows):
+        """Put an unknown stored pin graphic style back to the plain line, in place; return {pin: stored value}.
+
+        Only the editor's intake does this (`set_data`, `recover_draft`):
+        rows read from a project file or a recovery file may carry a value
+        KiCad does not have (a hand-edited file, a file of another version),
+        and left there it makes the whole symbol invalid with no way to
+        repair it inside the program, since every pin edit needs a valid
+        symbol. The generator stays strict (`normalize_pins` refuses the
+        value). A key holding None is the default already and is left alone.
+        The returned mapping (in row order) holds what each repaired pin
+        had, so `set_data` can keep it in the applied baseline
+        (`_with_stored_styles`): the repair is a pending edit, not a silent
+        rewrite. The caller tells the user (`_style_repair_notice`).
+        """
+        repaired = {}
+        for row in rows:
+            style = row.get(PIN_GRAPHIC_STYLE_KEY)
+            if style is None or (isinstance(style, str) and style in PIN_GRAPHIC_STYLES):
+                continue
+            # No key is the plain line, as `edit_pin` stores the default.
+            repaired[str(row.get('pin', ''))] = row.pop(PIN_GRAPHIC_STYLE_KEY)
+        return repaired
+
+    @staticmethod
+    def _with_stored_styles(rows, stored):
+        """Put back, in place, the unknown graphic styles `_repair_stored_styles` took out of `rows`; return `rows`.
+
+        `stored` is that function's {pin: value}. The result is the rows as
+        the project stores them, which is what the applied baseline must
+        be: «Applica» (apply) compares the draft with it, and a recovery
+        file is bound to it.
+        """
+        for row in rows if stored else ():
+            number = str(row.get('pin', ''))
+            if number in stored:
+                row[PIN_GRAPHIC_STYLE_KEY] = deepcopy(stored[number])
+        return rows
+
+    def _loaded_rows(self):
+        """The applied baseline as the editor shows it: a copy with the unknown stored graphic styles repaired.
+
+        What «Annulla» (cancel) goes back to. Equal to the baseline unless
+        it holds a graphic style KiCad does not have, in which case the
+        repair stays pending (`set_data`): going back to the bad value
+        would leave an invalid symbol that no pin edit could repair.
+        """
+        rows = copy_rows(self._baseline)
+        self._repair_stored_styles(rows)
+        return rows
+
+    def _style_repair_notice(self, pins):
+        """The status and log line naming the pins whose unknown stored graphic style became the plain line."""
+        return self.tx('Stile grafico sconosciuto nei dati salvati, riportato a «Linea» per i pin: {pins}. '
+                       'Premi «Applica» per salvare la correzione.').format(pins=', '.join(pins))
+
     def error_text(self, exc):
         """@brief The message of a validation error in the interface language.
 
@@ -2193,11 +3026,21 @@ class SymbolTab(QWidget):
         return str(exc)
 
     def _pending_draft(self):
-        """(applied baseline, draft rows) when the editor holds unapplied edits, else None."""
+        """(applied baseline, draft rows) when the editor holds unapplied edits of the USER, else None.
+
+        A draft whose only difference from the baseline is the pending repair
+        of an unknown stored graphic style (`set_data`, `_loaded_rows`) is no
+        edit of the user's: a reload of the same rows (a project is loaded
+        twice on opening) repairs them again by itself, so it is neither
+        rebased nor kept for «Recupera bozza» (recover the draft), and the
+        reload does not report a carried draft that nobody made.
+        """
         if getattr(self, '_draft', None) is None or self.table.rowCount() != len(self._draft):
             return None
         draft = self.draft_rows()
-        return (deepcopy(self._baseline), draft) if draft != self._baseline else None
+        if draft == self._baseline or (self._stored_styles and draft == self._loaded_rows()):
+            return None
+        return deepcopy(self._baseline), draft
 
     @staticmethod
     def superseded_draft_path(path, stamp):
@@ -2253,9 +3096,12 @@ class SymbolTab(QWidget):
         except (OSError, ValueError, AttributeError, TypeError):
             return None
 
-    def _write_snapshot(self, path, old_baseline, draft):
+    def _write_snapshot(self, path, old_baseline, draft, pads=None):
         """Persist a superseded draft beside `path`; return its file, or None when not written.
 
+        `pads` are the footprint pads `old_baseline` and `draft` are numbered
+        for, written with them when known (`_offerable_snapshot` renumbers a
+        snapshot made for other pads before carrying it by number).
         An identical snapshot already on disk is reused instead of written
         again; a different one is never overwritten (one file per stamp).
         Beyond MAX_SUPERSEDED_DRAFTS the oldest files are removed, only after
@@ -2269,8 +3115,11 @@ class SymbolTab(QWidget):
         for existing in self.superseded_draft_paths(path):
             if self._read_snapshot(existing) == (old_baseline, draft):
                 return existing
-        text = json.dumps({'version': 1, 'baseline': fingerprint(old_baseline), 'rows': draft,
-                           'old_baseline': old_baseline}, ensure_ascii=False)
+        data = {'version': 1, 'baseline': fingerprint(old_baseline), 'rows': draft, 'old_baseline': old_baseline}
+        if pads is not None:
+            from ..services.symbol_draft import pads_json
+            data['pads'] = pads_json(pads)
+        text = json.dumps(data, ensure_ascii=False)
         if not path.parent.is_dir():
             # The project folder is gone (renamed or deleted): it is never
             # recreated for a draft (audit L3, 2026-10-15), as with
@@ -2319,6 +3168,17 @@ class SymbolTab(QWidget):
             # sides migrated alike, so only real edits differ.
             for side in data:
                 self._migrate_text_anchors(side)
+            from ..services.symbol_draft import draft_pads
+            forward = self._pad_renames_between(draft_pads(file), self._draft_pads)
+            if forward is not None:
+                # Made for pads renumbered since (open case of M7): renamed
+                # before the rebase BY NUMBER, so each edit stays on its pad.
+                renamed = (renumbered_symbol_rows(data[0], forward), renumbered_symbol_rows(data[1], forward))
+                if None in renamed:
+                    # Two of its rows would meet on one number: never carried
+                    # onto the wrong pins; the file stays for an older offer.
+                    continue
+                data = renamed
             rows = self._rebase_rows(data[0], data[1], self._baseline)[0]
             if rows != self._baseline and rows != current:
                 return rows, file
@@ -2396,11 +3256,23 @@ class SymbolTab(QWidget):
         library roots (each has its own random id) always are.
         """
         owner = self._draft_owner
-        if owner is None or path == owner:
+        if owner is None:
             return True
-        if self._draft_owner_id is None or self._read_project_id(path) != self._draft_owner_id:
+        return self._same_owner(path, owner, self._draft_owner_id)
+
+    @classmethod
+    def _same_owner(cls, path, owner, owner_id):
+        """True when the recovery file `path` is the project of `owner` (its recovery file, bound with `owner_id`).
+
+        The rule of `_same_project` for any recorded owner: the same file,
+        or the same project id when the old location no longer holds it
+        (the folder moved; both holding it is a copy, another project).
+        """
+        if path == owner:
+            return True
+        if owner_id is None or cls._read_project_id(path) != owner_id:
             return False
-        return self._read_project_id(owner) != self._draft_owner_id
+        return cls._read_project_id(owner) != owner_id
 
     def _relog_pin_notes(self):
         """Send to the log the per-pin notes of the current draft that it does not hold yet.
@@ -2410,10 +3282,11 @@ class SymbolTab(QWidget):
         A draft whose pins cannot be read logs nothing (its redraw shows the error).
         """
         try:
-            pins, body = symbol_inputs(self.draft_rows())
+            rows = self.draft_rows()
+            pins, body = symbol_inputs(rows)
             # The notes are read from laid-out pins, as the redraw does.
             if pins:
-                layout_symbol(pins, body)
+                layout_symbol(pins, body, names_hidden=symbol_pin_names_hidden(rows))
                 self._normalization_notes(pins)
         except ValueError:
             return
@@ -2497,7 +3370,7 @@ class SymbolTab(QWidget):
         try:
             pins, body = symbol_inputs(rows)
             if pins:
-                layout_symbol(pins, body)
+                layout_symbol(pins, body, names_hidden=symbol_pin_names_hidden(rows))
         except ValueError:
             return True
         return False
@@ -2548,7 +3421,7 @@ class SymbolTab(QWidget):
         from ..generators.symbol_glyphs import pin_inner_ends
         try:
             pins, body = symbol_inputs(rows)
-            return pin_inner_ends(layout_symbol(pins, body)) if pins else {}
+            return pin_inner_ends(layout_symbol(pins, body, names_hidden=symbol_pin_names_hidden(rows))) if pins else {}
         except ValueError:
             return {}
 
@@ -2570,7 +3443,8 @@ class SymbolTab(QWidget):
         result silently).
         """
         missing = object()
-        shared = ('symbol_body', 'symbol_graphics', PROPERTIES_KEY, PIN_NAMES_HIDDEN_KEY, 'symbol_composed')
+        shared = ('symbol_body', 'symbol_graphics', PROPERTIES_KEY, PIN_NAMES_HIDDEN_KEY, 'symbol_composed',
+                  SYMBOL_FIELDS_KEY)
         old_by = {str(row.get('pin', '')): row for row in old_baseline}
         draft_by = {str(row.get('pin', '')): row for row in draft}
         result = deepcopy(new_baseline)
@@ -2622,44 +3496,938 @@ class SymbolTab(QWidget):
         # history entry is recorded: wire anchors name elements by id, and an
         # undo must never reach a draft whose ids differ.
         self._graphics(self._draft)
-        self.table.setRowCount(len(rows))
-        for index, row in enumerate(rows):
-            number = QTableWidgetItem(str(row.get('pin', '')))
-            number.setFlags(number.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            self.table.setItem(index, 0, number)
-            self.table.setItem(index, 1, QTableWidgetItem(str(row.get('name', ''))))
-            types = QComboBox()
-            for kind in ELECTRICAL_TYPES:
-                types.addItem(self.tx(_TYPE_LABELS[kind]), kind)
-                set_item_source(types, types.count() - 1, _TYPE_LABELS[kind])
-            types.setToolTip(self.tx('Il tipo elettrico viene usato da KiCad per il controllo ERC.'))
-            types.setCurrentIndex(max(0, types.findData(row.get('electrical_type', 'passive'))))
-            types.currentIndexChanged.connect(lambda value, i=index: self._type_changed(i))
-            # Re-selecting the existing default is an explicit confirmation too.
-            types.activated.connect(lambda value, i=index: self._type_changed(i))
-            self.table.setCellWidget(index, 2, types)
-        self._loading = False
+        numbers = [str(row.get('pin', '')) for row in rows]
+        try:
+            if numbers != self._table_numbers():
+                # Other pins: the rows are built again. The same pins (undo,
+                # redo, «Annulla», a layout command) keep their cells and
+                # combos and only take the new values (`_write_pin_cells`):
+                # a 200-pin table is not rebuilt for an undo step.
+                self.table.setRowCount(0)
+                self.table.setRowCount(len(rows))
+                for index in range(len(rows)):
+                    self._build_pin_row(index)
+            for index, row in enumerate(rows):
+                self._write_pin_cells(index, row)
+        finally:
+            self._loading = False
         self._changed()
+        # The view sort is applied AFTER `_changed`: side, graphic style,
+        # hidden flag, rail and stack are written by `_refresh_pin_cells`
+        # inside it, so sorted before, those columns kept the order of the
+        # replaced draft under a sort indicator that was still shown
+        # (review 2026-11-21, C3-1). A plain edit does not come here
+        # (`_commit_table_rows`) and never re-sorts.
+        self._apply_pin_view()
+
+    def _table_numbers(self):
+        """The pin numbers the table's logical rows show, in row order."""
+        return [self.table.item(index, COLUMN_NUMBER).text() if self.table.item(index, COLUMN_NUMBER) else None
+                for index in range(self.table.rowCount())]
+
+    def _build_pin_row(self, index):
+        """Create the cells of table row `index`: read-only number, side and stack, the type combo, the hidden check."""
+        read_only = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+        for column in (COLUMN_NUMBER, COLUMN_SIDE, COLUMN_STACK):
+            self.table.setItem(index, column, QTableWidgetItem())
+            self.table.item(index, column).setFlags(read_only)
+        for column in (COLUMN_NAME, COLUMN_STYLE, COLUMN_RAIL):
+            self.table.setItem(index, column, QTableWidgetItem())
+        hidden = QTableWidgetItem()
+        hidden.setFlags(read_only | Qt.ItemFlag.ItemIsUserCheckable)
+        hidden.setCheckState(Qt.CheckState.Unchecked)
+        self.table.setItem(index, COLUMN_HIDDEN, hidden)
+        types = QComboBox()
+        for kind in ELECTRICAL_TYPES:
+            types.addItem(self.tx(_TYPE_LABELS[kind]), kind)
+            set_item_source(types, types.count() - 1, _TYPE_LABELS[kind])
+        types.setToolTip(self.tx('Il tipo elettrico viene usato da KiCad per il controllo ERC.'))
+        types.currentIndexChanged.connect(lambda value, i=index: self._type_changed(i))
+        # Re-selecting the existing default is an explicit confirmation too.
+        types.activated.connect(lambda value, i=index: self._type_changed(i))
+        self.table.setCellWidget(index, COLUMN_TYPE, types)
+
+    def _write_pin_cells(self, index, row):
+        """Put the number, name and electrical type of `row` into table row `index`, without any handler reacting.
+
+        Only a differing value is written, so a cell being typed in keeps its
+        editor. These are the columns `draft_rows` reads back from the table.
+        """
+        writing, self._writing_cells = self._writing_cells, True
+        try:
+            for column, text in ((COLUMN_NUMBER, str(row.get('pin', ''))), (COLUMN_NAME, str(row.get('name', '')))):
+                item = self.table.item(index, column)
+                if item.text() != text:
+                    item.setText(text)
+            combo = self.table.cellWidget(index, COLUMN_TYPE)
+            wanted = max(0, combo.findData(row.get('electrical_type', 'passive')))
+            if combo.currentIndex() != wanted:
+                blocked = combo.blockSignals(True)
+                combo.setCurrentIndex(wanted)
+                combo.blockSignals(blocked)
+        finally:
+            self._writing_cells = writing
+
+    def _refresh_pin_cells(self, rows, symbol):
+        """Show style, hidden flag, rail, side and stack of every pin, from the draft `rows` and its layout `symbol`.
+
+        Called by every `_changed`: a canvas edit (a pin dragged, stacked,
+        hidden from its dialog) shows in the table at once. Only differing
+        cells are written; cost O(pins), no widget is created. The rail cell
+        is editable only for a power pin (`POWER_PIN_TYPES`). Without a valid
+        layout the side is unknown (empty) and the stacks are read from the
+        rows (`row_stack_groups`).
+        """
+        if self.table.rowCount() != len(rows) or self._gesture_before is not None:
+            # During a drag the cells wait for the drop, whose `_changed`
+            # refreshes them once (a drag step must stay cheap).
+            return
+        if symbol is not None:
+            sides ={placed.pin.number: pin_side(placed) for placed in symbol.pins}
+            groups = [tuple(placed.pin.number for placed in group) for group in pin_stacks(symbol.pins)]
+        else:
+            sides = {}
+            groups = row_stack_groups(rows) if any(row.get('symbol_position') or row.get('symbol_offset') is not None
+                                                   for row in rows) else []
+        stack_of = {number: group for group in groups for number in group}
+        editable = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEditable
+        fixed = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+        # Each label translated once per refresh, not once per row.
+        style_labels = {style: self.tx(source) for style, source in _STYLE_LABELS.items()}
+        rail_labels = {rail: self.tx(source) for rail, source in _RAIL_LABELS.items()}
+        side_labels = {side: self.tx(source) for side, source in _SIDE_LABELS.items()}
+        stack_tip = self.tx(STACK_TOOLTIP_SOURCE)
+        writing, self._writing_cells = self._writing_cells, True
+        try:
+            for index, row in enumerate(rows):
+                number = str(row.get('pin', '')).strip()
+                style = row.get(PIN_GRAPHIC_STYLE_KEY) or DEFAULT_PIN_GRAPHIC_STYLE
+                rail = pin_rail_of(row) or ''
+                power = row.get('electrical_type') in POWER_PIN_TYPES
+                side = sides.get(number)
+                group = stack_of.get(number, ())
+                cells = ((COLUMN_STYLE, style_labels.get(style, str(style)), style),
+                         (COLUMN_RAIL, rail_labels[rail] if power else '', rail),
+                         (COLUMN_SIDE, side_labels[side] if side else '', side or ''),
+                         (COLUMN_STACK, ', '.join(group), ' '.join(group)))
+                for column, text, token in cells:
+                    item = self.table.item(index, column)
+                    if item.text() != text:
+                        item.setText(text)
+                    if item.data(Qt.ItemDataRole.UserRole) != token:
+                        item.setData(Qt.ItemDataRole.UserRole, token)
+                rail_item = self.table.item(index, COLUMN_RAIL)
+                flags = editable if power else fixed
+                if rail_item.flags() != flags:
+                    rail_item.setFlags(flags)
+                stack_item = self.table.item(index, COLUMN_STACK)
+                tip = stack_tip.format(count=len(group), pins=', '.join(group)) if group else ''
+                if stack_item.toolTip() != tip:
+                    stack_item.setToolTip(tip)
+                hidden = self.table.item(index, COLUMN_HIDDEN)
+                state = Qt.CheckState.Checked if row.get('symbol_pin_hidden') else Qt.CheckState.Unchecked
+                if hidden.checkState() != state:
+                    hidden.setCheckState(state)
+        finally:
+            self._writing_cells = writing
 
     def _name_changed(self, item):
-        if self._loading:
+        """A cell of the pin table was edited by the user: the name, or a pin attribute (one undo step).
+
+        The name goes to its row alone. The graphic style, the hidden flag
+        and the rail go through `_pin_attribute_edited`, which applies them
+        to every selected row when the edited row is part of a selection of
+        several rows. Cells written by the program (`_writing_cells`) and
+        the read-only columns are ignored.
+        CONTRACT CHANGED 2026-11-19 (review finding 5): the name goes
+        through `_commit_table_rows` like a paste, so a name that would make
+        a legal pin stack illegal (the pins of a stack share one name, KLC
+        S4.3) is refused with the stack's message, the cell shows the draft
+        again and no undo step is recorded.
+        """
+        if self._loading or self._writing_cells:
             return
-        if item.column() == 1:
-            row = self._draft[item.row()]
+        column = item.column()
+        if column == COLUMN_NAME:
+            rows = copy_rows(self._draft)
+            row = rows[item.row()]
             name = item.text().strip()
-            if name != str(row.get('name', '')).strip():
-                # A reviewed role/source describes the previous function, not
-                # just this terminal number. Keep the choice, revoke its proof.
-                row['name'] = name
-                row['electrical_type_reviewed'] = False
-                row.pop('electrical_type_evidence', None)
-        self._changed()
+            if name == str(row.get('name', '')).strip():
+                # Unchanged name (blanks only): refresh as before, no commit.
+                self._changed()
+                return
+            # A reviewed role/source describes the previous function, not
+            # just this terminal number. Keep the choice, revoke its proof.
+            row['name'] = name
+            row['electrical_type_reviewed'] = False
+            row.pop('electrical_type_evidence', None)
+            # Only a stacked pin can break a stack by its name: a lone pin's
+            # rename skips the extra layout (a name edit stays cheap).
+            stacked = bool(self.stack_members(str(row.get('pin', '')).strip()))
+            if not self._commit_table_rows(rows, check_stacks=stacked):
+                self._resync_pin_cells()
+        elif column == COLUMN_HIDDEN:
+            self._pin_attribute_edited(item.row(), hidden=item.checkState() == Qt.CheckState.Checked)
+        elif column == COLUMN_STYLE:
+            self._pin_attribute_edited(item.row(), graphic_style=item.data(Qt.ItemDataRole.UserRole))
+        elif column == COLUMN_RAIL:
+            self._pin_attribute_edited(item.row(), rail=item.data(Qt.ItemDataRole.UserRole) or '')
 
     def _type_changed(self, index):
-        if not self._loading:
-            self._draft[index]['electrical_type_reviewed'] = True
-            self._draft[index].pop('electrical_type_evidence', None)
-            self._changed()
+        """The type combo of table row `index` was changed or confirmed: mark it reviewed, one undo step.
+
+        A declared supply rail (`PIN_RAIL_KEY`) means something only for a
+        power type: when the new type is not one of `POWER_PIN_TYPES` the
+        rail goes with the same step. Left there, it could not be cleared
+        any more (the rail field of the pin dialog is disabled for the other
+        types) and would come back unseen if the pin became a supply again.
+        Between two power types the rail is kept.
+        CONTRACT CHANGED 2026-11-19 (pin grid): the type goes to every
+        selected row when row `index` is part of a selection of several rows,
+        and to every pin stacked with an edited pin (a stack has one type,
+        KLC S4.3), in one step (`set_pin_attributes`).
+        """
+        if self._loading or self._writing_cells:
+            return
+        self._pin_attribute_edited(index, electrical_type=self.table.cellWidget(index, COLUMN_TYPE).currentData())
+
+    def _pin_attribute_edited(self, index, **values):
+        """Apply an attribute edited in table row `index` to that row, or to the whole selection it belongs to.
+
+        The convention of spreadsheets and of KiCad's pin table: with several
+        rows selected, a value set in one of them is set in all of them; a
+        row outside the selection is edited alone. Rows hidden by the filter
+        are left out. A refused edit puts the cells back.
+        """
+        selected = self._selected_table_rows()
+        rows = selected if index in selected and len(selected) > 1 else [index]
+        numbers = [self.table.item(row, COLUMN_NUMBER).text() for row in rows]
+        if not self.set_pin_attributes(numbers, **values):
+            self._resync_pin_cells()
+
+    def _selected_table_rows(self):
+        """Logical indices of the selected, visible rows of the pin table, in visual order."""
+        header = self.table.verticalHeader()
+        rows = {index.row() for index in self.table.selectionModel().selectedRows()}
+        return sorted((row for row in rows if not self.table.isRowHidden(row)), key=header.visualIndex)
+
+    def _resync_pin_cells(self):
+        """Show the draft again in every pin-table cell (after a refused edit)."""
+        rows = copy_rows(self._draft)
+        for index, row in enumerate(rows):
+            if index < self.table.rowCount():
+                self._write_pin_cells(index, row)
+        self._refresh_pin_cells(self.draft_rows(), self._symbol)
+
+    def set_pin_attributes(self, numbers, *, electrical_type=None, graphic_style=None, hidden=None, rail=None):
+        """@brief Set the electrical type, graphic style, hidden flag or supply rail of several pins in ONE undo step.
+
+        @param numbers Pin numbers (compared as text).
+        @param electrical_type One of `ELECTRICAL_TYPES`, marked reviewed;
+            None keeps. Given to every pin stacked with one of `numbers` too:
+            the pins of a stack have one type (KLC S4.3).
+        @param graphic_style One of `PIN_GRAPHIC_STYLES`; None keeps.
+        @param hidden True hides, False shows; None keeps.
+        @param rail One of `PIN_RAILS`, or '' to clear; None keeps. Set only
+            on the pins whose (new) type is a power type; the others are
+            left as they are.
+        @return True when the draft holds the values (also when nothing
+            changed); False for an unknown value, during a drag, or when the
+            edit would break a pin stack (`PinStackError`, e.g. hiding the
+            visible pin of a stack or showing a hidden one): then nothing is
+            written and the stack's own message is on the status line.
+        @note A type that stops being a power type clears the rail in the
+            same step (`_type_changed`). A hidden flag set or cleared here is
+            the user's own choice: the stack provenance keys go, as in
+            `edit_pin`. Attributes are not layout: an automatic layout stays
+            automatic.
+        """
+        if self._gesture_before is not None:
+            return False
+        if electrical_type is not None and electrical_type not in ELECTRICAL_TYPES:
+            return False
+        if graphic_style is not None and graphic_style not in PIN_GRAPHIC_STYLES:
+            return False
+        if rail is not None and rail != '' and rail not in PIN_RAILS:
+            return False
+        chosen = {str(number).strip() for number in numbers}
+        if electrical_type is not None:
+            chosen = self._with_stacks(chosen)
+        rows = self.draft_rows()
+        for row in rows:
+            if str(row.get('pin', '')).strip() not in chosen:
+                continue
+            if electrical_type is not None:
+                row['electrical_type'] = electrical_type
+                row['electrical_type_reviewed'] = True
+                row.pop('electrical_type_evidence', None)
+                if electrical_type not in POWER_PIN_TYPES:
+                    row.pop(PIN_RAIL_KEY, None)
+            if graphic_style is not None:
+                if graphic_style == DEFAULT_PIN_GRAPHIC_STYLE:
+                    row.pop(PIN_GRAPHIC_STYLE_KEY, None)
+                else:
+                    row[PIN_GRAPHIC_STYLE_KEY] = graphic_style
+            if hidden is not None and bool(row.get('symbol_pin_hidden')) != bool(hidden):
+                if hidden:
+                    row['symbol_pin_hidden'] = True
+                else:
+                    row.pop('symbol_pin_hidden', None)
+                # The user's own choice from now on, no longer the stack's.
+                row.pop(PIN_STACK_HIDDEN_KEY, None)
+                row.pop(PIN_STACK_SHOWN_KEY, None)
+            if rail is not None and row.get('electrical_type') in POWER_PIN_TYPES:
+                if rail:
+                    row[PIN_RAIL_KEY] = rail
+                else:
+                    row.pop(PIN_RAIL_KEY, None)
+        return self._commit_table_rows(rows)
+
+    @staticmethod
+    def _stack_refused(rows):
+        """The `PinStackError` the layout of `rows` raises, or None (a valid layout or another error)."""
+        try:
+            pins, body = symbol_inputs(rows)
+            if pins:
+                layout_symbol(pins, body, names_hidden=symbol_pin_names_hidden(rows))
+        except PinStackError as exc:
+            return exc
+        except ValueError:
+            return None
+        return None
+
+    def _commit_table_rows(self, rows, check_stacks=True):
+        """Make `rows` (an edit of the pin table) the draft in one undo step, unless it breaks a pin stack.
+
+        `check_stacks` False skips the stack check, for a caller that knows
+        its edit touches no stacked pin (it saves one layout).
+
+        An edit that makes a LEGAL stack illegal is refused with the
+        layout's own message (`PinStackError`, recognised by its type): the
+        stack is the user's, made with «Impila i pin selezionati». A draft
+        already invalid for another reason (a name being fixed) is accepted
+        as the name column always was: `_changed` says what is wrong.
+        The state before the edit is `_draft` itself, not `draft_rows()`:
+        a type combo the user just changed already shows the new type, and
+        the draft is what it changes.
+        A refusal's text is also kept in `_table_refusal` ('' otherwise),
+        for the commands that report it to their caller (`set_pin_name`).
+        """
+        self._table_refusal = ''
+        before = copy_rows(self._draft)
+        if rows == before:
+            return True
+        refusal = self._stack_refused(rows) if check_stacks else None
+        if refusal is not None and self._stack_refused(before) is None:
+            self._table_refusal = self.error_text(refusal)
+            self.status.setText(self._table_refusal)
+            return False
+        self._draft = self._share_graphics(copy_rows(rows))
+        for index, row in enumerate(self._draft):
+            self._write_pin_cells(index, row)
+        self._changed()
+        return True
+
+    def _sort_clicked(self, column):
+        """A header was clicked: sort the VIEW by that column, then reversed, then back to the row order."""
+        if self._pin_sort is not None and self._pin_sort[0] == column:
+            self._pin_sort = (column, True) if not self._pin_sort[1] else None
+        else:
+            self._pin_sort = (column, False)
+        header = self.table.horizontalHeader()
+        if self._pin_sort is None:
+            header.setSortIndicatorShown(False)
+        else:
+            header.setSortIndicatorShown(True)
+            header.setSortIndicator(column, Qt.SortOrder.DescendingOrder if self._pin_sort[1]
+                                    else Qt.SortOrder.AscendingOrder)
+        self._apply_pin_view()
+
+    def sort_pin_table(self, column, descending=False):
+        """@brief Sort the pin table's VIEW by a column; the draft keeps its row order.
+
+        @param column A column index (`symbol_pin_table.COLUMN_*`), or None
+            for the row order.
+        @param descending True for the reverse order.
+        @note Numbers and names sort naturally («A2» before «A10», «2»
+            before «10»); the type, style, side and rail by their shown
+            label; equal keys keep the row order. The sort is applied when
+            asked and whenever the table is filled again (undo, a reload),
+            not on every edit: a row being edited never jumps away.
+        @note When the table is filled again the sort reads the cells after
+            the layout-derived columns (side, style, hidden, rail, stack)
+            were written (`_populate`, review 2026-11-21, C3-1).
+        @note The sort and the filter text belong to the project they were
+            set on: loading ANOTHER project clears both (`_reset_pin_view`,
+            from `set_data` and `set_recovery_path`, review 2026-11-21,
+            C3-L3); a reload of the same project keeps them.
+        """
+        self._pin_sort = None if column is None else (int(column), bool(descending))
+        header = self.table.horizontalHeader()
+        header.setSortIndicatorShown(column is not None)
+        if column is not None:
+            header.setSortIndicator(column, Qt.SortOrder.DescendingOrder if descending else Qt.SortOrder.AscendingOrder)
+        self._apply_pin_view()
+
+    def _reset_pin_view(self):
+        """Clear the pin filter text and the view sort: the table of ANOTHER project starts unfiltered, in row order.
+
+        Kept, a filter typed for the previous project could hide every row
+        of the new one with nothing on screen saying why, and a sort chosen
+        there would reorder a table the user has not looked at yet (review
+        2026-11-21, C3-L3). Called only when the project changes
+        (`set_recovery_path` with another project's file, or `set_data`
+        with another component when no recovery file can decide, R3-L6);
+        a reload or a rename of the same project keeps both. The rows
+        are not laid out here: the caller fills the table or applies the
+        view next.
+        """
+        self._pin_sort = None
+        self.table.horizontalHeader().setSortIndicatorShown(False)
+        if self.pin_filter.text():
+            # `textChanged` runs `_apply_pin_filter` on the table as it is;
+            # the caller applies the view again on the new rows.
+            self.pin_filter.clear()
+
+    def pin_table_order(self):
+        """@brief The pin numbers in the order the table shows them, filtered rows included.
+
+        @return Pin numbers, top to bottom.
+        """
+        header = self.table.verticalHeader()
+        return [self.table.item(header.logicalIndex(visual), COLUMN_NUMBER).text()
+                for visual in range(self.table.rowCount())]
+
+    def _pin_sort_key(self, index, column):
+        """The sort key of table row `index` for `column` (see `sort_pin_table`)."""
+        if column == COLUMN_TYPE:
+            return (0, self.table.cellWidget(index, COLUMN_TYPE).currentText().casefold())
+        item = self.table.item(index, column)
+        if column == COLUMN_HIDDEN:
+            return (0, item.checkState() == Qt.CheckState.Checked)
+        text = item.text() if item is not None else ''
+        if column in (COLUMN_NUMBER, COLUMN_NAME, COLUMN_STACK):
+            return natural_key(text)
+        # Empty labels (no side, no rail) after the others.
+        return (1, '') if not text else (0, text.casefold())
+
+    def _apply_pin_view(self):
+        """Apply the view sort and the filter to the pin table; the logical rows never move."""
+        header = self.table.verticalHeader()
+        count = self.table.rowCount()
+        order = list(range(count))
+        if self._pin_sort is not None and count:
+            column, descending = self._pin_sort
+            keys = [self._pin_sort_key(index, column) for index in order]
+            # Python's sort is stable also in reverse: equal keys keep the row order.
+            order.sort(key=keys.__getitem__, reverse=descending)
+        moves = [(visual, logical) for visual, logical in enumerate(order) if header.visualIndex(logical) != visual]
+        if moves:
+            # Each `moveSection` tells the table (`sectionMoved`), which lays
+            # out its rows and cell widgets again: one row per move made a
+            # 600-pin sort quadratic (0.4 s per click, review finding 9).
+            # The moves are made with the header's signals blocked, then the
+            # table lays out once.
+            blocked = header.blockSignals(True)
+            try:
+                for visual, logical in moves:
+                    current = header.visualIndex(logical)
+                    if current != visual:
+                        header.moveSection(current, visual)
+            finally:
+                header.blockSignals(blocked)
+            self.table.updateGeometries()
+            self.table.viewport().update()
+        self._apply_pin_filter()
+
+    def _apply_pin_filter(self, *_):
+        """Hide the rows whose pin number and name both miss the filter text (case-insensitive)."""
+        needle = self.pin_filter.text().strip().casefold()
+        for index in range(self.table.rowCount()):
+            number, name = self.table.item(index, COLUMN_NUMBER), self.table.item(index, COLUMN_NAME)
+            shown = not needle or needle in number.text().casefold() or needle in name.text().casefold()
+            if self.table.isRowHidden(index) == shown:
+                self.table.setRowHidden(index, not shown)
+
+    def _pin_records(self, indices):
+        """The cells of table rows `indices` as copy and export write them: KiCad tokens, `yes`/`no`."""
+        rows = self.draft_rows()
+        stacks = {}
+        for index in range(self.table.rowCount()):
+            stacks[index] = self.table.item(index, COLUMN_STACK).data(Qt.ItemDataRole.UserRole) or ''
+        records = []
+        for index in indices:
+            row = rows[index]
+            power = row.get('electrical_type') in POWER_PIN_TYPES
+            records.append((str(row.get('pin', '')), str(row.get('name', '')), row.get('electrical_type', 'passive'),
+                            row.get(PIN_GRAPHIC_STYLE_KEY) or DEFAULT_PIN_GRAPHIC_STYLE,
+                            self.table.item(index, COLUMN_SIDE).data(Qt.ItemDataRole.UserRole) or '',
+                            'yes' if row.get('symbol_pin_hidden') else 'no',
+                            (pin_rail_of(row) or RAIL_NONE_TOKEN) if power else '',
+                            stacks[index]))
+        return records
+
+    def copy_pin_rows(self):
+        """@brief Ctrl+C on the pin table: the selected rows (or the current one) as tab-separated text.
+
+        @return The text put on the clipboard, '' when no row is selected.
+            One line per pin in the order shown, the columns of the table
+            (`symbol_pin_table.COLUMN_KEYS`) as KiCad tokens, no header: a
+            spreadsheet takes it as it is, and pasted back it names its pins
+            by the first column.
+        @note The values themselves, without the formula apostrophe of the
+            CSV export (`symbol_pin_table.clipboard_cell`, review H
+            2026-11-19): «+5V» stays «+5V» in a text editor or in KiCad's
+            pin grid. A cell with a `"` or a line break is CSV-quoted, as a
+            spreadsheet writes it, and `paste_pin_rows` reads it back exactly.
+        """
+        rows = self._selected_table_rows()
+        if not rows and self.table.currentRow() >= 0:
+            rows = [self.table.currentRow()]
+        if not rows:
+            return ''
+        text = records_text(self._pin_records(rows), delimiter='\t', header=False, escape=clipboard_cell)
+        from PyQt6.QtWidgets import QApplication
+        QApplication.clipboard().setText(text)
+        return text
+
+    def _paste_choices(self):
+        """The accepted texts of the choice columns and of a header line (`symbol_pin_table.plan_paste`)."""
+        rails = dict(_RAIL_LABELS)
+        rails[RAIL_NONE_TOKEN] = RAIL_NONE_TOKEN
+        choices = {'electrical_type': vocabulary(_TYPE_LABELS, self.tx),
+                   'graphic_style': vocabulary(_STYLE_LABELS, self.tx),
+                   'rail': vocabulary(rails, self.tx)}
+        return choices, self._paste_header_names()
+
+    def _paste_header_names(self):
+        """{casefolded header word: column key} a header line of a paste or a CSV import may use.
+
+        A header is recognised whatever language it was copied in (finding 4
+        of the real run of 2026-11-20: «Pin\\tNome» was taken for data in the
+        Italian interface): every column key (the tokens «Esporta CSV…»
+        writes), the Italian source of every column title and of the
+        column's own word (`HEADER_WORD_SOURCES`), the interface's
+        translation of each, and their translations in the four catalogue
+        languages (`i18n.DEFAULT_TRANSLATIONS`, read only). A word two
+        columns would share keeps the first column in `COLUMN_KEYS` order.
+        Whether a line IS a header stays `plan_paste`'s structural rule:
+        every non-empty cell such a word, at least two columns named.
+        """
+        from ..services.i18n import DEFAULT_TRANSLATIONS
+        accepted = vocabulary(dict(zip(COLUMN_KEYS, COLUMN_SOURCES)), self.tx)
+        for key, title in zip(COLUMN_KEYS, COLUMN_SOURCES):
+            for source in (title, *HEADER_WORD_SOURCES.get(key, ())):
+                entry = DEFAULT_TRANSLATIONS.get(f'ui:{source}', {})
+                for text in (source, self.tx(source), *entry.values()):
+                    if isinstance(text, str) and text.strip():
+                        # One spelling for what reads the same (apostrophes,
+                        # NFC): the cell is compared in the same form.
+                        accepted.setdefault(header_word(text), key)
+        normalised = {}
+        for word, key in accepted.items():
+            # A word two columns would share keeps the first column, as before.
+            normalised.setdefault(header_word(word), key)
+        return normalised
+
+    @staticmethod
+    def _write_line_values(row, values):
+        """Write the validated values of one pasted or imported line into `row`, as the grid's own edits do."""
+        if 'name' in values and values['name'] != str(row.get('name', '')).strip():
+            row['name'] = values['name']
+            row['electrical_type_reviewed'] = False
+            row.pop('electrical_type_evidence', None)
+        if 'electrical_type' in values:
+            SymbolTab._write_line_type(row, values['electrical_type'])
+        if 'graphic_style' in values:
+            if values['graphic_style'] == DEFAULT_PIN_GRAPHIC_STYLE:
+                row.pop(PIN_GRAPHIC_STYLE_KEY, None)
+            else:
+                row[PIN_GRAPHIC_STYLE_KEY] = values['graphic_style']
+        if 'hidden' in values and bool(row.get('symbol_pin_hidden')) != values['hidden']:
+            if values['hidden']:
+                row['symbol_pin_hidden'] = True
+            else:
+                row.pop('symbol_pin_hidden', None)
+            row.pop(PIN_STACK_HIDDEN_KEY, None)
+            row.pop(PIN_STACK_SHOWN_KEY, None)
+        if 'rail' in values:
+            if values['rail']:
+                row[PIN_RAIL_KEY] = values['rail']
+            else:
+                row.pop(PIN_RAIL_KEY, None)
+
+    @staticmethod
+    def _write_line_type(row, kind):
+        """Give `row` the electrical type `kind`, reviewed, as `set_pin_attributes` does (a non-power type drops the rail)."""
+        row['electrical_type'] = kind
+        row['electrical_type_reviewed'] = True
+        row.pop('electrical_type_evidence', None)
+        if kind not in POWER_PIN_TYPES:
+            row.pop(PIN_RAIL_KEY, None)
+
+    def _pin_lines_outcome(self, rows, plan):
+        """The rows after the lines of `plan`, the pins they touched and the lines left out, each with its reason.
+
+        @return (rows, touched pin numbers, [(line, reason text)] sorted by line).
+        @note The grid's convention (`set_pin_attributes`): a type given to a
+            stacked pin goes to its whole stack. Three kinds of line are left
+            out, each named, the others applied:
+            - a line giving a pin (or its stack) a type OTHER than the one
+              an earlier line gave it (review F, 2026-11-19: the last one
+              used to win silently); the first line keeps the pin;
+            - a line making a legal stack illegal: lines on lone pins cannot
+              break a stack and are kept; the lines on one stack are tried
+              together (a stack renamed by one line per pin), and when that
+              fails one by one in line order, each line kept only when the
+              stack stays legal. A draft already invalid takes every line,
+              as `_commit_table_rows` accepts it;
+            - a line writing a supply rail on a pin that, once every kept
+              line is applied, is not a power pin (review E, 2026-11-19:
+              `plan_paste` checks the rail against the type before the
+              paste, and a type pasted on a stack partner changed it after,
+              so the outcome depended on the order of the lines). Judged on
+              the final rows, the result is the same in any line order.
+        """
+        index_of = {str(row.get('pin', '')).strip(): index for index, row in enumerate(rows)}
+        group_of = {}
+        if self._symbol is not None:
+            for group in pin_stacks(self._symbol.pins):
+                members = tuple(placed.pin.number for placed in group)
+                for number in members:
+                    group_of[number] = members
+        entries = []
+        left_out = []
+        # One electrical type per pin: the first line that types a pin (or
+        # its stack, which takes the type as a whole) keeps it.
+        typed = {}
+        for entry in zip(plan.change_lines, plan.changes):
+            line, (number, values) = entry
+            kind = values.get('electrical_type')
+            if kind is not None:
+                reach = group_of.get(number, (number,))
+                earlier = next((typed[pin] for pin in reach if pin in typed and typed[pin][1] != kind), None)
+                if earlier is not None:
+                    left_out.append((line, self.tx(TYPE_CONFLICT_LINE_SOURCE).format(
+                        line=line, pin=number, first=earlier[0], first_type=self._type_label(earlier[1]),
+                        type=self._type_label(kind))))
+                    continue
+                for pin in reach:
+                    typed.setdefault(pin, (line, kind))
+            entries.append(entry)
+        while True:
+            result, touched, dropped = self._settle_pin_lines(rows, entries, index_of, group_of)
+            # A line the stack rule already left out is named once, there.
+            stack_lines = {line for line, _pin, _refusal in dropped}
+            orphaned = [entry for entry in entries if entry[0] not in stack_lines and entry[1][1].get('rail')
+                        and result[index_of[entry[1][0]]].get('electrical_type') not in POWER_PIN_TYPES]
+            if not orphaned:
+                break
+            # Leaving a rail line out changes no type: one more pass settles.
+            for entry in orphaned:
+                line, (number, values) = entry
+                entries.remove(entry)
+                left_out.append((line, self.tx(RAIL_LINE_REFUSED_SOURCE).format(
+                    line=line, pin=number, rail=self.tx(_RAIL_LABELS.get(values['rail'], values['rail'])),
+                    type=self._type_label(result[index_of[number]].get('electrical_type')))))
+        left_out += [(line, self.tx(STACK_LINE_REFUSED_SOURCE).format(line=line, pin=pin,
+                                                                       reason=self.error_text(refusal)))
+                     for line, pin, refusal in dropped]
+        left_out.sort(key=lambda item: item[0])
+        return result, touched, left_out
+
+    def _type_label(self, kind):
+        """The electrical type `kind` as the type combo shows it, in the interface language."""
+        return self.tx(_TYPE_LABELS.get(kind, str(kind)))
+
+    def _settle_pin_lines(self, rows, entries, index_of, group_of):
+        """(rows, touched, [(line, pin, PinStackError)]) of `entries` applied with the stack rule of `_pin_lines_outcome`."""
+
+        def apply(target, entry, touched):
+            _line, (number, values) = entry
+            self._write_line_values(target[index_of[number]], values)
+            touched.add(number)
+            if 'electrical_type' in values:
+                for partner in group_of.get(number, ()):
+                    if partner != number and partner in index_of:
+                        self._write_line_type(target[index_of[partner]], values['electrical_type'])
+                        touched.add(partner)
+
+        touched = set()
+        result = copy_rows(rows)
+        for entry in entries:
+            apply(result, entry, touched)
+        stacked = [entry for entry in entries if entry[1][0] in group_of]
+        if not stacked or self._stack_refused(result) is None or self._stack_refused(rows) is not None:
+            return result, touched, []
+        touched = set()
+        result = copy_rows(rows)
+        for entry in entries:
+            if entry[1][0] not in group_of:
+                apply(result, entry, touched)
+        by_group = {}
+        for entry in stacked:
+            by_group.setdefault(group_of[entry[1][0]], []).append(entry)
+        dropped = []
+        for group_entries in by_group.values():
+            trial, trial_touched = copy_rows(result), set(touched)
+            for entry in group_entries:
+                apply(trial, entry, trial_touched)
+            if self._stack_refused(trial) is None:
+                result, touched = trial, trial_touched
+                continue
+            for entry in group_entries:
+                trial, trial_touched = copy_rows(result), set(touched)
+                apply(trial, entry, trial_touched)
+                refusal = self._stack_refused(trial)
+                if refusal is None:
+                    result, touched = trial, trial_touched
+                else:
+                    dropped.append((entry[0], entry[1][0], refusal))
+        dropped.sort(key=lambda item: item[0])
+        return result, touched, dropped
+
+    def _apply_pin_lines(self, lines, *, positional, notes=()):
+        """Apply lines of cells to the pins (paste or CSV import): one undo step, the outcome on the status line.
+
+        @param lines Lists of cell texts.
+        @param positional True for a paste: lines that do not name their
+            pins go to the selected rows (or the visible rows from the
+            current one down), from the current column. False for an import:
+            every headerless line names its pin in its first cell.
+        @param notes Lines added under the outcome (e.g. the code page a CSV
+            file was read with).
+        @return True when something was written.
+        @note CONTRACT CHANGED 2026-11-19 (review finding 4): a type pasted
+            on a stacked pin goes to its whole stack, as in the grid; a line
+            that would make a stack illegal is left out and named with the
+            stack's message, the other lines are applied (it used to refuse
+            the whole paste and lose the notes of the refused lines).
+        """
+        if self._gesture_before is not None:
+            return False
+        rows = self.draft_rows()
+        numbers = [str(row.get('pin', '')).strip() for row in rows]
+        targets = []
+        start = COLUMN_NAME
+        if positional:
+            selected = self._selected_table_rows()
+            if len(selected) > 1:
+                targets = [numbers[index] for index in selected]
+            else:
+                current = selected[0] if selected else self.table.currentRow()
+                if current >= 0:
+                    header = self.table.verticalHeader()
+                    targets = [numbers[header.logicalIndex(visual)]
+                               for visual in range(header.visualIndex(current), self.table.rowCount())
+                               if not self.table.isRowHidden(header.logicalIndex(visual))]
+            # The column itself: `plan_paste` decides from it whether the
+            # first cell is a pin number (a paste starting in the pin column).
+            start = self.table.currentColumn()
+        choices, headers = self._paste_choices()
+        types = {number: row.get('electrical_type', 'passive') for number, row in zip(numbers, rows)}
+        plan = plan_paste(lines, numbers, targets, start, choices, headers, types, require_pin=not positional)
+        result, touched, dropped = self._pin_lines_outcome(rows, plan)
+        sources = ((PASTE_APPLIED_SOURCE, PASTE_NOTHING_SOURCE, PASTE_REFUSED_SOURCE, PASTE_IGNORED_SOURCE)
+                   if positional else
+                   (IMPORT_APPLIED_SOURCE, IMPORT_NOTHING_SOURCE, IMPORT_REFUSED_SOURCE, IMPORT_IGNORED_SOURCE))
+        applied_source, nothing_source, refused_source, ignored_source = sources
+        # Every refused or left-out line, in line order whatever the reason.
+        reasons = [(line, self.tx(refused_source).format(line=line, pin=pin or '?', text=text,
+                                                          column=self.tx(column)))
+                   for line, pin, column, text in plan.refused]
+        details = [text for _line, text in sorted(reasons + dropped, key=lambda item: item[0])]
+        if plan.ignored:
+            if positional and not targets:
+                ignored_source = PASTE_NO_TARGET_SOURCE
+            details.append(self.tx(ignored_source).format(count=plan.ignored))
+        if plan.duplicate_columns:
+            # Never silent (review of 2026-11-20): a datasheet's «Function»
+            # next to «Name» names the same column and was not used.
+            details.append(self.tx(PASTE_DUPLICATE_COLUMN_SOURCE).format(
+                columns=', '.join(f'«{column}»' for column in plan.duplicate_columns)))
+        details += list(notes)
+        done = bool(touched) and self._commit_table_rows(result)
+        if touched and not done:
+            # Not expected (only stack-legal lines are left): the refusal is
+            # on the status line; the notes of the lines are kept under it.
+            self._resync_pin_cells()
+            self.set_status('\n'.join([self.status.text(), *details]))
+            return False
+        # «Nothing to paste» only when no line was named: a refused, left out
+        # or unused line already says why nothing was written.
+        head = (self.tx(applied_source).format(count=len(touched)) if touched
+                else None if (plan.refused or dropped or plan.ignored) else self.tx(nothing_source))
+        self.set_status('\n'.join(filter(None, [head, *details])))
+        return done
+
+    def paste_pin_rows(self, text=None):
+        """@brief Ctrl+V on the pin table: tab-separated text from a spreadsheet into the draft, one undo step.
+
+        @param text The text; None reads the clipboard.
+        @return True when some value was written.
+        @note The pins are found from the text's structure
+            (`symbol_pin_table.plan_paste`): a header line maps the columns
+            by name, in any of the four interface languages or as the CSV
+            keys (`_paste_header_names`); lines pasted from the pin column (more than one cell)
+            or in the full form Ctrl+C writes name their pins in the first
+            cell; otherwise the lines, one column or more, fill the selected
+            rows (or the visible rows from the current one down) in the
+            order shown, from the current column. Types, styles and rails
+            are accepted as KiCad tokens or as the labels the combos show; a
+            line with an unknown value is refused and named on the status
+            line, the others are applied. A type given to a stacked pin goes
+            to its whole stack; a line that would make a stack illegal, a
+            later line giving a pin or its stack another type, and a line
+            writing a rail on a pin that ends up not being a power pin are
+            left out and named (`_pin_lines_outcome`). An empty cell leaves
+            the value; side and stack are never written.
+        @note A line that is not CSV quoting (a quote left open or followed
+            by text) and the lines after it are read literally, the ones
+            before keep their CSV reading, and a note under the outcome
+            names the line (`PASTE_READ_LITERALLY_SOURCE`, review
+            2026-11-21, S3-F2).
+        """
+        if text is None:
+            from PyQt6.QtWidgets import QApplication
+            text = QApplication.clipboard().text()
+        lines, literal_from = split_tsv_reading(text or '')
+        notes = ([self.tx(PASTE_READ_LITERALLY_SOURCE).format(line=literal_from)]
+                 if literal_from is not None and literal_from <= len(lines) else [])
+        return self._apply_pin_lines(lines, positional=True, notes=notes)
+
+    def export_pin_csv(self, path=None):
+        """@brief «Esporta CSV…»: every pin row, in row order, to a CSV file with a header line.
+
+        @param path Target file; None asks with a file dialog.
+        @return The written path, or None (cancelled or failed; the reason on the status line).
+        @note A cell a spreadsheet would run as a formula (a pin name
+            starting with `=`, `+`, `-`, `@`…, e.g. read by the AI from an
+            untrusted PDF) is written with a leading `'`
+            (`symbol_pin_table.escape_cell`); «Importa CSV…» takes it off.
+        @note Written atomically (`fsutil.atomic_write_bytes`: temporary file,
+            fsync, replace): a write that fails (disk full, file locked by a
+            spreadsheet) leaves an earlier file at `path` as it was (review I,
+            2026-11-19; it used to be truncated).
+        @note Written in UTF-8 WITH its byte-order mark, comma-separated
+            (review 2026-11-21, C3-L1): without the mark Excel reads the
+            file in the ANSI code page and every accented pin name comes out
+            wrong; «Importa CSV…» takes the mark off. The comma is kept: it
+            is the delimiter of the format (RFC 4180) every other reader
+            expects, and the `sep=` line that would make Excel split on it
+            makes Excel ignore the mark; the button's tooltip says how a
+            spreadsheet that separates with «;» opens it in columns.
+        """
+        if path is None:
+            from PyQt6.QtWidgets import QFileDialog
+            # Over the window that holds the table (the detached one when it is).
+            path, _filter = QFileDialog.getSaveFileName(self.table_panel.window(), self.tx(PIN_CSV_EXPORT_SOURCE),
+                                                        f'{self._name or "pins"}.csv', 'CSV (*.csv)')
+            if not path:
+                return None
+        text = records_text(self._pin_records(range(self.table.rowCount())), delimiter=',', header=True)
+        from ..fsutil import atomic_write_bytes
+        try:
+            # `utf-8-sig`: the byte-order mark Excel needs to read UTF-8.
+            atomic_write_bytes(path, text.encode('utf-8-sig'))
+        except OSError as exc:
+            self.set_status(self.tx(CSV_WRITE_FAILED_SOURCE).format(error=exc))
+            return None
+        self.set_status(self.tx(CSV_WRITTEN_SOURCE).format(path=path))
+        return Path(path)
+
+    def import_pin_csv(self, path=None):
+        """@brief «Importa CSV…»: the values of a CSV file into the draft, one undo step.
+
+        @param path Source file; None asks with a file dialog.
+        @return True when some value was written.
+        @note The same columns and validation as a paste (`paste_pin_rows`),
+            but every line must name its pin: by a `pin` column of the header
+            line (the form «Esporta CSV…» writes) or by a first column of pin
+            numbers. A pin the symbol does not have is refused by line.
+        @note Encoding: UTF-8 (with or without BOM, Excel's «CSV UTF-8»)
+            first; otherwise the Windows ANSI code page of this machine, the
+            one Excel's plain «CSV» is saved in
+            (`symbol_pin_table.read_csv_file`), said under the outcome
+            because a file saved on a machine with another code page would
+            show wrong accented letters; bytes neither decodes are refused
+            with the remedy «save as CSV UTF-8», and so is a UTF-8 file with
+            a few bytes that do not decode (the line and byte of the first
+            are named). A leading `'` that «Esporta CSV…» put before a
+            formula-like cell is taken off.
+        @note A file with a UTF-16 or UTF-32 mark (Excel's «Testo Unicode»,
+            tab-separated, saved as .txt: the file dialog lists .txt files
+            too, R3-L4 of 2026-11-21) is decoded by its mark; a record the CSV reader
+            cannot parse is refused with its line and the «CSV UTF-8» remedy,
+            never with the reader's English text (review 2026-11-21, C3-L2).
+        """
+        if path is None:
+            from PyQt6.QtWidgets import QFileDialog
+            # Over the window that holds the table (the detached one when it is).
+            path, _filter = QFileDialog.getOpenFileName(self.table_panel.window(), self.tx(PIN_CSV_IMPORT_SOURCE),
+                                                        '', self.tx(PIN_CSV_IMPORT_FILTER_SOURCE))
+            if not path:
+                return False
+        try:
+            lines, fallback = symbol_pin_table.read_csv_file(path)
+        except CsvDamagedUtf8Error as exc:
+            # UTF-8 with a few bad bytes: read in the code page, every correct
+            # accented letter would turn into two wrong ones (review G).
+            self.set_status(self.tx(CSV_DAMAGED_UTF8_SOURCE).format(line=exc.line, position=exc.position))
+            return False
+        except CsvEncodingError:
+            self.set_status(self.tx(CSV_ENCODING_SOURCE))
+            return False
+        except CsvFormatError as exc:
+            # Recognised by its type, worded here with the remedy: the
+            # reader's own text is English (review 2026-11-21, C3-L2).
+            # `read_csv_file` wraps every `csv.Error` into this one; a
+            # quoting defect is named as such (S3-F3).
+            source = CSV_MALFORMED_SOURCE if exc.quote else CSV_UNPARSABLE_RECORD_SOURCE
+            self.set_status(self.tx(source).format(line=exc.line))
+            return False
+        except (OSError, csv.Error) as exc:
+            self.set_status(self.tx(CSV_UNREADABLE_SOURCE).format(error=exc))
+            return False
+        notes = [self.tx(CSV_FALLBACK_SOURCE).format(encoding=fallback)] if fallback else []
+        return self._apply_pin_lines(lines, positional=False, notes=notes)
+
+    def symbol_fields(self):
+        """@brief The user fields of the draft, as the «Campi» section shows them.
+
+        @return A tuple of `SymbolField` (not validated: see `validate_symbol_fields`);
+            for rows holding different or malformed lists, what can be read
+            of the first carrying row's list (`readable_symbol_fields`).
+        """
+        return readable_symbol_fields(self._draft)[0]
+
+    def set_symbol_fields(self, fields):
+        """@brief Replace the user fields of the symbol in the draft: one undo step.
+
+        @param fields Iterable of `SymbolField`, in the order they are written.
+        @return True when the draft holds them (also when nothing changed);
+            False during a drag, or for fields on a symbol without pins
+            (there is no row to hold them; the «Campi» section is disabled
+            then, `SymbolFieldsEditor.set_available`).
+        @note Stored on every row (`SYMBOL_FIELDS_KEY`, like `symbol_body`);
+            an empty list removes the key, so a symbol whose fields were all
+            removed writes the file it wrote before. Names are NOT refused
+            here: an empty, reserved or repeated name is kept so the user
+            sees it, and `_changed` blocks «Applica» with the reason until
+            it is fixed in the «Campi» section.
+        """
+        if self._gesture_before is not None:
+            return False
+        value = fields_to_rows_value(fields)
+        rows = self.draft_rows()
+        if value and not rows:
+            return False
+        for row in rows:
+            if value:
+                row[SYMBOL_FIELDS_KEY] = copy_rows(value)
+            else:
+                row.pop(SYMBOL_FIELDS_KEY, None)
+        return self._commit_table_rows(rows)
 
     def set_recovery_path(self, path):
         """@brief Bind the editor to the recovery file of the current project and offer what it holds.
@@ -2683,6 +4451,14 @@ class SymbolTab(QWidget):
             newest first.
         """
         path = Path(path) if path else None
+        if path is None and self._pin_view_pending:
+            # Another component name and no recovery file to tell it is the
+            # same project: the view set on the previous one is dropped, as
+            # `set_data` drops it without any recovery file (R3-L6).
+            self._pin_view_pending = False
+            self._pin_view_owner = None
+            self._reset_pin_view()
+            self._apply_pin_view()
         if path == self._recovery_path:
             return
         # Steps of an auto-repeated key still unwritten go to the file they belong to.
@@ -2693,6 +4469,7 @@ class SymbolTab(QWidget):
             self._recoverable = None
             self._recoverable_snapshot = None
             self._recoverable_from_main = False
+            self._renumbered_binding = None
             self.recovery_button.defaultAction().setEnabled(False)
             self._update_discard_action()
             return
@@ -2703,28 +4480,45 @@ class SymbolTab(QWidget):
             self._recovery_path = None
             self._recoverable = None
             self._stale_recoverable = None
+            self._renumbered_binding = None
             carry = None
             # Another project that only shares the component name: the notes
             # `set_data` kept on the strength of the name belong to the
             # other one, so this project's notes are logged afresh (review I,
             # 2026-11-16), by the redraw below or by `_relog_pin_notes`.
             self.__dict__.pop('_logged_pin_notes', None)
+            # The filter and the sort `set_data` kept on the strength of the
+            # shared name were set on the other project (C3-L3, 2026-11-21).
+            self._reset_pin_view()
+            self._apply_pin_view()
             if plain is not None:
                 # The wires were frozen at ANOTHER project's pin positions:
                 # load this project's data as it is stored.
-                self._baseline = deepcopy(plain)
+                self._baseline = self._with_stored_styles(deepcopy(plain), self._stored_styles)
                 self._original = deepcopy(plain)
             if self.has_pending_edits() or plain is not None:
                 self._history = []
                 self._history_index = -1
-                self._populate(deepcopy(self._baseline))
+                # The applied rows as the editor shows them: a repair of an
+                # unknown stored graphic style stays pending (`set_data`).
+                self._populate(self._loaded_rows())
             self._relog_pin_notes()
+        elif self._pin_view_pending and self._pin_view_owner is not None and not self._same_owner(
+                path, *self._pin_view_owner):
+            # `set_data` loaded another component name and left the view to
+            # this file: it is not the project the filter and the sort were
+            # set on (R3-L6 of 2026-11-21). The same project renamed (same
+            # file, or its folder moved with its id) keeps them.
+            self._reset_pin_view()
+            self._apply_pin_view()
+        self._pin_view_pending = False
         self._recovery_path = path
         # Another binding is another situation: a missing folder is told again.
         self._draft_folder_notice = False
         self._draft_owner = path
         # Read only: the id is written with the first draft (`_claim_project_id`).
         self._draft_owner_id = self._read_project_id(path)
+        self._pin_view_owner = (path, self._draft_owner_id)
         self._recoverable = None
         self._recoverable_snapshot = None
         self._recoverable_from_main = False
@@ -2759,7 +4553,9 @@ class SymbolTab(QWidget):
         """Offer the next recoverable draft of the bound project; return 'main', 'snapshot' or None.
 
         Order: the recovery file's draft (bound to the applied baseline,
-        the most recent checkpoint) when it differs from what the editor
+        the most recent checkpoint; or to the rows before the text-anchor
+        migration; or to the renamed baseline of the last `renumber_pins`,
+        carried onto the applied one) when it differs from what the editor
         shows, else the newest superseded snapshot that still changes
         something. Without a recovery file nothing is read and None returned.
         """
@@ -2783,6 +4579,20 @@ class SymbolTab(QWidget):
                         main = deepcopy(main)
                         self._migrate_text_anchors(main)
                         main = None if main == self._baseline else main
+                binding = self._renumbered_binding
+                if main is None and binding is not None and binding != self._baseline:
+                    # Rebound by `renumber_pins` to the renamed rows, then a
+                    # reload brought a baseline that differs from them: the
+                    # draft's edits are carried onto it, as a snapshot's are.
+                    renamed = load_draft(path, binding)
+                    if renamed is not None:
+                        main = self._rebase_rows(binding, renamed, self._baseline)[0]
+                        main = None if main == self._baseline else main
+                if main is None:
+                    # A crash draft numbered for pads the footprint draft had
+                    # renumbered, read by a NEW process whose rows carry
+                    # other numbers (open case of M7, 2026-11-19).
+                    main = self._crash_draft_for_other_pads(path)
             except OSError:
                 self.set_status(self.tx('Impossibile leggere la bozza di recupero.'))
             if main is not None and main != current:
@@ -2819,13 +4629,21 @@ class SymbolTab(QWidget):
         if pending is not None and pending[1] == rows:
             pending = None
         if pending is not None and self._recovery_path is not None:
-            if self._write_snapshot(self._recovery_path, pending[0], pending[1]) is None:
+            if self._write_snapshot(self._recovery_path, pending[0], pending[1],
+                                    **self._pads_argument(self._draft_pads)) is None:
                 return
         self._recoverable = None
         self._recoverable_snapshot = None
         self._recoverable_from_main = False
         self._stale_recoverable = None
         self.recovery_button.defaultAction().setEnabled(False)
+        # A recovery file is stored data too: an unknown graphic style in it
+        # is repaired and named like one of the project file (`set_data`).
+        repaired = list(self._repair_stored_styles(rows))
+        if repaired:
+            self._style_repairs = sorted(set(self._style_repairs) | set(repaired),
+                                         key=lambda pin: pin_sort_key({'pin': pin}))
+            self.log_message.emit(self._style_repair_notice(repaired))
         self._populate(rows)
         if snapshot is not None and self._recovery_path is not None:
             from ..services.symbol_draft import load_draft
@@ -2931,9 +4749,11 @@ class SymbolTab(QWidget):
                     # Held by the recovery file (overwritten now) or only in
                     # memory: give it a file of its own first.
                     if self._write_snapshot(self._recovery_path, deepcopy(self._baseline),
-                                            deepcopy(self._recoverable)) is None:
+                                            deepcopy(self._recoverable),
+                                            **self._pads_argument(self._draft_pads)) is None:
                         return
-                if not save_draft(self._recovery_path, self._baseline, rows):
+                if not save_draft(self._recovery_path, self._baseline, rows,
+                                  **self._pads_argument(self._draft_pads)):
                     # The project folder is gone (renamed or deleted): no
                     # ghost folder is created for the draft (audit L3,
                     # 2026-10-15); the edits stay in the editor.
@@ -2962,7 +4782,7 @@ class SymbolTab(QWidget):
         """Record what the recovery file was just written with (`_checkpoint_unchanged`)."""
         signature = self._file_signature()
         self._last_checkpoint = None if signature is None else (
-            self._recovery_path, signature, self._baseline, rows)
+            self._recovery_path, signature, self._baseline, rows, self._draft_pads)
 
     def _checkpoint_unchanged(self, rows):
         """True when the recovery file is still the one this tab last wrote, with these rows and baseline.
@@ -2977,9 +4797,11 @@ class SymbolTab(QWidget):
         memo = self._last_checkpoint
         if memo is None:
             return False
-        path, signature, baseline, written = memo
+        path, signature, baseline, written, pads = memo
+        # The pads the rows are numbered for are part of what the file holds:
+        # told later (`set_draft_pads`), they are written with the next checkpoint.
         return (path == self._recovery_path and baseline == self._baseline and written == rows
-                and signature == self._file_signature())
+                and pads == self._draft_pads and signature == self._file_signature())
 
     def _key_action(self, action):
         """@brief Run the handler of a key shortcut of the view; an auto-repeated key defers the draft write.
@@ -3011,11 +4833,17 @@ class SymbolTab(QWidget):
         """@brief The findings of `review_issues` with their KIND.
 
         @return [(kind, translated text, pins)], kind one of «geometry»,
-            «missing_name», «electrical_type», «text_overlap»; `pins` the pin
+            «missing_name», «electrical_type», «hidden_power_pin»,
+            «text_overlap»; `pins` the pin
             numbers concerned (empty for «geometry»). The component check
             drops the kinds it reports per row by kind, never by comparing
             translated texts, and folds the overlaps into one row by their
             pins (review 2026-11-14).
+        @note «hidden_power_pin» (`symbol.lone_hidden_power_pins`): a supply
+            pin that is hidden and not part of a stack is written as a
+            hidden `power_in`/`power_out` pin nothing can be wired to. It is
+            a WARNING with its remedy, never a refusal, and the type is not
+            rewritten: a user may hide a pin on purpose («Pin nascosto»).
         """
         issues = []
         rows = self.draft_rows()
@@ -3025,11 +4853,14 @@ class SymbolTab(QWidget):
             number = str(row.get('pin', ''))
             if not str(row.get('name') or '').strip():
                 issues.append(('missing_name', f"{self.tx('Nome mancante')}: {number}", (number,)))
-            if (row.get('electrical_type_reviewed') is False or
-                    row.get('electrical_type', 'passive') in ('passive', 'unspecified')
-                    and not row.get('electrical_type_reviewed')):
+            if self._type_unconfirmed(row):
                 issues.append(('electrical_type', f"{self.tx('Tipo elettrico da verificare')}: {number}",
                                (number,)))
+        for number in lone_hidden_power_pins(self._symbol) if self._symbol is not None else ():
+            issues.append(('hidden_power_pin', self.tx(
+                'Pin di alimentazione {pin} nascosto e non impilato: non si può collegare nello schema. '
+                'Togli «Pin nascosto» nelle proprietà del pin (E) oppure impilalo su un pin visibile con lo '
+                'stesso nome («Impila i pin selezionati» nel menu del pin).').format(pin=number), (number,)))
         overlaps = set()
         for index, (number, rect) in enumerate(self._text_bounds):
             for other, other_rect in self._text_bounds[index + 1:]:
@@ -3097,6 +4928,9 @@ class SymbolTab(QWidget):
                 row['electrical_type'] = proposal['electrical_type']
                 row['electrical_type_reviewed'] = True
                 row['electrical_type_evidence'] = {'source': proposal['source'], 'reason': proposal['reason']}
+                # A declared rail does not outlive a power type (`_type_changed`).
+                if row['electrical_type'] not in POWER_PIN_TYPES:
+                    row.pop(PIN_RAIL_KEY, None)
         self._populate(rows)
 
     def set_functional_symbol(self, available: bool, active: bool) -> None:
@@ -4499,11 +6333,15 @@ class SymbolTab(QWidget):
         @return Number of elements copied; 0 leaves the clipboard as it was.
             A wire is copied with its anchors frozen: the copy is a drawing,
             not the same connection.
+        @note With only pins selected nothing is copied and the status line
+            says why (`_say_pins_keep_their_set`); Ctrl+D goes through here.
         """
         from ..generators.symbol_glyphs import detached_copy
         graphics = self._graphics()
         chosen = self.selected_graphics()
         if not chosen:
+            # Pins alone selected: the key says why it copies nothing.
+            self._say_pins_keep_their_set()
             return 0
         pin_ends = self._pin_ends()
         self._clipboard.copy([detached_copy(graphics[i], graphics, pin_ends) for i in chosen])
@@ -4517,8 +6355,15 @@ class SymbolTab(QWidget):
             the offset accumulated by the previous committed pastes.
         @return True when something was pasted; the pasted elements become the selection.
         @note A refused paste (invalid geometry) does not move the next one.
+        @note With an empty clipboard and only pins selected the status line
+            says that pins are not copied from the keyboard
+            (`_say_pins_keep_their_set`); a filled clipboard is pasted as
+            before, whatever is selected.
         """
-        if not self._clipboard or self._symbol is None or not self._end_drag_for_command():
+        if not self._clipboard:
+            self._say_pins_keep_their_set()
+            return False
+        if self._symbol is None or not self._end_drag_for_command():
             return False
         step = (GRID_MM, -GRID_MM) if offset is None else (float(offset[0]), float(offset[1]))
         rows = self._free_rows(self.draft_rows(), self._symbol)
@@ -5091,8 +6936,30 @@ class SymbolTab(QWidget):
         return self.resize_body(width, height)
 
     def _delete_selected_graphic(self):
+        """Delete: remove the selected elements; with only pins selected, say why nothing happens."""
         if self._selected_graphic is not None:
             self._edit_selected_graphics('delete')
+        else:
+            self._say_pins_keep_their_set()
+
+    def _say_pins_keep_their_set(self):
+        """Tell on the status line that Delete, copy, duplicate and paste do not act on pins; True when said.
+
+        Said only when pins are selected and no element is: the key would
+        otherwise do nothing without a word, while R, Maiusc+R (Shift+R) and
+        the arrows act on the same selection (parity with the footprint
+        preview, which says the same for pads). With nothing selected the
+        key stays quiet, and a selection holding elements is acted on as
+        before. Every claim of the text is the code's: `edit_properties`
+        opens the pin dialog on E, `_nudge_selected` moves the selected
+        pins with the arrows, `rotate_pin` turns them on R and Shift+R.
+        """
+        if not self._selection_ids() or self.selected_graphics():
+            return False
+        self.set_status(self.tx(
+            'I pin non si eliminano, duplicano o copiano da tastiera. Il loro insieme viene dai pad del '
+            'footprint: E apre il pin, le frecce spostano i pin selezionati, R e Maiusc+R li ruotano.'))
+        return True
 
     def _graphic_context_menu(self, index, global_pos):
         """@brief Right-click menu of a placed element: turn, mirror, delete, clipboard, properties, style.
@@ -5385,7 +7252,7 @@ class SymbolTab(QWidget):
             self._fill_glyph_combo()
         if hasattr(self, 'palette'):
             self._fill_palette()
-        self.title.setText(f"{self.tx('Simbolo elettrico')} · {self._name}" if self._name else self.tx('Simbolo elettrico'))
+        self.title.setText(f"{self.tx('Simbolo')} · {self._name}" if self._name else self.tx('Simbolo'))
         self.footprint_label.setText(f"{self.tx('Footprint associato')}: {self._footprint}" if self._footprint else '')
         for button, source in self._icon_buttons:
             hint = button.property('shortcut_hint')
@@ -5399,14 +7266,23 @@ class SymbolTab(QWidget):
             self.angle_combo.setItemText(index, self._angle_label(self.angle_combo.itemData(index)))
         self.angle_combo.setToolTip(self.tx('Angolo di linee e poligoni: libero, 90° o 45° '
                                             '(Maiusc+Spazio cambia modo mentre disegni, Maiusc tenuto libera il punto)'))
-        self.properties_title.setText(self.tx('Proprietà'))
+        self.properties_title.setTitle(self.tx('Proprietà'))
         # Mixed fields in the new language; `_changed` below refreshes the labels and choices.
         self.properties_panel.set_mixed_placeholder(self.tx(MIXED_PLACEHOLDER))
         for action in self.align_button.defaultAction().menu().actions():
             action.setText(self.tx(action.data()))
         for action in self.recovery_button.menu().actions():
             action.setText(self.tx(action.data()))
-        self.table.setHorizontalHeaderLabels([self.tx('Pin'), self.tx('Funzione'), self.tx('Tipo elettrico')])
+        self.table.setHorizontalHeaderLabels([self.tx(source) for source in COLUMN_SOURCES])
+        self.table.setToolTip(self.tx(PIN_TABLE_TOOLTIP_SOURCE))
+        self.pin_filter.setPlaceholderText(self.tx(PIN_FILTER_SOURCE))
+        self._retranslate_pin_table_window()
+        self.import_csv_button.setText(self.tx(PIN_CSV_IMPORT_SOURCE))
+        self.export_csv_button.setText(self.tx(PIN_CSV_EXPORT_SOURCE))
+        self.export_csv_button.setToolTip(self.tx(PIN_CSV_EXPORT_TOOLTIP_SOURCE))
+        self.fields_editor.retranslate()
+        # The labels of style, rail and side are written again by `_changed`
+        # below: every cell compares its text, so the new language shows.
         for row in range(self.table.rowCount()):
             combo = self.table.cellWidget(row, 2)
             for index in range(combo.count()):
@@ -5440,6 +7316,10 @@ class SymbolTab(QWidget):
         if not absent:
             return
         rows = [row for row in self.draft_rows() if str(row.get('pin', '')).strip() not in absent]
+        # A pin hidden under a removed pin's stack would stay alone and
+        # invisible, and a stack whose visible pin was removed would have
+        # none left: shown again (`rows_without_orphan_stack_flags`).
+        rows = rows_without_orphan_stack_flags(rows, rows)
         numbers = [str(row.get('pin', '')).strip() for row in rows]
         self._error = (self.tx('Il pinout contiene numeri duplicati: verifica la corrispondenza.')
                        if len(numbers) != len(set(numbers)) else '')
@@ -5478,8 +7358,25 @@ class SymbolTab(QWidget):
 
         @note The draft stays recoverable as before: discarding only reloads
             the applied baseline into the editor.
+        @note This is the OWNER's discard (leaving the project, a generation
+            that replaces the draft): afterwards `has_pending_edits()` is
+            False whatever the draft held. A pending repair of an unknown
+            stored graphic style (`set_data`) is dropped with the rest, so
+            the editor then shows the stored rows, invalid, and its status
+            line names «Ripristina gli ultimi valori caricati» (restore the
+            last loaded values), which brings the repaired rows back. The
+            tab's own «Annulla» button keeps that repair (`_cancel_edits`).
         """
         self._populate(self._baseline)
+
+    def _cancel_edits(self):
+        """«Annulla»: drop the unapplied edits but keep the pending repair of an unknown stored graphic style.
+
+        The user stays in the editor, so going back to the stored value
+        would leave an invalid symbol; the rows shown are the loaded ones
+        (`_loaded_rows`), equal to the baseline when nothing was repaired.
+        """
+        self._populate(self._loaded_rows())
 
     def footprint(self):
         """@brief Return the associated footprint library identifier.
@@ -5520,14 +7417,364 @@ class SymbolTab(QWidget):
         self._recovery_path = path
         self._draft_owner = path
         self._draft_owner_id = self._read_project_id(path) if path is not None else None
-        self.title.setText(f"{self.tx('Simbolo elettrico')} · {self._name}" if self._name
-                           else self.tx('Simbolo elettrico'))
+        # The same project: the pin filter and the view sort stay, bound to
+        # the renamed recovery file (R3-L6 of 2026-11-21).
+        self._pin_view_owner = (path, self._draft_owner_id) if path is not None else None
+        self._pin_view_pending = False
+        self.title.setText(f"{self.tx('Simbolo')} · {self._name}" if self._name
+                           else self.tx('Simbolo'))
+        self._retranslate_pin_table_window()
         self.footprint_label.setText(
             f"{self.tx('Footprint associato')}: {self._footprint}" if self._footprint else '')
         if self._symbol is not None:
             self._draw(self._symbol)      # the Value text shows the name
         if self.has_pending_edits():
             self._checkpoint_draft()
+
+    def has_recoverable_draft(self) -> bool:
+        """@brief Whether the editor holds a draft that is not shown: offered by «Recupera bozza» or carried by `set_data`.
+
+        @return True while «Recupera bozza» (recover the draft) is offered
+            (a recovery file, a superseded snapshot or an in-memory draft) or
+            a draft carried by `set_data` waits for `set_recovery_path`;
+            False otherwise. Unapplied edits SHOWN in the editor are
+            `has_pending_edits`.
+        @note The window renumbers the pins (`renumber_pins`) when either is
+            true, so a draft waiting to be recovered follows renumbered pads
+            like the shown one (review A, 2026-11-19).
+        """
+        return self._recoverable is not None or self._carry is not None
+
+    def set_draft_pads(self, pads) -> None:
+        """@brief Tell the editor which footprint pads the rows it is about to be given are numbered for.
+
+        @param pads (number, copper identity) of every electrical pad
+            (`MainWindow._electrical_pad_keys`), or None when unknown.
+        @note Called by the owner BEFORE `set_data`. Steps of an
+            auto-repeated key still unwritten are written first with the pads
+            they were made for. From then on every recovery file and snapshot
+            the editor writes carries these pads (`symbol_draft.save_draft`),
+            so a new process can tell a crash draft numbered for other pads
+            and renumber it (`_crash_draft_for_other_pads`).
+        """
+        self._checkpoint.flush()
+        self._draft_pads = self._normalised_pads(pads)
+
+    def draft_pads(self):
+        """@brief The pads the editor's rows are numbered for, as last told.
+
+        @return A list of (number, identity) pairs, or None when unknown.
+        """
+        return None if self._draft_pads is None else list(self._draft_pads)
+
+    @staticmethod
+    def _pads_argument(pads) -> dict:
+        """{'pads': pads} for a draft write when the pads are known, else {}: an unknown numbering writes as before."""
+        return {} if pads is None else {'pads': pads}
+
+    @staticmethod
+    def _normalised_pads(pads):
+        """Pad keys as (number text, hashable identity) pairs, the stored form; None stays None."""
+        if pads is None:
+            return None
+        from ..services.symbol_draft import pads_from_json, pads_json
+        try:
+            # Through the JSON form: what is compared is what a file holds.
+            return pads_from_json(json.loads(json.dumps(pads_json(list(pads)))))
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _pad_renames_between(before, after):
+        """{old: new} numbers from pads `before` to pads `after`, or None when the pads cannot be followed.
+
+        Structural (`core.pad_numbering.pad_renames`: the same copper at the
+        same place under another number). None when nothing is renamed, the
+        pads are unknown, or the two directions do not invert each other
+        (a partial renumbering of a shared number): then nothing is guessed.
+        """
+        from ..core.pad_numbering import pad_renames
+        if before is None or after is None or before == after:
+            return None
+        try:
+            forward = pad_renames(before, after)
+            back = pad_renames(after, before)
+        except (TypeError, ValueError):
+            return None
+        if not forward or {new: old for old, new in forward.items()} != back:
+            return None
+        return forward
+
+    def _crash_draft_for_other_pads(self, path):
+        """The recovery file's draft renumbered for the pads the editor's rows are numbered for now, or None.
+
+        The open case of review M7 (2026-11-19): the footprint draft
+        renumbered pads (a swap 1 <-> 2), the symbol rows followed and were
+        checkpointed, the program crashed. The new process loads the rows
+        numbered for the APPLIED pads (the footprint draft is only offered),
+        so the file's baseline fingerprint does not match and the draft was
+        never offered -- the next checkpoint then overwrote it. The file
+        records the pads its rows were numbered for (`save_draft(pads=)`):
+        the current baseline renamed back to those numbers must match the
+        stored fingerprint exactly, which proves the draft was made on these
+        very rows; its rows are then renamed forward, as `renumber_pins`
+        renames an offered draft (`renumbered_symbol_rows`), and the file is
+        rewritten in the new numbering (atomic; on failure it stays readable
+        with its pads). None when the file holds no pads, they are the
+        current ones, they cannot be followed, or nothing matches.
+        """
+        from ..services.symbol_draft import draft_pads, load_draft, save_draft
+        forward = self._pad_renames_between(draft_pads(path), self._draft_pads)
+        if forward is None:
+            return None
+        back = {new: old for old, new in forward.items()}
+        old_baseline = renumbered_symbol_rows(self._baseline, back)
+        if old_baseline is None:
+            return None
+        # `set_data` keeps its rows in pin order: the baseline of the old
+        # numbering was stored in ITS pin order.
+        old_baseline.sort(key=pin_sort_key)
+        rows = load_draft(path, old_baseline)
+        if rows is None:
+            return None
+        renamed = renumbered_symbol_rows(rows, forward)
+        if renamed is None:
+            return None
+        renamed.sort(key=pin_sort_key)
+        if renamed == self._baseline:
+            return None
+        try:
+            save_draft(path, self._baseline, renamed, **self._pads_argument(self._draft_pads))
+        except OSError:
+            # The file still holds the draft in its own numbering with its
+            # pads: the next binding finds it again the same way.
+            pass
+        return renamed
+
+    def renumber_pins(self, mapping, pads=None) -> bool:
+        """@brief Give pins new numbers everywhere the editor keeps rows, all at once: the pads they stand for were renumbered.
+
+        @param mapping {old number: new number} (`core.pad_numbering.pad_renames`
+            of the pads the rows were numbered for against the pads they are
+            numbered for now). Texts are stripped; an entry whose two sides
+            are equal is ignored.
+        @param pads (number, copper identity) of the pads the rows are
+            numbered for AFTER the renumbering, or None to keep the pads
+            last told (`set_draft_pads`). Written with the renamed offered
+            draft and every later checkpoint.
+        @return True when the editor now carries the new numbers (also for an
+            empty mapping); False when nothing was changed: an empty or
+            non-text number in `mapping`, a drag that cannot be ended, a
+            rename that would put two rows of the applied baseline, the
+            draft, the loaded rows or a recoverable draft on one number
+            (`renumbered_symbol_rows`), or an offered draft that could not be
+            kept on disk in the new numbering (`_keep_offer_renamed`; the
+            status line says why).
+        @note All at once, so a swap 1 <-> 2 stays a swap: the applied
+            baseline, the draft, the loaded rows («Ripristina gli ultimi
+            valori caricati»), every undo/redo step, the offered recoverable
+            draft and a draft carried by `set_data`, the source key (its pad
+            numbers judge the absent pins), the selection, the pins whose
+            stored graphic style was repaired, and the wire points anchored to
+            a pin. A per-pin edit of the draft (type, style, side) therefore
+            stays on the pad it was made for, and `set_data` called next with
+            rows numbered for the new pads rebases by number onto the right
+            pins. An undo/redo step that cannot be renamed (it held a row,
+            since removed, on a number now taken) ends the history there:
+            undo stops at the last step that still means the same pins, and
+            the status line says how many steps were dropped (review C,
+            2026-11-19).
+        @note Not a selection either: the selected pins keep their selection
+            under the new numbers, `pins_selection_changed` is NOT emitted
+            and the cross-probe stays where it is (review R2 of 2026-11-19,
+            L2); a takeover by another view still waits for the user's next
+            selection here (`probe_taken_elsewhere`). The probe rings asked
+            by another view (`set_probe_pins`) are renamed with the same map
+            (review R3, M2), so they stay on the same pins; the owner keeps
+            its probe in the numbering it was made in and sends the rings
+            again in the new numbering (`MainWindow._probe_numbers_for`,
+            review of M12).
+        @note Not an edit: no undo step is recorded and `has_pending_edits`
+            keeps its value. `source_revision` grows (the applied rows,
+            `rows()`, carry other numbers); `_populate` emits
+            `export_enabled_changed` and, on a flip only,
+            `draft_pending_changed`. The recovery file is rewritten bound to
+            the renamed baseline. An OFFERED draft (`has_recoverable_draft`)
+            is renamed too, also when the editor holds no edit of its own
+            (review A, 2026-11-19: the window called this only for pending
+            edits, and the reload that followed dropped the offer, so the
+            next checkpoint overwrote it): the recovery file that offers it
+            is rewritten in place with its binding renamed, and
+            `_refresh_offer` tries that renamed binding before dropping the
+            offer; an offered snapshot is rewritten in the new numbering
+            (`_keep_offer_renamed`). Older superseded snapshots that are not
+            offered keep their own numbering.
+        """
+        renames = {}
+        for old, new in dict(mapping or {}).items():
+            if not isinstance(old, (str, int)) or not isinstance(new, (str, int)) \
+                    or isinstance(old, bool) or isinstance(new, bool):
+                return False
+            old, new = str(old).strip(), str(new).strip()
+            if not old or not new:
+                return False
+            if old != new:
+                renames[old] = new
+        new_pads = self._draft_pads if pads is None else self._normalised_pads(pads)
+        if not renames:
+            self._draft_pads = new_pads
+            return True
+        if self._gesture_before is not None and not self._end_drag_for_command():
+            return False
+        # A click tool's points may be anchored to a pin by its number.
+        self._router.disarm()
+        # Steps of an auto-repeated key still unwritten belong to the old numbering.
+        self._checkpoint.flush()
+
+        def renamed(rows):
+            """`renumbered_symbol_rows` of stored rows; None stays None."""
+            return None if rows is None else renumbered_symbol_rows(rows, renames)
+
+        draft = renamed(self.draft_rows())
+        baseline = renamed(self._baseline)
+        original = renamed(self._original)
+        recoverable = renamed(self._recoverable)
+        stale = renamed(self._stale_recoverable)
+        carry = None
+        if self._carry is not None:
+            carry = dict(self._carry, old_baseline=renamed(self._carry['old_baseline']),
+                         draft=renamed(self._carry['draft']))
+        required = [(draft, True), (baseline, True), (original, True),
+                    (recoverable, self._recoverable is not None),
+                    (stale, self._stale_recoverable is not None)]
+        if carry is not None:
+            required += [(carry['old_baseline'], True), (carry['draft'], True)]
+        if any(rows is None and needed for rows, needed in required):
+            return False
+        # The history keeps the steps that can be renamed around the current
+        # one; a step that cannot ends it on that side.
+        history = []
+        start = 0
+        for position, step in enumerate(self._history):
+            moved = renamed(step)
+            if moved is not None:
+                history.append(moved)
+                continue
+            if position <= self._history_index:
+                history, start = [], position + 1
+            else:
+                break
+        index = self._history_index - start if 0 <= self._history_index - start < len(history) else -1
+        cut = len(self._history) - len(history)
+        # The offered draft's file is bound to the OLD numbering: it is kept
+        # in the new one BEFORE anything changes, or nothing changes (an
+        # offered draft is never left where a later checkpoint or binding
+        # would lose it).
+        kept = self._keep_offer_renamed(baseline, recoverable, new_pads)
+        if kept is None:
+            return False
+        # Committed together, nothing above has changed the editor.
+        self._draft_pads = new_pads
+        self._baseline, self._original = baseline, original
+        self._recoverable, self._stale_recoverable, self._carry = recoverable, stale, carry
+        self._recoverable_snapshot, self._recoverable_from_main, binding = kept
+        self._renumbered_binding = binding if binding is not None else renamed(self._renumbered_binding)
+        self._history, self._history_index = history, index
+        self._premigration_baseline = renamed(self._premigration_baseline)
+        self._unconfirmed_plain = renamed(self._unconfirmed_plain)
+        self._stored_styles = {renames.get(pin, pin): value for pin, value in self._stored_styles.items()}
+        self._style_repairs = [renames.get(pin, pin) for pin in self._style_repairs]
+        if self._source_key is not None:
+            name, pinout, footprint, pad_ids = self._source_key
+            moved = renamed(pinout)
+            self._source_key = deepcopy((name, pinout if moved is None else moved, footprint,
+                                         None if pad_ids is None else
+                                         [renames.get(str(value).strip(), value) for value in pad_ids]))
+        selected = {renames.get(pin, pin) for pin in self._selection_ids()}
+        primary = renames.get(self._selected_pin, self._selected_pin)
+        self._accepted_layout = None
+        # The applied rows now carry other numbers: what the owner rendered
+        # from `rows()` is to be recomputed.
+        self._source_revision = getattr(self, '_source_revision', 0) + 1
+        self._selected_pin, self._selected_pins = None, set()
+        # The pins the owner was last told about are the same pins under
+        # their new numbers: renamed with the selection, and nothing is told
+        # while the editor is rebuilt, so a renumbering never announces a
+        # selection change nor takes the cross-probe (review R2 of
+        # 2026-11-19, L2: the redraws below told [] then the renamed pins).
+        announced = frozenset(renames.get(pin, pin) for pin in self._announced_selection)
+        # The probe rings another view asked for are the same pins under
+        # their new numbers too (review R3, M2): renamed with the selection,
+        # quietly, and drawn by the rebuild below.
+        self._probe_numbers = frozenset(renames.get(pin, pin) for pin in self._probe_numbers)
+        self._selection_untold += 1
+        try:
+            # Not an edit: the current history step is already the renamed draft.
+            self._replaying = True
+            try:
+                self._populate(draft)
+            finally:
+                self._replaying = False
+            if self._history_index < 0:
+                self._record(self.draft_rows())
+            self.undo_button.defaultAction().setEnabled(self._history_index > 0)
+            self.redo_button.defaultAction().setEnabled(self._history_index + 1 < len(self._history))
+            if selected:
+                self._select_pins(selected, primary, by_user=False)
+        finally:
+            self._selection_untold -= 1
+            self._announced_selection = announced
+        if cut:
+            # The user is told why «Annulla» (undo) no longer goes as far back (review C).
+            self.set_status('\n'.join(filter(None, [self.status.text(),
+                                                    self.tx(RENUMBER_HISTORY_SOURCE).format(count=cut)])))
+        return True
+
+    def _keep_offer_renamed(self, baseline, recoverable, pads=None):
+        """Keep the offered draft on disk in the new numbering before `renumber_pins` commits it.
+
+        `baseline` and `recoverable` are the renamed applied rows and the
+        renamed offered draft; `pads` the pads they are numbered for (written
+        with them, None when unknown). Returns (snapshot file or None, offered from
+        the recovery file, binding) for the state to commit, or None when
+        the draft could not be kept: the renumbering is then refused and
+        nothing is changed (the write's own status line says why).
+        `binding` is the renamed baseline the recovery file is now bound to,
+        remembered for `_refresh_offer`, else None.
+        - Nothing offered, or no recovery file (the offer lives in memory
+          only): nothing to write, the current state is returned.
+        - Offered from the recovery file: the file is rewritten in place,
+          atomically, with the same draft and its binding renamed
+          (`symbol_draft.save_draft`), so «Recupera bozza» finds it with the
+          renamed baseline, and `_refresh_offer` finds it again after a
+          reload whose baseline differs (`_renumbered_binding`). When that
+          write fails the draft is kept as a superseded snapshot instead.
+        - Offered from a superseded snapshot or from memory: a snapshot in
+          the new numbering is written and the old snapshot file removed
+          after it (left, it would be carried onto the new pins BY NUMBER).
+        """
+        path = self._recovery_path
+        if self._recoverable is None or path is None:
+            return self._recoverable_snapshot, self._recoverable_from_main, None
+        if self._recoverable_from_main and self._recoverable_snapshot is None:
+            from ..services.symbol_draft import save_draft
+            try:
+                if save_draft(path, baseline, recoverable, **self._pads_argument(pads)):
+                    return None, True, copy_rows(baseline)
+            except OSError:
+                # Atomic: the file still holds the draft in the old numbering;
+                # the snapshot below keeps it in the new one.
+                pass
+        old_file = self._recoverable_snapshot
+        snapshot = self._write_snapshot(path, deepcopy(baseline), deepcopy(recoverable), **self._pads_argument(pads))
+        if snapshot is None:
+            return None
+        if old_file is not None and old_file != snapshot:
+            try:
+                old_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return snapshot, False, None
 
     def set_reference(self, prefix):
         """@brief Set the designator prefix drawn as the Reference text («U?»).
@@ -5586,6 +7833,10 @@ class SymbolTab(QWidget):
         if self._source_key is not None:
             name, _, footprint, pad_ids = self._source_key
             self._source_key = deepcopy((name, self._baseline, footprint, pad_ids))
+        # The repaired rows are now the stored ones: the notice of an
+        # unknown stored graphic style has nothing left to name.
+        self._style_repairs = []
+        self._stored_styles = {}
 
     def _changed(self, *_):
         if self._loading:
@@ -5596,10 +7847,13 @@ class SymbolTab(QWidget):
         accepted, self._accepted_layout = self._accepted_layout, None
         try:
             pins, body = symbol_inputs(rows)
+            # Hidden pin names: no growth for meeting names (the layout's rule).
+            names_hidden = symbol_pin_names_hidden(rows)
             # `_accept_geometry` already laid out these very inputs: the
             # comparison is on the data, so any difference lays out again.
             symbol = (accepted[2] if accepted is not None and accepted[:2] == (pins, body)
-                      else layout_symbol(pins, body) if pins else None)
+                      and accepted[3:] == (names_hidden,)
+                      else layout_symbol(pins, body, names_hidden=names_hidden) if pins else None)
         except ValueError as exc:
             valid = False
             symbol = None
@@ -5615,9 +7869,51 @@ class SymbolTab(QWidget):
             self.status.setText('\n'.join([status, *notes]) if notes else status)
         if self._error:
             self.status.setText(self._error)
+        # The user fields («Campi») are checked like the writer checks them
+        # (`validate_symbol_fields`): a wrong name blocks «Applica» with its
+        # reason, while the symbol stays drawn (a field is not geometry).
+        # Stored lists that differ between rows, or that no editor wrote,
+        # are shown as far as they can be read (the first carrying row's
+        # list) and block «Applica» with a line that says what the section
+        # shows and how to settle it; nothing is discarded until the user
+        # edits the section (review finding 6, 2026-11-19).
+        fields, field_problem, field_pin = readable_symbol_fields(rows)
+        field_text = None
+        if field_problem is not None:
+            field_text = (self.tx(FIELDS_INCONSISTENT_SOURCE).format(pin=field_pin)
+                          if field_problem == FIELDS_INCONSISTENT else self.tx(FIELDS_MALFORMED_SOURCE))
+        else:
+            try:
+                validate_symbol_fields(fields)
+            except ValueError as exc:
+                field_text = self.error_text(exc)
+        if field_text is not None:
+            valid = False
+            self.status.setText('\n'.join(filter(None, [self.status.text(), field_text])))
+        unrepaired = [str(row.get('pin', '')) for row in rows if row.get(PIN_GRAPHIC_STYLE_KEY) is not None
+                      and row.get(PIN_GRAPHIC_STYLE_KEY) not in PIN_GRAPHIC_STYLES]
+        if unrepaired:
+            # The draft itself holds the unknown style (the owner dropped the
+            # pending repair with the other edits, `discard_edits`): the
+            # symbol is invalid, and the line names the command that brings
+            # the repaired rows back, enabled in exactly this state.
+            self.status.setText('\n'.join([self.status.text(), self.tx(
+                'Stile grafico sconosciuto nei dati salvati per i pin: {pins}. Usa «Ripristina gli ultimi valori '
+                'caricati» per riportarlo a «Linea», poi premi «Applica».').format(pins=', '.join(unrepaired))]))
+        elif self._style_repairs and dirty:
+            # An unknown stored graphic style was put back to the plain line
+            # at load and the repair is not applied yet: said under whatever
+            # the status holds (also an error), composed here so a language
+            # change words it again. Once applied the draft equals the
+            # baseline and the line goes; a refused apply brings it back.
+            self.status.setText('\n'.join([self.status.text(), self._style_repair_notice(self._style_repairs)]))
         self.absent_pins_button.defaultAction().setEnabled(bool(self.absent_pins(rows)))
         self.apply_button.defaultAction().setEnabled(valid and dirty)
-        self.cancel_button.defaultAction().setEnabled(dirty)
+        # «Annulla» (cancel) goes back to the loaded rows, which keep the
+        # pending repair of an unknown stored style (`_loaded_rows`): with
+        # nothing else to drop it is disabled, never a button that does nothing.
+        self.cancel_button.defaultAction().setEnabled(
+            dirty and (not self._stored_styles or rows != self._loaded_rows()))
         self.reset_button.defaultAction().setEnabled(bool(rows) and rows != self._original)
         export_enabled = valid and not dirty
         self.export_button.defaultAction().setEnabled(export_enabled)
@@ -5628,11 +7924,25 @@ class SymbolTab(QWidget):
         self.undo_button.defaultAction().setEnabled(self._history_index > 0)
         self.redo_button.defaultAction().setEnabled(self._history_index + 1 < len(self._history))
         self.layout_reset_button.defaultAction().setEnabled(bool(rows))
+        self._refresh_arrange_action(rows, symbol)
+        # The table columns the draft and the layout decide (style, hidden,
+        # rail, side, stack) and the «Campi» section follow every change,
+        # writing only what differs.
+        self._refresh_pin_cells(rows, symbol)
+        # Fields are stored on the pin rows: without a pin there is nowhere
+        # to keep them, so the section says why it is disabled (finding 7).
+        self.fields_editor.set_available(bool(rows))
+        self.fields_editor.set_fields(fields)
         # `rows` is this call's own copy of the draft (nothing above changes
         # it): the redraw reuses it instead of copying the draft again, and
         # the checkpoint the comparison already made.
         self._draw(symbol, rows)
         self._checkpoint_draft(rows, dirty)
+        # Told last, on a flip only: a drag step or one more edit of a draft
+        # already pending costs one comparison of two booleans.
+        if dirty != self._draft_pending:
+            self._draft_pending = dirty
+            self.draft_pending_changed.emit(dirty)
 
     def _record(self, rows):
         if self._history_index >= 0 and self._history[self._history_index] == rows:
@@ -5702,28 +8012,190 @@ class SymbolTab(QWidget):
         @note A click tool armed on the old layout is abandoned first: its
             points were anchored to pins that are about to move (review
             2026-10-27, D1; plan docs/canvas-clicktools-plan.md C13).
+        @note Only the LAYOUT is reset: body size, pin sides, offsets,
+            positions, angles, pin lengths and property positions. The
+            declared per-pin attributes (`symbol.SYMBOL_PIN_ATTRIBUTE_KEYS`: graphic
+            style, hidden flag, text size) are kept, and so are the drawn
+            elements and the shared display keys. The pin length goes with
+            the layout: a length that suited a free position can put the
+            connection point of a side pin off the 2.54 mm grid, and the
+            reset would give an invalid symbol.
+        @note A pin stack is a matter of positions, so the reset separates
+            it: the pins the STACK had hidden are shown again (their hidden
+            flag existed only because they were stacked,
+            `symbol.PIN_STACK_HIDDEN_KEY`), instead of being left as lone
+            invisible pins on the two columns. A pin the user had hidden,
+            before stacking it or outside any stack, keeps its flag.
+        @note This works on a draft that does not lay out too, the state in
+            which the stack refusals name this command (one pin of a stack
+            renamed in the table, for example): which pins the stack had
+            hidden is read from the rows, never from the drawn layout.
         """
         self._router.disarm()
-        rows = self.draft_rows()
+        before = self.draft_rows()
+        rows = copy_rows(before)
         for index, row in enumerate(rows):
-            row.pop('symbol_body', None)
-            row.pop('symbol_offset', None)
-            row.pop('symbol_position', None)
-            row.pop('symbol_angle', None)
-            row.pop(PROPERTIES_KEY, None)
-            row['symbol_side'] = 'left' if index < (len(rows) + 1) // 2 else 'right'
-        self._populate(rows)
+            for key in LAYOUT_ROW_KEYS:
+                row.pop(key, None)
+            row['symbol_side'] = two_column_side(index, len(rows))
+        self._populate(rows_without_orphan_stack_flags(before, rows))
+
+    @staticmethod
+    def _type_unconfirmed(row):
+        """Whether nobody confirmed the electrical type of a pin row.
+
+        The one rule of the review («Tipo elettrico da verificare», type to
+        verify) and of «Disponi per funzione» (arrange by function): a proof
+        explicitly revoked (`electrical_type_reviewed` False: a default put
+        in place of an unknown type, a pin renamed afterwards), or a
+        `passive`/`unspecified` type nobody confirmed, which is what a pin
+        gets when nothing was declared for it.
+        """
+        return (row.get('electrical_type_reviewed') is False or
+                row.get('electrical_type', 'passive') in ('passive', 'unspecified')
+                and not row.get('electrical_type_reviewed'))
+
+    def arrange_refusal(self):
+        """@brief Why «Disponi per funzione» cannot act now.
+
+        @return '' when the command is available, else the translated reason,
+            shown as the tooltip of the disabled button: no pins, a draft
+            that does not lay out, a composed functional symbol
+            (`symbol_composed`: its layout is the drawing of coil and
+            contacts, which the «Simbolo funzionale» toggle switches off),
+            or no pin the command could place because no type is confirmed
+            (`_arrangeable_pins`), with the remedy.
+        """
+        return self._arrange_refusal(self.draft_rows(), self._symbol)
+
+    def _arrange_refusal(self, rows, symbol):
+        """The reason of `arrange_refusal` for the given rows and their layout (None: they do not lay out)."""
+        if not rows:
+            return self.tx('Disponi per funzione: nessun pin da disporre, carica o analizza un progetto.')
+        if any(row.get('symbol_composed') for row in rows):
+            return self.tx('Disponi per funzione non vale per il simbolo funzionale (bobina e contatti): '
+                           'spegni «Simbolo funzionale» per disporre i pin nel riquadro.')
+        if symbol is None:
+            return self.tx('Disponi per funzione: il simbolo non è valido, correggi prima l’errore '
+                           'indicato sotto il disegno.')
+        if not self._arrangeable_pins(rows, symbol):
+            # Finding 7 of the real run of 2026-11-20: with every type
+            # unconfirmed the command only packed the pins again on the
+            # sides they stood on, recorded an undo step and said «Pin
+            # disposti per funzione» (pins arranged by function).
+            return self.tx(ARRANGE_UNCONFIRMED_SOURCE)
+        return ''
+
+    def _arrangeable_pins(self, rows, symbol):
+        """The pins «Disponi per funzione» could place by their type: the pin standing for each stack, type confirmed.
+
+        `arrange_by_function` classifies the visible pin of a stack (the
+        first one when all are hidden) and moves the others with it, and it
+        keeps on its side every pin listed as unconfirmed
+        (`_type_unconfirmed`): when no standing pin is confirmed, no pin
+        can be placed by its function, whatever the types say.
+        """
+        unconfirmed = {str(row.get('pin', '')) for row in rows if self._type_unconfirmed(row)}
+        followers = set()
+        for group in pin_stacks(symbol.pins):
+            holder = next((placed for placed in group if not placed.pin.hidden), group[0])
+            followers.update(placed.pin.number for placed in group if placed is not holder)
+        return [placed.pin.number for placed in symbol.pins
+                if placed.pin.number not in followers and placed.pin.number not in unconfirmed]
+
+    def _refresh_arrange_action(self, rows, symbol):
+        """Enable «Disponi per funzione» or disable it with the reason as its tooltip (`arrange_refusal`)."""
+        # Called by `_changed` with the layout it just computed, before
+        # `self._symbol` is replaced; composed here so a language change
+        # words the tooltip again.
+        reason = self._arrange_refusal(rows, symbol)
+        tooltip = reason or self.tx(ARRANGE_SOURCE)
+        self.arrange_button.defaultAction().setEnabled(not reason)
+        self.arrange_button.defaultAction().setToolTip(tooltip)
+        self.arrange_button.setToolTip(tooltip)
+
+    def arrange_by_function(self):
+        """@brief «Disponi per funzione»: place the pins by their declared electrical type (KLC S4.2), as one undo step.
+
+        @return True when the draft was arranged (also when it already was);
+            False when the command is not available (`arrange_refusal`, its
+            reason put on the status line, no undo step) or the arranged
+            pins do not lay out (the draft is left as it was and the status
+            line says why).
+        @note The placement is `symbol.arrange_by_function`'s: inputs left,
+            outputs right, supplies with a declared rail at the top
+            (positive) or the bottom (ground, negative), bidirectional pins
+            where they balance the sides, everything whose type does not
+            say a side kept on its side. Only declared attributes are read,
+            never a pin name. Every declared per-pin attribute, every drawn
+            element and the stacks are kept; positions, angles, offsets, pin
+            lengths and the Reference/Value positions are computed again.
+        @note The status line counts what the command could not place by
+            function and says where to declare it: power pins without a
+            rail («Polarità alimentazione» in the pin dialog) and pins whose
+            type nobody confirmed (the «Tipo elettrico» column). It also
+            counts the pin texts that still overlap in the arranged symbol
+            (`review_issue_items`), with the way to clear them.
+        """
+        refusal = self.arrange_refusal()
+        if refusal:
+            # Nothing is changed and no undo step is recorded; the reason the
+            # disabled button shows as its tooltip goes on the status line too.
+            self.set_status(refusal)
+            return False
+        if not self._end_drag_for_command():
+            return False
+        self._router.disarm()
+        rows = self.draft_rows()
+        try:
+            result = arrange_by_function(rows, self._symbol, {
+                str(row.get('pin', '')) for row in rows if self._type_unconfirmed(row)})
+        except ValueError as exc:
+            self.set_status(self.error_text(exc))
+            return False
+        self._populate(result.rows)
+        notes = [self.tx('Pin disposti per funzione.')]
+        if result.power_without_rail:
+            notes.append(self.tx(
+                '{count} pin di alimentazione senza polarità dichiarata sono rimasti su un lato: dichiara '
+                '«Polarità alimentazione» nelle proprietà del pin (E) e ripeti il comando.').format(
+                    count=len(result.power_without_rail)))
+        if result.unconfirmed:
+            notes.append(self.tx(
+                '{count} pin hanno il tipo non confermato: restano sul loro lato. Conferma il tipo nella '
+                'colonna «Tipo elettrico» della tabella dei pin e ripeti il comando.').format(
+                    count=len(result.unconfirmed)))
+        # The body is sized from the name lengths (`layout_symbol`), an
+        # estimate of the drawn texts: whatever still overlaps in the drawn
+        # symbol is said here, never hidden behind the success line.
+        overlapping = sum(1 for kind, _text, _pins in self.review_issue_items() if kind == 'text_overlap')
+        if overlapping:
+            notes.append(self.tx(
+                '{count} coppie di testi dei pin si sovrappongono ancora: allarga il corpo trascinando una '
+                'maniglia del riquadro, oppure sposta i pin.').format(count=overlapping))
+        self.set_status('\n'.join(notes))
+        return True
 
     def _selection_ids(self):
         if self._selected_pin in self._selected_pins:
             return self._selected_pins.copy()
         return {self._selected_pin} if self._selected_pin is not None else set()
 
-    def _select_pins(self, numbers, primary=None):
+    def _select_pins(self, numbers, primary=None, by_user=True):
+        """Select the pins `numbers` (stacks whole) and redraw; `primary` is the pin the dialogs act on.
+
+        `by_user` False marks a program action that only restores a selection
+        (`renumber_pins`): it leaves the pending retell of a probe takeover
+        (`probe_taken_elsewhere`) for the user's next selection.
+        """
         if self._symbol is None:
             return
         valid = {p.pin.number for p in self._symbol.pins}
-        self._selected_pins = set(numbers) & valid
+        # A stack is selected as a whole: one picture on the canvas, and a
+        # move of part of it would leave an illegal coincidence behind.
+        self._selected_pins = self._with_stacks(set(numbers) & valid)
+        if by_user:
+            self._consume_retell()
         if self._selected_pins:
             self._selected_graphic = None
             self._selected_graphics = set()
@@ -5742,8 +8214,248 @@ class SymbolTab(QWidget):
 
     def _toggle_selection(self, number):
         chosen = self._selection_ids()
-        chosen.symmetric_difference_update({number})
+        # A stack toggles as a whole, like it is selected (`_select_pins`).
+        stack = set(self.stack_members(number)) or {number}
+        if number in chosen:
+            chosen -= stack
+        else:
+            chosen |= stack
         self._select_pins(chosen, number)
+
+    def stack_members(self, number):
+        """@brief The pins stacked with a pin (KLC S4.3: one connection point, one visible pin).
+
+        @param number Pin number.
+        @return The numbers of every pin at that pin's connection point, the
+            pin itself included, in row order; [] when the pin stands alone,
+            is unknown, or there is no valid symbol.
+        """
+        if self._symbol is None:
+            return []
+        for group in pin_stacks(self._symbol.pins):
+            if any(placed.pin.number == str(number) for placed in group):
+                return [placed.pin.number for placed in group]
+        return []
+
+    def _with_stacks(self, numbers):
+        """`numbers` (a set of pin numbers) plus every pin stacked with one of them."""
+        if self._symbol is not None and numbers:
+            for group in pin_stacks(self._symbol.pins):
+                stacked = {placed.pin.number for placed in group}
+                if stacked & numbers:
+                    numbers = numbers | stacked
+        return numbers
+
+    def stack_refusal(self, numbers=None):
+        """@brief Why the given pins cannot be stacked by «Impila i pin selezionati».
+
+        @param numbers Pin numbers; None reads the pin selection.
+        @return '' when they can form a legal stack (KLC S4.3), else a reason
+            code: `count` (fewer than two pins, or no valid symbol),
+            `stacked` (they are one stack already), `names` (different pin
+            names), `types` (different electrical types) or `no_connect`
+            (a not-connected pin is never stacked).
+        @note The names compared are the ones the symbol writes
+            (`symbol_inputs`); their equality is KLC's definition of a
+            stack, not a reading of what a name means. The command asks for
+            EQUAL declared types: the file then writes the hidden pins of a
+            supply or output stack `passive` by itself (`stack_written_types`).
+        """
+        numbers = self._selection_ids() if numbers is None else {str(number) for number in numbers}
+        pins = [] if self._symbol is None else [p for p in self._symbol.pins if p.pin.number in numbers]
+        if len(pins) < 2:
+            return 'count'
+        if len({(p.x, p.y) for p in pins}) == 1:
+            return 'stacked'
+        # The rule itself, asked for the stack the command would make: the
+        # first pin visible, the others hidden, one angle and length.
+        return pin_stack_problem((p.pin.name, p.pin.electrical_type, bool(index), None, None)
+                                 for index, p in enumerate(pins)) or (
+            'types' if len({p.pin.electrical_type for p in pins}) > 1 else '')
+
+    def _confirm_stack_net(self, numbers):
+        """Ask before stacking pins that are not power pins; True when the stack may be made.
+
+        A stack is one connection point, so the schematic joins its pins in
+        one net. For supply pins (declared `power_in`/`power_out`, KLC S4.3's
+        own case) that is the intent and nothing is asked. Any other pins
+        that share a name are not necessarily one net: the two terminals of
+        a coil may both be named «Coil» (finding 8 of the real run of
+        2026-11-20), and stacking them would short the coil. The question
+        names the pins and says they become one net; «No» (the default)
+        stacks nothing. Decided on the DECLARED electrical type only, never
+        on the pin name, and only on a type somebody CONFIRMED
+        (`_type_unconfirmed`, review of 2026-11-20: a power type guessed by
+        the AI, or revoked by a rename, skipped the question and shorted a
+        coil).
+        """
+        wanted = {str(number) for number in numbers}
+        types = {p.pin.electrical_type for p in self._symbol.pins if p.pin.number in wanted}
+        rows = [row for row in self.draft_rows() if str(row.get('pin', '')) in wanted]
+        confirmed = bool(rows) and not any(self._type_unconfirmed(row) for row in rows)
+        if types and types <= set(POWER_PIN_TYPES) and confirmed:
+            return True
+        from PyQt6.QtWidgets import QMessageBox
+        answer = QMessageBox.question(
+            self, self.tx(STACK_CONFIRM_TITLE_SOURCE), self.tx(STACK_CONFIRM_SOURCE).format(pins=', '.join(numbers)),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        return answer == QMessageBox.StandardButton.Yes
+
+    def stack_pins(self, numbers=None, anchor=None):
+        """@brief «Impila i pin selezionati»: put the pins on one connection point as a KLC S4.3 stack, one undo step.
+
+        @param numbers Pin numbers to stack; None reads the pin selection.
+        @param anchor The pin whose position, angle and length the stack
+            takes and which stays visible; None (or a pin outside
+            `numbers`) is the active pin of the selection, else the first
+            visible pin in row order, else the first pin. A HIDDEN pin is
+            the anchor only when every pin to stack is hidden: otherwise
+            the first visible pin in row order takes its place, so that a
+            pin the user hid on purpose is not shown by the stack.
+        @return True when the draft holds the stack; False when the pins
+            cannot form one (`stack_refusal`), during a refused drag, when
+            the user declines the confirmation, or when the layout refuses
+            the result (nothing is changed).
+        @note Pins that are not power pins are stacked only after a
+            confirmation that names them and says they become one net
+            (`_confirm_stack_net`): equal names (KLC S4.3) do not prove one
+            net. Declined, nothing changes, no undo step is recorded, and
+            the status line says the pins stay apart. Supply stacks (GND,
+            VCC: declared `power_in`/`power_out`) are made without asking.
+        @note Every pin stays a pin of its own with its own number, one per
+            footprint pad: only its position, angle, length and hidden flag
+            change. The pin table keeps every row and its declared type.
+        @note Every hidden flag the stack changes is recorded, so that
+            «Separa i pin impilati» (separate) gives each pin back the
+            visibility it had: a visible pin hidden under the anchor gets
+            `PIN_STACK_HIDDEN_KEY`; a user-hidden anchor (every pin hidden)
+            is shown and gets `PIN_STACK_SHOWN_KEY`; a pin the stack had
+            shown before and now hides is hidden again without a mark.
+        """
+        if self._symbol is None or not self._end_drag_for_command():
+            return False
+        numbers = self._selection_ids() if numbers is None else {str(number) for number in numbers}
+        if self.stack_refusal(numbers):
+            return False
+        placed = {p.pin.number: p for p in self._symbol.pins if p.pin.number in numbers}
+        if not self._confirm_stack_net(list(placed)):
+            self.set_status(self.tx(STACK_CANCELLED_SOURCE).format(pins=', '.join(placed)))
+            return False
+        visible = [number for number, item in placed.items() if not item.pin.hidden]
+        anchor = str(anchor) if anchor is not None else self._selected_pin
+        # A hidden pin (the user's «Pin nascosto», or one under another
+        # stack) stands for the stack only when no visible pin can.
+        if anchor not in placed or (placed[anchor].pin.hidden and visible):
+            anchor = visible[0] if visible else next(iter(placed))
+        target = placed[anchor]
+        rows = self._free_rows(self.draft_rows(), self._symbol)
+        length = next(row.get('symbol_pin_length') for row in rows if str(row['pin']) == anchor)
+        for row in rows:
+            number = str(row['pin'])
+            if number not in placed:
+                continue
+            row['symbol_position'] = [target.x, target.y]
+            row['symbol_angle'] = target.angle
+            if length is None:
+                row.pop('symbol_pin_length', None)
+            else:
+                row['symbol_pin_length'] = length
+            if number == anchor:
+                if row.get('symbol_pin_hidden') and not row.get(PIN_STACK_HIDDEN_KEY):
+                    # Hidden by the user and shown only to stand for the
+                    # stack: separating the stack hides it again.
+                    row[PIN_STACK_SHOWN_KEY] = True
+                row.pop('symbol_pin_hidden', None)
+                row.pop(PIN_STACK_HIDDEN_KEY, None)
+            elif row.pop(PIN_STACK_SHOWN_KEY, None):
+                # Shown by an earlier stack while the user had hidden it:
+                # hidden again, as the user's own choice (no stack mark).
+                row['symbol_pin_hidden'] = True
+            elif not row.get('symbol_pin_hidden'):
+                # Hidden BY the stack, and recorded as such: separating the
+                # stack shows this pin again. A pin the user had already
+                # hidden gets no mark and stays hidden afterwards.
+                row['symbol_pin_hidden'] = True
+                row[PIN_STACK_HIDDEN_KEY] = True
+        if not self._accept_geometry(rows, stacking=True):
+            return False
+        status = self.tx('Pin impilati sul pin {pin}: {pins}. Resta visibile solo il pin {pin}; '
+                         '«Separa i pin impilati» li rimette uno accanto all’altro.').format(
+                             pin=anchor, pins=', '.join(placed))
+        if not visible:
+            # Every pin was hidden on purpose: say which one the stack shows
+            # and that separating gives it back its hidden flag.
+            status += ' ' + self.tx('Il pin {pin} era nascosto: è visibile perché una pila ne mostra uno, e '
+                                    '«Separa i pin impilati» lo nasconde di nuovo.').format(pin=anchor)
+        self.set_status(status)
+        return True
+
+    def unstack_pins(self, number=None):
+        """@brief «Separa i pin impilati»: put the pins of a stack side by side and show them, one undo step.
+
+        @param number A pin of the stack; None reads the active pin.
+        @return True when the draft holds the separated pins; False when the
+            pin is not stacked, during a refused drag, or when the layout
+            refuses the result (nothing is changed).
+        @note The visible pin stays where it is. The others take the free
+            grid points nearest to it along the body edge the stack stands
+            on (below it first on a left/right edge, right of it first on a
+            top/bottom one), points beside the body edge before points
+            beyond its ends. The pins the stack had hidden are shown again;
+            a pin the user had hidden before stacking it stays hidden and
+            the status line names it, the visible pin included when the
+            stack had shown it only to stand for the stack
+            (`PIN_STACK_SHOWN_KEY`). The body is not resized:
+            when a pin lands beyond the end of the edge the status line
+            says so and names the handles that enlarge the body.
+        """
+        if self._symbol is None or not self._end_drag_for_command():
+            return False
+        number = self._selected_pin if number is None else str(number)
+        members = self.stack_members(number)
+        if len(members) < 2:
+            return False
+        symbol = self._symbol
+        placed = {p.pin.number: p for p in symbol.pins}
+        holder = next((n for n in members if not placed[n].pin.hidden), members[0])
+        base = placed[holder]
+        # A pin pointing left or right stands on a vertical edge: its
+        # neighbours are above and below. Otherwise left and right.
+        along_y = base.angle in (0, 180)
+        half = (symbol.height if along_y else symbol.width) / 2
+        taken = {(p.x, p.y) for p in symbol.pins}
+        candidates = []
+        for step in range(1, len(symbol.pins) + len(members) + 1):
+            for sign in ((-1, 1) if along_y else (1, -1)):
+                delta = sign * step * GRID_MM
+                point = (base.x, round(base.y + delta, 4)) if along_y else (round(base.x + delta, 4), base.y)
+                if point not in taken:
+                    beyond = abs(point[1] if along_y else point[0]) >= half - 1e-7
+                    candidates.append((beyond, step, len(candidates), point))
+        candidates.sort()
+        others = [n for n in members if n != holder]
+        chosen = dict(zip(others, candidates))
+        rows = self._free_rows(self.draft_rows(), symbol)
+        for row in rows:
+            pin = str(row['pin'])
+            if pin in chosen:
+                row['symbol_position'] = list(chosen[pin][3])
+        # The pins the stack had hidden are shown again; a pin the user had
+        # hidden before stacking it keeps its flag (`PIN_STACK_HIDDEN_KEY`).
+        rows = rows_without_orphan_stack_flags(rows, rows)
+        if not self._accept_geometry(rows):
+            return False
+        concealed = [str(row['pin']) for row in rows if str(row['pin']) in members and row.get('symbol_pin_hidden')]
+        if concealed:
+            status = self.tx('Pin separati: {pins}. Restano nascosti, come prima di impilarli: {hidden}.').format(
+                pins=', '.join(members), hidden=', '.join(concealed))
+        else:
+            status = self.tx('Pin separati e resi visibili: {pins}.').format(pins=', '.join(members))
+        if any(entry[0] for entry in chosen.values()):
+            status += ' ' + self.tx('Alcuni sono oltre il bordo del corpo: allarga il corpo trascinando una '
+                                    'maniglia del riquadro, oppure sposta i pin.')
+        self.set_status(status)
+        return True
 
     def _select_region(self, rect, additive):
         if self._symbol is None:
@@ -5794,7 +8506,13 @@ class SymbolTab(QWidget):
             return
         numbers = {self.table.item(item.row(), 0).text() for item in self.table.selectedItems()}
         current = self.table.currentRow()
+        # A stack is selected as a whole from the table too, as on the
+        # canvas (`_select_pins`): the row of one stacked pin stands for the
+        # stack in every command that acts on the selection. The rows the
+        # user highlighted are left as they are.
+        numbers = self._with_stacks(numbers)
         self._selected_pins = numbers
+        self._consume_retell()
         candidate = self.table.item(current, 0).text() if current >= 0 else None
         self._selected_pin = candidate if candidate in numbers else next(iter(sorted(numbers)), None)
         self._draw(self._symbol)
@@ -5872,6 +8590,16 @@ class SymbolTab(QWidget):
         try:
             rows = transform_selection(self._free_rows(source, symbol), self._selection_ids(),
                                        self._selected_pin, operation, values)
+        except PinStackError as exc:
+            # Recognised by type. Pins brought onto one point they did not
+            # share before (the selection dropped onto other pins) are the
+            # plain overlap the user did not mean as a stack; an existing
+            # stack made illegal gets the layout's own words (which pins,
+            # what differs). A stack moves as one item here
+            # (`transform_selection`), so the second case is a safeguard.
+            self.set_status(self.tx('Operazione annullata: pin sovrapposti o selezione insufficiente.')
+                            if self._coincidence_is_new(exc.pins) else self.error_text(exc))
+            return False
         except ValueError:
             self.set_status(self.tx('Operazione annullata: pin sovrapposti o selezione insufficiente.'))
             return False
@@ -6050,15 +8778,76 @@ class SymbolTab(QWidget):
         """True when a step of the running drag replaced the draft the press found."""
         return self._draft is not self._gesture_press_draft
 
-    def _accept_geometry(self, rows):
+    def _joined_pins(self, layout):
+        """The pins a new layout puts on one connection point that did not share one before; () when none.
+
+        Compared with the layout the operation started from (the drag's
+        initial one, else the drawn one): a group of coinciding pins is new
+        unless it is, or is part of, a stack that layout already had. With
+        no layout to compare with nothing is reported.
+        """
+        for group in pin_stacks(layout.pins):
+            numbers = tuple(placed.pin.number for placed in group)
+            if self._coincidence_is_new(numbers):
+                return numbers
+        return ()
+
+    def _coincidence_is_new(self, numbers):
+        """Whether pins `numbers`, sharing one connection point in a new layout, did not share one before.
+
+        The reference is the layout the operation started from (the drag's
+        initial one, else the drawn one): the group is new unless it is, or
+        is part of, a stack that layout already had. Without a layout to
+        compare with the answer is False (nothing can be called new).
+        """
+        reference = self._gesture_layout if self._gesture_before is not None else self._symbol
+        if reference is None:
+            return False
+        numbers = {str(number) for number in numbers}
+        return not any(numbers <= {placed.pin.number for placed in group} for group in pin_stacks(reference.pins))
+
+    def _joined_text(self, numbers):
+        """The refusal of an edit that would bring pins `numbers` onto one connection point, naming the stack command."""
+        return self.tx('Operazione annullata: i pin {pins} finirebbero sullo stesso punto di connessione. Sposta il '
+                       'pin altrove; una pila si crea solo con «Impila i pin selezionati» nel menu del pin.').format(
+                           pins=', '.join(numbers))
+
+    def _accept_geometry(self, rows, *, stacking=False):
+        """Validate `rows` and make them the draft, one undo step; False with the reason on the status line.
+
+        INVARIANT of the pin stacks (review 2026-11-19): a stack is made
+        only by «Impila i pin selezionati» (`stack_pins`, the one caller
+        passing `stacking=True`). Any other geometry edit whose result puts
+        pins on one connection point that did not share one before is
+        refused here, in the one place every such edit goes through, even
+        when the coincidence would be a legal stack: moving, aligning or
+        dropping a hidden pin onto a visible pin of the same name used to be
+        accepted in silence as a stack nobody asked for. The layout refuses
+        a coincidence that is not a legal stack (`PinStackError`, recognised
+        by its type, never by its text): when the coincidence is new the
+        refusal is the same «would land on one point» text, the user did
+        not ask for a stack; when an EXISTING stack (or the stack being
+        made) became illegal, the layout's own text says which condition
+        broke (a hidden member shown, a member renamed...), instead of the
+        generic grid message.
+        """
         if self._gesture_step_repeats('accept', rows):
             return True
         key = copy_rows(rows) if self._gesture_before is not None else None
         try:
             pins, body = symbol_inputs(rows)
-            layout = layout_symbol(pins, body)
+            names_hidden = symbol_pin_names_hidden(rows)
+            layout = layout_symbol(pins, body, names_hidden=names_hidden)
+        except PinStackError as exc:
+            new = not stacking and self._coincidence_is_new(exc.pins)
+            self.status.setText(self._joined_text(exc.pins) if new else self.error_text(exc))
+            return False
         except ValueError:
             self.status.setText(self.tx('Posizione non valida: verifica griglia e punti di connessione.'))
+            return False
+        joined = () if stacking else self._joined_pins(layout)
+        if joined:
+            self.status.setText(self._joined_text(joined))
             return False
         # Every committed draft carries, in each anchored wire point, the
         # position the anchor resolves to against the geometry just accepted:
@@ -6072,7 +8861,7 @@ class SymbolTab(QWidget):
         self._draft = copy_rows(rows)
         # The layout just validated is the one `_changed` would compute again
         # for these rows: handed over, used only if its inputs are equal.
-        self._accepted_layout = (pins, body, layout)
+        self._accepted_layout = (pins, body, layout, names_hidden)
         self._changed()
         self._remember_gesture_step('accept', key)
         return True
@@ -6100,14 +8889,17 @@ class SymbolTab(QWidget):
         snapped = round(round(offset / GRID_MM) * GRID_MM, 4)
         if side == row['symbol_side'] and math.isclose(snapped, row['symbol_offset'], abs_tol=1e-7):
             return self._restore_gesture_source(source)
-        occupied = next((r for r in rows if r is not row and
-                         r['symbol_side'] == side and
-                         math.isclose(r['symbol_offset'], snapped, abs_tol=1e-7)), None)
-        if occupied is not None and swap:
-            occupied['symbol_side'] = row['symbol_side']
-            occupied['symbol_offset'] = row['symbol_offset']
-        row['symbol_side'] = side
-        row['symbol_offset'] = snapped
+        # A stack is one item on both ends, as in `place_pin`: the pins
+        # stacked with this one go with it, and every pin on the target slot
+        # (one pin or a whole stack) takes their place when swapping.
+        moved = self._stack_of(layout, number)
+        origin = (row['symbol_side'], row['symbol_offset'])
+        for other in rows:
+            if str(other['pin']) in moved:
+                other['symbol_side'], other['symbol_offset'] = side, snapped
+            elif swap and other['symbol_side'] == side and math.isclose(other['symbol_offset'], snapped,
+                                                                        abs_tol=1e-7):
+                other['symbol_side'], other['symbol_offset'] = origin
         return self._accept_geometry(rows)
 
     def _free_rows(self, rows, symbol):
@@ -6154,13 +8946,29 @@ class SymbolTab(QWidget):
             angle = terminal.angle
         if position == row['symbol_position'] and angle == row.get('symbol_angle'):
             return self._restore_gesture_source(source)
-        occupied = next((r for r in rows if r is not row and r['symbol_position'] == position), None)
-        if occupied is not None:
-            occupied['symbol_position'] = row['symbol_position'][:]
-        row['symbol_position'] = position
-        if terminal is not None:
-            row['symbol_angle'] = angle
+        # A stack is one item on both ends of the move: the pin goes with
+        # every pin stacked with it, and whatever stands on the target (a
+        # pin or a whole stack) takes their place. Moving one member alone
+        # left the others behind as lone hidden pins (review 2026-11-19).
+        moved = self._stack_of(symbol, number)
+        origin = row['symbol_position'][:]
+        for other in rows:
+            if str(other['pin']) in moved:
+                other['symbol_position'] = position[:]
+                if terminal is not None:
+                    other['symbol_angle'] = angle
+            elif other['symbol_position'] == position:
+                other['symbol_position'] = origin[:]
         return self._accept_geometry(rows)
+
+    @staticmethod
+    def _stack_of(symbol, number):
+        """The numbers of the pins sharing the connection point of pin `number` in `symbol`, the pin included."""
+        number = str(number)
+        for group in pin_stacks(symbol.pins):
+            if any(placed.pin.number == number for placed in group):
+                return {placed.pin.number for placed in group}
+        return {number}
 
     def move_property(self, key, x, y):
         """@brief Put the bottom-left anchor of a visible property (Reference or Value) at a point, snapped to the pin grid.
@@ -6228,7 +9036,11 @@ class SymbolTab(QWidget):
         row = next((r for r in rows if str(r['pin']) == str(number)), None)
         if row is None:
             return False
-        row['symbol_angle'] = (row['symbol_angle'] + degrees) % 360
+        # The pins stacked with it turn with it: one connection point, one angle.
+        turned = self._stack_of(self._symbol, number)
+        for other in rows:
+            if str(other['pin']) in turned:
+                other['symbol_angle'] = (other['symbol_angle'] + degrees) % 360
         return self._accept_geometry(rows)
 
     def _nudge_selected(self, dx, dy):
@@ -6254,13 +9066,16 @@ class SymbolTab(QWidget):
         """
         return self.edit_pin(number, position=(x, y), angle=angle)
 
-    def set_pin_properties(self, number, length=None, text_size=None, hidden=None):
-        """@brief Set the length, text size and visibility of one pin as one edit.
+    def set_pin_properties(self, number, length=None, text_size=None, hidden=None, graphic_style=None,
+                           rail=None):
+        """@brief Set the length, text size, visibility, graphic style and supply rail of one pin as one edit.
 
         @param number Pin number.
         @param length Pin length in mm (multiple of 1.27 up to 12.7); None keeps.
         @param text_size Font size of name and number, mm (0.5 to 5.08); None keeps.
         @param hidden True hides the pin in the schematic; None keeps.
+        @param graphic_style KiCad pin graphic style (`PIN_GRAPHIC_STYLES`); None keeps.
+        @param rail Declared supply rail (`symbol.PIN_RAILS`), '' clears; None keeps.
         @return True when the draft was updated (also when nothing changed);
             False when the layout refuses the values (a side-placed pin whose
             outer end would leave the 2.54 mm grid, for example).
@@ -6269,10 +9084,12 @@ class SymbolTab(QWidget):
             committed, dirtying the draft and turning an automatic layout
             into a free one.
         """
-        return self.edit_pin(number, length=length, text_size=text_size, hidden=hidden)
+        return self.edit_pin(number, length=length, text_size=text_size, hidden=hidden,
+                             graphic_style=graphic_style, rail=rail)
 
-    def edit_pin(self, number, position=None, angle=None, length=None, text_size=None, hidden=None):
-        """@brief Apply position, orientation, length, text size and visibility of one pin atomically.
+    def edit_pin(self, number, position=None, angle=None, length=None, text_size=None, hidden=None,
+                 graphic_style=None, rail=None):
+        """@brief Apply position, orientation, length, text size, visibility, graphic style and supply rail of one pin atomically.
 
         @param number Pin number.
         @param position (x, y) of the terminal in mm, snapped to the 2.54 mm
@@ -6281,9 +9098,22 @@ class SymbolTab(QWidget):
         @param length Pin length in mm (multiple of 1.27 up to 12.7); None keeps it.
         @param text_size Font size of name and number, mm (0.5 to 5.08); None keeps it.
         @param hidden True hides the pin in the schematic, False shows it; None keeps it.
+        @param graphic_style KiCad pin graphic style, one of
+            `PIN_GRAPHIC_STYLES` (`line`, `inverted`, `clock`...); None keeps
+            it. The default `line` is stored as no key at all, like the
+            default length.
+        @param rail Declared supply rail of a power pin, one of
+            `symbol.PIN_RAILS` (`positive`, `ground`, `negative`), or '' to
+            clear it; None keeps it. A declared attribute read only by
+            «Disponi per funzione» (arrange by function); it is stored
+            whatever the pin's type and used only for power types.
         @return True when the draft was updated or already held every value;
             False without a valid symbol, for an unknown pin, during a drag,
-            or when the layout refuses the combined values.
+            when the layout refuses the combined values, or for a graphic
+            style KiCad does not have or an unknown rail (nothing is written).
+        @note A new position, angle or length of a pin that is part of a
+            stack is given to every pin of the stack: they share one
+            connection point by definition.
         @note One row set carries every field and is validated and committed
             once (`_accept_geometry`): one undo step and one checkpoint, and
             on refusal the draft is left exactly as it was. The «Proprietà
@@ -6299,11 +9129,23 @@ class SymbolTab(QWidget):
         from ..generators.symbol import PIN_GRID_MM, TEXT_SIZE
         if self._symbol is None or self._gesture_before is not None:
             return False
+        # An unknown style is refused before the draft is touched: committed,
+        # it would make the whole symbol invalid (`normalize_pins`).
+        if graphic_style is not None and graphic_style not in PIN_GRAPHIC_STYLES:
+            return False
+        # Same for the rail: '' clears it, anything else must be a known one.
+        if rail is not None and rail != '' and rail not in PIN_RAILS:
+            return False
         rows = self._free_rows(self.draft_rows(), self._symbol)
         row = next((r for r in rows if str(r['pin']) == str(number)), None)
         if row is None:
             return False
         before = deepcopy(row)
+        if graphic_style is not None:
+            if graphic_style == DEFAULT_PIN_GRAPHIC_STYLE:
+                row.pop(PIN_GRAPHIC_STYLE_KEY, None)
+            else:
+                row[PIN_GRAPHIC_STYLE_KEY] = graphic_style
         if position is not None:
             snapped = [round(round(float(v) / GRID_MM) * GRID_MM, 4) for v in position]
             # The free layout copies the computed coordinates, which may carry
@@ -6327,8 +9169,30 @@ class SymbolTab(QWidget):
                 row['symbol_pin_hidden'] = True
             else:
                 row.pop('symbol_pin_hidden', None)
+            if bool(row.get('symbol_pin_hidden')) != bool(before.get('symbol_pin_hidden')):
+                # The user's own choice from now on, no longer the stack's.
+                row.pop(PIN_STACK_HIDDEN_KEY, None)
+                row.pop(PIN_STACK_SHOWN_KEY, None)
+        if rail is not None:
+            if rail in PIN_RAILS:
+                row[PIN_RAIL_KEY] = rail
+            else:
+                row.pop(PIN_RAIL_KEY, None)
         if row == before:
             return True
+        # The pins stacked with this one share its connection point by
+        # definition: a new position, angle or length is theirs too, or the
+        # edit would leave an illegal coincidence (or a lone hidden pin).
+        geometry = ('symbol_position', 'symbol_angle', 'symbol_pin_length')
+        if any(row.get(key) != before.get(key) for key in geometry):
+            stacked = set(self.stack_members(number)) - {str(number)}
+            for other in rows:
+                if str(other['pin']) in stacked:
+                    for key in geometry:
+                        if key in row:
+                            other[key] = deepcopy(row[key])
+                        else:
+                            other.pop(key, None)
         return self._accept_geometry(rows)
 
     def _edit_selected_pin(self):
@@ -6375,6 +9239,34 @@ class SymbolTab(QWidget):
         hidden = QCheckBox()
         hidden.setChecked(bool(pin.pin.hidden))
         form.addRow(self.tx('Pin nascosto'), hidden)
+        # The pin graphic style of KiCad (bubble, clock wedge, low-level
+        # flags, non-logic cross): a declared attribute the user chooses,
+        # never guessed from the pin name.
+        graphic_style = QComboBox()
+        graphic_style.setObjectName('pin_graphic_style')
+        for style in PIN_GRAPHIC_STYLES:
+            graphic_style.addItem(self.tx(_STYLE_LABELS[style]), style)
+        graphic_style.setCurrentIndex(max(0, graphic_style.findData(pin_graphic_style_of(pin.pin))))
+        form.addRow(self.tx('Stile grafico'), graphic_style)
+        # The supply rail of a power pin: declared here, because neither the
+        # electrical type nor the name says whether a supply is the positive
+        # rail or the ground. Read only by «Disponi per funzione» (arrange
+        # by function). For another type it means nothing: the field is
+        # disabled and says which types it is for.
+        rail = QComboBox()
+        rail.setObjectName('pin_rail')
+        for value, source in _RAIL_LABELS.items():
+            rail.addItem(self.tx(source), value)
+        stored_row = next((row for row in self._draft if str(row.get('pin', '')) == pin.pin.number), {})
+        rail.setCurrentIndex(max(0, rail.findData(pin_rail_of(stored_row) or '')))
+        is_power = pin.pin.electrical_type in POWER_PIN_TYPES
+        rail.setEnabled(is_power)
+        rail.setToolTip(self.tx(
+            'Dice a «Disponi per funzione» dove mettere il pin: positiva in alto, massa e negativa in basso. '
+            'Non viene scritta nel file KiCad.') if is_power else self.tx(
+            'Vale solo per i pin di alimentazione: scegli prima «Ingresso alimentazione» o «Uscita '
+            'alimentazione» nella colonna «Tipo elettrico» della tabella dei pin.'))
+        form.addRow(self.tx('Polarità alimentazione'), rail)
         message = QLabel(self.tx('Le coordinate si agganciano alla griglia da 2.54 mm.'))
         message.setWordWrap(True)
         form.addRow(message)
@@ -6384,12 +9276,14 @@ class SymbolTab(QWidget):
         # (a length shown from the symbol default must not be frozen on the pin).
         shown = {'position': (coordinates[0].value(), coordinates[1].value()),
                  'angle': orientation.currentData(), 'length': length.currentData(),
-                 'text_size': text_size.value(), 'hidden': hidden.isChecked()}
+                 'text_size': text_size.value(), 'hidden': hidden.isChecked(),
+                 'graphic_style': graphic_style.currentData(), 'rail': rail.currentData()}
 
         def accept():
             chosen = {'position': (coordinates[0].value(), coordinates[1].value()),
                       'angle': orientation.currentData(), 'length': length.currentData(),
-                      'text_size': text_size.value(), 'hidden': hidden.isChecked()}
+                      'text_size': text_size.value(), 'hidden': hidden.isChecked(),
+                      'graphic_style': graphic_style.currentData(), 'rail': rail.currentData()}
             changed = {key: value for key, value in chosen.items() if value != shown[key]}
             # One atomic edit (`edit_pin`): either every changed field is
             # committed as one undo step, or nothing is and the dialog stays
@@ -6405,6 +9299,29 @@ class SymbolTab(QWidget):
             dialog.exec()
         finally:
             dialog.deleteLater()
+
+    def _stack_menu_actions(self, parent, number):
+        """The two pin-stack entries of the pin menu for the pin under the pointer, enabled or with the reason.
+
+        Returns [«Impila i pin selezionati», «Separa i pin impilati»] as
+        `QAction`s owned by `parent`: the first acts on the pin selection
+        with `number` as the pin that stays visible, the second on the
+        stack `number` belongs to. A disabled entry says why in its tooltip.
+        """
+        stack = QAction(self.tx('Impila i pin selezionati'), parent)
+        refusal = self.stack_refusal()
+        stack.setEnabled(not refusal)
+        stack.setToolTip(self.tx(_STACK_REFUSAL_SOURCES[refusal]) if refusal else self.tx(
+            'Porta i pin selezionati sul punto di connessione di questo pin e ne lascia visibile uno solo '
+            '(pila di pin, KLC S4.3): ogni pin resta un pin con il suo numero.'))
+        stack.triggered.connect(lambda checked=False: self.stack_pins(anchor=number))
+        unstack = QAction(self.tx('Separa i pin impilati'), parent)
+        stacked = len(self.stack_members(number)) > 1
+        unstack.setEnabled(stacked)
+        unstack.setToolTip(self.tx('Rimette i pin della pila uno accanto all’altro e li mostra tutti.') if stacked
+                           else self.tx('Questo pin non è impilato con altri.'))
+        unstack.triggered.connect(lambda checked=False: self.unstack_pins(number))
+        return [stack, unstack]
 
     def _pin_context_menu(self, number, global_pos):
         chosen = self._selection_ids()
@@ -6424,6 +9341,9 @@ class SymbolTab(QWidget):
             action.setIconVisibleInMenu(True)
             action.setToolTip(self.tx(label))
             action.triggered.connect(lambda checked=False, d=degrees: self.rotate_pin(number, d))
+        menu.addSeparator()
+        for action in self._stack_menu_actions(menu, number):
+            menu.addAction(action)
         menu.addSeparator()
         properties = menu.addAction(QIcon(str(Path(__file__).parent / 'assets' / 'sliders.svg')),
                                     self.tx('Proprietà pin…'))
@@ -6980,6 +9900,9 @@ class SymbolTab(QWidget):
         self._text_bounds = []
         self._wire_cursor_item = None
         self._property_items = {}
+        # The cross-probe rings (item 17) are top-level items of the scene
+        # just cleared: drawn again by the end of `_draw`.
+        self._probe_items = []
         self._gestures.forget_items()
         measure = getattr(self, '_measure', None)
         if measure is not None:
@@ -7005,15 +9928,20 @@ class SymbolTab(QWidget):
             scene.removeItem(item)
 
     @staticmethod
-    def _pin_picture_key(placed, pin_length, selected, style):
+    def _pin_picture_key(placed, pin_length, selected, style, stack=None):
         """@brief Everything `_draw_pin` reads for one pin: equal key, equal picture.
 
         @param placed The positioned pin of the layout.
         @param pin_length The symbol's default pin length, mm.
         @param selected Whether the pin is drawn selected.
         @param style The colours and font (`_pin_style`).
+        @param stack The pin's place in a stack (`_stack_marks_of`): None for
+            a pin alone at its position, the numbers of the whole stack for
+            its visible pin, () for a pin concealed under it.
         @return A hashable tuple: number, name, drawn position and angle,
-            resolved length, text size, hidden flag, selection and style.
+            resolved length, text size, hidden flag, selection, style
+            (colours and font), the pin's KiCad graphic style, whose
+            marks are part of the picture, and `stack`.
         @note The placed pin object itself is not the key: the first
             geometry edit turns an automatic layout into a free one, writing
             every pin's position and angle into its row (`_editable_rows`),
@@ -7024,23 +9952,61 @@ class SymbolTab(QWidget):
         from ..generators.symbol import pin_length_of, pin_text_size_of
         pin = placed.pin
         return (pin.number, pin.name, placed.x, placed.y, placed.angle,
-                pin_length_of(pin, pin_length), pin_text_size_of(pin), pin.hidden, selected, style)
+                pin_length_of(pin, pin_length), pin_text_size_of(pin), pin.hidden, selected, style,
+                pin_graphic_style_of(pin), stack)
+
+    @staticmethod
+    def _stack_marks_of(symbol):
+        """How each stacked pin of `symbol` is drawn: {number: stack numbers} for the visible pin, {number: ()} for the others.
+
+        A stack is ONE picture in the editor: its visible pin, with the
+        count beside the number. The pins concealed under it are not drawn
+        (their name and number would be printed over the visible ones), so
+        they map to an empty tuple; a pin alone at its position is absent.
+        Editor decoration only: nothing of this reaches the file, where
+        each pin of the stack is a pin of its own.
+        """
+        marks = {}
+        for group in pin_stacks(symbol.pins):
+            holder = next((placed for placed in group if not placed.pin.hidden), group[0])
+            for placed in group:
+                marks[placed.pin.number] = tuple(p.pin.number for p in group) if placed is holder else ()
+        return marks
+
+    def _pin_drawn_selected(self, number, chosen):
+        """Whether the picture of pin `number` is drawn selected: the pin, or any pin of the stack it shows, is chosen."""
+        return bool(chosen & set(self._stack_marks.get(number) or (number,)))
 
     def _pin_style(self):
-        """Everything outside the pin itself that changes how a pin is drawn: colours, base font, hidden names."""
+        """Everything outside the pin itself that changes how a pin is drawn: colours, base font, hidden names, language.
+
+        The last item is the translated template of the stack tooltip
+        (`_draw_pin`): a kept pin item carries the tooltip composed when it
+        was drawn, so the wording must be part of the key or a language
+        change would leave the old language on the pins that did not change.
+        """
         theme = self.theme
         return (theme['pin'], theme['selected'], theme['pin_name'], theme['pin_number'], self.font().key(),
-                self._names_hidden)
+                self._names_hidden, self.tx(STACK_TOOLTIP_SOURCE))
 
     def _draw_pin(self, scene, placed, pin_length, selected):
-        """Draw one pin (line, end circle, grab line, number and name) under a root item of its own.
+        """Draw one pin (line, graphic style marks, end circle, grab line, number and name) under a root item of its own.
 
         Returns (root, text areas): the root is a contentless item every
         pin item is a child of, so the pin can be kept or removed as a
         whole; the text areas are (number, scene rect) pairs for
         `_text_bounds`. Every item is built with its Python constructor
         because the tab keeps the root (see `_add_kept_item`).
+
+        The pin's entry of `_stack_marks` (`_stack_marks_of`, refreshed by
+        `_draw` before any pin is drawn) says how a stacked pin looks: the
+        visible pin of
+        a stack shows «number ×count» instead of its number and lists the
+        stacked pins in its tooltip; a pin concealed under it gets an empty
+        root (nothing to draw, nothing to pick: the visible pin stands for
+        the whole stack).
         """
+        from PyQt6.QtGui import QPainterPath
         from PyQt6.QtWidgets import QGraphicsEllipseItem, QGraphicsItem, QGraphicsLineItem, QGraphicsPathItem
         from ..generators.symbol import PIN_NAME_OFFSET, pin_length_of, pin_text_size_of
         theme = self.theme
@@ -7051,11 +10017,19 @@ class SymbolTab(QWidget):
         pin = placed.pin
         target = ('pin', pin.number)
         bounds = []
+        stack = self._stack_marks.get(pin.number)
+        if stack is not None and not stack:
+            return root, bounds
+        # The number text and the tooltip of a stack: the count beside the
+        # visible pin's number, every stacked number in the tooltip.
+        number_text = f'{pin.number} ×{len(stack)}' if stack else pin.number
+        tooltip = self.tx(STACK_TOOLTIP_SOURCE).format(
+            count=len(stack), pins=', '.join(stack)) if stack else pin.number
 
         def tag(item):
             item.setData(0, target)
             item.setCursor(Qt.CursorShape.SizeAllCursor)
-            item.setToolTip(pin.number)
+            item.setToolTip(tooltip)
             return item
 
         def label(value, x, y, size, align='left', vjustify='center', small=False, rotate=False):
@@ -7078,9 +10052,31 @@ class SymbolTab(QWidget):
             # A hidden pin is drawn dotted: present in the symbol, invisible in the schematic.
             pin_pen.setStyle(Qt.PenStyle.DotLine)
         text_size = pin_text_size_of(pin)
-        line = QGraphicsLineItem(x, y, end_x, end_y, root)
+        # The marks of the pin's graphic style, as KiCad draws them
+        # (`pin_style_marks`, symbol coordinates with y up: the scene's y is
+        # the opposite). The bubble and the outside wedge stand where the
+        # line would reach the body, so the visible line stops short of them.
+        shortening, marks = pin_style_marks(pin_graphic_style_of(pin), (end_x / scale, -end_y / scale),
+                                            (-vx, vy))
+        line = QGraphicsLineItem(x, y, end_x - vx * shortening * scale, end_y - vy * shortening * scale, root)
         line.setPen(pin_pen)
         tag(line)
+        for mark in marks:
+            if mark[0] == 'circle':
+                (cx, cy), radius = mark[1], mark[2] * scale
+                item = QGraphicsEllipseItem(cx * scale - radius, -cy * scale - radius, 2 * radius, 2 * radius, root)
+            else:
+                path = QPainterPath()
+                points = [QPointF(px * scale, -py * scale) for px, py in mark[1]]
+                path.moveTo(points[0])
+                for point in points[1:]:
+                    path.lineTo(point)
+                item = QGraphicsPathItem(path, root)
+            item.setPen(pin_pen)
+            # Marked as style marks so a test (or a reader of the scene) can
+            # tell them from the pin line and the end circle.
+            item.setData(1, 'pin_style_mark')
+            tag(item)
         circle = QGraphicsEllipseItem(x - 3, y - 3, 6, 6, root)
         circle.setPen(pin_pen)
         tag(circle)
@@ -7099,14 +10095,19 @@ class SymbolTab(QWidget):
         # Hidden names (`symbol_pin_names_hidden`, KiCad's relay form): the
         # number is drawn, the name is not, exactly as KiCad shows the symbol.
         if vx:
-            label(pin.number, (x + end_x) / 2, y - gap, text_size, 'center', 'bottom', True)
+            number_item = label(number_text, (x + end_x) / 2, y - gap, text_size, 'center', 'bottom', True)
             if not self._names_hidden:
                 label(pin.name or '~', end_x + vx * offset, y, text_size, 'left' if vx > 0 else 'right')
         else:
-            label(pin.number, x - gap, (y + end_y) / 2, text_size, 'center', 'bottom', True, True)
+            number_item = label(number_text, x - gap, (y + end_y) / 2, text_size, 'center', 'bottom', True, True)
             if not self._names_hidden:
                 label(pin.name or '~', x, end_y + vy * offset, text_size, 'right' if vy > 0 else 'left',
                       rotate=True)
+        if stack:
+            # Marked so a test (or a reader of the scene) finds the stack
+            # decoration and the text it shows.
+            number_item.setData(1, 'pin_stack_mark')
+            number_item.setData(2, number_text)
         return root, bounds
 
     def _draw_pins(self, scene, symbol, keys):
@@ -7118,8 +10119,9 @@ class SymbolTab(QWidget):
         @param keys {pin number: key} computed by `_draw` for this layout.
         @note The key is everything a pin's picture depends on
             (`_pin_picture_key`): number, name, drawn position and angle,
-            resolved length, text size, hidden flag, the selection and the
-            style (`_pin_style`), never the placed pin object, whose row
+            resolved length, text size, hidden flag, the selection, the
+            style (`_pin_style`) and the pin's KiCad graphic style, never
+            the placed pin object, whose row
             data can change without the picture. Equal key, equal picture: a drag that moves
             one pin, a name edit or a type change rebuilds one pin instead of
             all of them (2026-10-17: 80 pins cost about 18 ms per redraw,
@@ -7138,7 +10140,8 @@ class SymbolTab(QWidget):
             key = keys[number]
             entry = previous.get(number)
             if entry is None or entry[0] != key:
-                root, bounds = self._draw_pin(scene, placed, symbol.pin_length, number in chosen)
+                root, bounds = self._draw_pin(scene, placed, symbol.pin_length,
+                                              self._pin_drawn_selected(number, chosen))
                 entry = (key, root, bounds)
             entry[1].setZValue(1 + index / (count + 1))
             current[number] = entry
@@ -7146,7 +10149,32 @@ class SymbolTab(QWidget):
         self._pin_items = current
 
     def _draw(self, symbol, rows=None):
-        """Redraw the scene for `symbol`; `rows` is a private copy of the draft (`draft_rows` when None)."""
+        """Redraw the scene for `symbol`; `rows` is a private copy of the draft (`draft_rows` when None).
+
+        Every selection change ends here (`_select_pins`, undo, delete...),
+        so this is where a changed pin selection is told
+        (`pins_selection_changed`, item 17), once the scene is complete. A
+        selection of the user's own takes over a cross-probe highlight: the
+        probe rings go (`_probe_numbers` emptied) before the redraw.
+        Inside a program action that only renames the selection
+        (`_selection_untold`, `renumber_pins`) nothing is told and the probe
+        stays: no announcement without a user action (review R2, L2).
+        """
+        selection = frozenset(self._selection_ids())
+        told = selection != self._announced_selection and not getattr(self, '_selection_untold', 0)
+        if told:
+            self._announced_selection = selection
+            if selection:
+                self._probe_numbers = frozenset()
+        try:
+            self._draw_scene(symbol, rows)
+        finally:
+            if told:
+                self.pins_selection_changed.emit(
+                    sorted(selection, key=lambda pin: pin_sort_key({'pin': pin})))
+
+    def _draw_scene(self, symbol, rows=None):
+        """The body of `_draw`: clear what changed and draw the scene for `symbol`."""
         self.properties_button.defaultAction().setEnabled(symbol is not None and any(
             p.pin.number == self._selected_pin for p in symbol.pins))
         # One copy of the draft serves the whole redraw (hidden names here,
@@ -7163,10 +10191,15 @@ class SymbolTab(QWidget):
         # The pins whose picture would not change keep their items
         # (`_draw_pins`); everything else is removed and drawn again.
         keys = {}
+        # How the stacked pins are drawn (`_stack_marks_of`), read by the
+        # keys here and by `_draw_pins`; empty without a symbol or a stack.
+        self._stack_marks = {} if symbol is None else self._stack_marks_of(symbol)
         if symbol is not None:
             style = self._pin_style()
             chosen = self._selection_ids()
-            keys = {p.pin.number: self._pin_picture_key(p, symbol.pin_length, p.pin.number in chosen, style)
+            keys = {p.pin.number: self._pin_picture_key(p, symbol.pin_length,
+                                                        self._pin_drawn_selected(p.pin.number, chosen), style,
+                                                        self._stack_marks.get(p.pin.number))
                     for p in symbol.pins}
         kept = [entry[1] for number, entry in self._pin_items.items() if keys.get(number) == entry[0]]
         # The body outline too: it covers most of the view, and drawing it
@@ -7278,6 +10311,20 @@ class SymbolTab(QWidget):
                 # ones, resumed at the last pointer position, so the text
                 # neither freezes nor jumps at the drop (review, 2026-10-17).
                 self._gestures.rebind_live_items((item, square))
+        # The visible user fields («Campi») where the file puts them
+        # (`custom_field_positions`, centred texts): the editor shows what
+        # KiCad will show. Not draggable; an invalid list draws nothing
+        # (the status line says why).
+        try:
+            fields = validate_symbol_fields(symbol_fields(rows))
+        except ValueError:
+            fields = ()
+        if any(field.visible for field in fields):
+            chosen = self._chosen_properties(rows)
+            anchors = {key: positions[key] for key in chosen if key in positions}
+            for field, (fx, fy) in zip(fields, custom_field_positions(symbol, fields, anchors)):
+                if field.visible and field.value:
+                    label(kicad_unescape(field.value), fx * scale, -fy * scale, TEXT_SIZE, 'center', 'center')
         self._update_handle_visibility(self._cursor_position)
         self._draw_pins(scene, symbol, keys)
         handles = [] if self._body_locked else [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)]
@@ -7302,3 +10349,378 @@ class SymbolTab(QWidget):
             self.view.fit()
         # After the scene rect and the fit: measures are an overlay, they never frame.
         self._sync_measures(symbol)
+        # Last, outside the scene rect and the fit: the cross-probe rings are
+        # a view state, they must never move the camera (item 17).
+        self._draw_probe_rings(scene, symbol)
+
+    # ── Cross-probing (item 17): pins highlighted for another view's selection ──
+
+    #: Radius, mm, of the ring drawn around a probed pin's connection point:
+    #: half the 2.54 mm pin grid, so neighbouring rings never merge.
+    PROBE_RING_RADIUS_MM = 1.27
+
+    def _draw_probe_rings(self, scene, symbol):
+        """Draw one ring around the connection point of each probed pin of `symbol` (no-op without probe)."""
+        from PyQt6.QtWidgets import QGraphicsEllipseItem
+        from .canvas_probe import CROSS_PROBE_COLOR, PROBE_ITEM_ROLE
+        # The REQUESTED numbers against the symbol being drawn: a pin that
+        # appeared since the request gets its ring now (probe 6).
+        if not self._probe_numbers or symbol is None:
+            return
+        scale = SCENE_UNITS_PER_MM
+        radius = self.PROBE_RING_RADIUS_MM * scale
+        pen = QPen(QColor(CROSS_PROBE_COLOR), 2.5)
+        pen.setCosmetic(True)
+        for placed in symbol.pins:
+            if placed.pin.number not in self._probe_numbers:
+                continue
+            x, y = placed.x * scale, -placed.y * scale
+            ring = QGraphicsEllipseItem(x - radius, y - radius, 2 * radius, 2 * radius)
+            ring.setPen(pen)
+            # Above the pins (z >= 1) and never a pick target: a click goes
+            # through to the pin under it.
+            ring.setZValue(50)
+            ring.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            ring.setAcceptHoverEvents(False)
+            ring.setData(PROBE_ITEM_ROLE, placed.pin.number)
+            scene.addItem(ring)
+            self._probe_items.append(ring)
+
+    def set_probe_pins(self, numbers):
+        """@brief Highlight the pins with these numbers because another view selected their counterparts.
+
+        @param numbers Pin numbers (text, as end to end: «A1», «1»); empty
+            or None removes the highlight.
+        @return (found, missing): the requested numbers that are pins of the
+            DRAWN symbol and those that are not, each in natural order; None
+            while no symbol is drawn (an invalid draft): nothing is ringed and
+            nothing can be called missing. A missing number gets no ring: a
+            wrong pin is never highlighted in its place.
+        @note A VIEW state (item 17): the draft, the undo history, the
+            recovery file and every file stay as they are; the pin selection
+            is not touched either (a selection made here takes over and drops
+            the highlight, `_draw`). An unchanged request draws nothing.
+        @note CONTRACT CHANGED 2026-11-19 (review of W5b, probe 6): the
+            REQUESTED numbers are kept, and the rings are decided at every
+            draw from the drawn symbol (`_probe_split`): a pin that appears
+            later (a reload, an undo, a draft made valid again) gets its ring,
+            and an invalid draft answers None instead of «found». Before, only
+            the pins of the draft found at the request were kept.
+        @note A non-empty request means another view took the cross-probe
+            over (review of W5b, probe 4): it runs `probe_taken_elsewhere`, so
+            re-selecting here the pin already selected takes the probe back.
+            The owner needs no second call; an empty request (the probe
+            dropped, or this editor's own probe) changes nothing of that.
+        """
+        wanted = frozenset(str(number).strip() for number in numbers or () if str(number).strip())
+        if wanted:
+            self.probe_taken_elsewhere()
+        if wanted != self._probe_numbers:
+            self._probe_numbers = wanted
+            if self._symbol is not None:
+                self._draw(self._symbol)
+        return self._probe_split()
+
+    def _probe_split(self):
+        """(found, missing) of the requested probe numbers against the drawn symbol, natural order; None without one."""
+        if self._symbol is None:
+            return None
+        drawn = {placed.pin.number for placed in self._symbol.pins}
+        order = lambda pin: pin_sort_key({'pin': pin})  # noqa: E731 - one sort key for both lists
+        return (sorted(self._probe_numbers & drawn, key=order),
+                sorted(self._probe_numbers - drawn, key=order))
+
+    def probed_pins(self):
+        """@brief The pins ringed by the probe now: the requested numbers that are pins of the drawn symbol.
+
+        @return Pin numbers in natural order; [] while no symbol is drawn.
+        """
+        split = self._probe_split()
+        return [] if split is None else split[0]
+
+    def probe_taken_elsewhere(self):
+        """@brief Another view took the cross-probe over: the next pin selection made here is told again.
+
+        @note Review of W5b, probe 4: the editor tells a selection only when
+            it differs from the one last told (`_draw`), so after a pad
+            selection took the probe over, selecting the SAME pin again said
+            nothing and the probe stayed the footprint's. `set_probe_pins`
+            calls this for every non-empty request (a probe of another view
+            replaced this editor's); an owner may call it too. The next
+            selection the user makes here (`_select_pins`, the pin grid) is
+            then told even when equal. Only a selection command consumes it:
+            a redraw (the probe rings themselves) never tells, so the probe
+            is not taken back without a user action.
+        """
+        self._retell_selection = True
+
+    def _consume_retell(self):
+        """A selection command runs: after `probe_taken_elsewhere`, a non-empty selection is told even when unchanged."""
+        if not self._retell_selection:
+            return
+        self._retell_selection = False
+        if self._selected_pins:
+            # Nothing told yet since the takeover: `_draw` tells the selection.
+            self._announced_selection = frozenset()
+
+    def pin_numbers(self):
+        """@brief The pin numbers of the draft, in row order.
+
+        @return Stripped numbers as text.
+        """
+        return [str(row.get('pin', '')).strip() for row in self._draft]
+
+    def selected_pin_numbers(self):
+        """@brief The selected pins (natural order).
+
+        @return Pin numbers; [] without a selection.
+        """
+        return sorted(self._selection_ids(), key=lambda pin: pin_sort_key({'pin': pin}))
+
+    # ── Commands the pin/pad table (item 19) hands its edits to ──────────────
+
+    def _table_row_of(self, number):
+        """The logical row of the pin table that shows pin `number`, or None."""
+        number = str(number).strip()
+        for index, row in enumerate(self._draft):
+            if str(row.get('pin', '')).strip() == number:
+                return index
+        return None
+
+    def set_pin_name(self, number, name):
+        """@brief Rename a pin through its cell of the pin table, the path a typed name takes.
+
+        @param number Pin number.
+        @param name New name.
+        @return '' when the draft holds the name (also when it was already
+            the pin's name); otherwise why it does not, in the interface
+            language: no pin has that number, or the stack rule refused the
+            rename (the pins of a stack share one name, KLC S4.3) -- the same
+            text the status line shows.
+        @note One writer: the cell edit runs `_name_changed`, so the undo
+            step, the revoked type proof and the stack rule are the table's.
+        @note CONTRACT CHANGED 2026-11-19 (review of W5b, table 6): it
+            returned True whenever the pin existed, so a rename the stack
+            rule refused gave the pin/pad table no feedback at all.
+        """
+        index = self._table_row_of(number)
+        if index is None:
+            return self._no_pin_text(number)
+        self._table_refusal = ''
+        self.table.item(index, COLUMN_NAME).setText(str(name))
+        return self._table_refusal
+
+    def set_pin_type(self, number, kind):
+        """@brief Set the electrical type of ONE pin (and of the pins stacked with it) as a user choice.
+
+        @param number Pin number.
+        @param kind An `ELECTRICAL_TYPES` value.
+        @return '' when the draft holds the type; otherwise why it does not,
+            in the interface language (no pin has that number, a drag is in
+            progress, or the stack rule refused the edit).
+        @throws ValueError for a `kind` that is not an electrical type (a
+            caller's error: the choices come from `electrical_type_choices`).
+        @note One writer: `set_pin_attributes([number], ...)`, the command
+            the pin grid's type combo ends in (one undo step, the confirmed
+            type, the rail dropped for a non-power type, the type extended to
+            the stack, KLC S4.3).
+        @note CONTRACT CHANGED 2026-11-19 (review of W5b, table 1): it went
+            through the combo of the pin grid, whose handler gives the type to
+            every row of the grid's SELECTION when the edited row is part of
+            it: a type chosen for pin 2 in the pin/pad table landed on every
+            pin selected in the editor. The pin/pad table names ONE pin.
+        """
+        if kind not in ELECTRICAL_TYPES:
+            raise ValueError(f'unknown electrical type: {kind!r}')
+        if self._table_row_of(number) is None:
+            return self._no_pin_text(number)
+        self._table_refusal = ''
+        if self.set_pin_attributes([str(number).strip()], electrical_type=kind):
+            return ''
+        if not self._table_refusal:
+            # The only other refusal of `set_pin_attributes` for a known
+            # type: a drag in progress (unreachable from a modal dialog).
+            self._table_refusal = self.tx('Modifica non applicata: termina prima il trascinamento in corso '
+                                          'nel simbolo.')
+        # No cell was written: the grid still shows the draft.
+        return self._table_refusal
+
+    def _no_pin_text(self, number):
+        """The refusal of a pin command for a number no pin of the draft has, in the interface language."""
+        return self.tx('Nessun pin del simbolo ha il numero {number}.').format(number=str(number).strip())
+
+    def electrical_type_choices(self):
+        """@brief The electrical types of the pin table, as (translated label, type).
+
+        @return One pair per `ELECTRICAL_TYPES` value, in the table's order.
+        """
+        return [(self.tx(_TYPE_LABELS[kind]), kind) for kind in ELECTRICAL_TYPES]
+
+    def open_pin_dialog(self, number):
+        """@brief Open the pin dialog («Posizione e orientamento del pin») of a pin.
+
+        @param number Pin number.
+        @return True when the pin is laid out and its dialog was opened.
+        @note The pin becomes the selection first, the dialog's own subject:
+            the dialog and its undo step are the toolbar button's.
+        """
+        number = str(number).strip()
+        if self._symbol is None or not any(p.pin.number == number for p in self._symbol.pins):
+            return False
+        self._select_pins({number}, number)
+        self._edit_selected_pin()
+        return True
+
+    # ── Step names of the undo history (item 20) ────────────────────────────
+
+    def undo_step_name(self):
+        """@brief Name of the step «Annulla» would undo, from the two snapshots around it.
+
+        @return (Italian template, values) (`edit_history.symbol_step_name`),
+            or None when there is nothing to undo.
+        """
+        from .edit_history import symbol_step_name
+        index = self._history_index
+        if index <= 0 or index >= len(self._history):
+            return None
+        before, after = self._history[index - 1], self._history[index]
+        return (self._stack_step_name(before, after)
+                or symbol_step_name(before, after, self._step_placements, self._step_body)
+                or ('modifica simbolo', {}))
+
+    #: Row keys a stack or a separation writes on the pins it does NOT stack:
+    #: the first geometry edit of an automatic layout stores every pin's
+    #: drawn place (`_free_rows`), which moves none of them.
+    _STACK_STEP_LAYOUT_KEYS = frozenset({'symbol_position', 'symbol_offset', 'symbol_side', 'symbol_angle',
+                                         'symbol_pin_length', 'symbol_body', 'symbol_graphics'})
+
+    def _stack_step_name(self, before, after):
+        """(template, values) «impila pin …» / «separa pin …» when the step only made or undid a pin stack, else None.
+
+        Structural, like every step name (`edit_history`): the stacks are
+        read from the two snapshots (`row_stack_groups`). The step is a stack
+        when exactly new groups appeared, a separation when exactly groups
+        vanished, and every OTHER pin is drawn where it was with no key
+        changed but the layout keys the command stores for it; anything else
+        is left to `edit_history.symbol_step_name`. Anchored wire points are
+        refreshed at every commit (`symbol_graphics`), which follows the
+        pins and is no edit of its own. D4 of 2026-11-20: a stack was named
+        «modifica pin …», the generic name of a change of position, angle,
+        length and hidden flag together.
+
+        CONTRACT CHANGED (review of H1, 2026-11-20, finding 7): the name lists
+        only the pins that entered or left a stack (one pin dragged out of a
+        stack of three is «separa pin 1», not «1, 2, 3»); every member only
+        when no pin changed its state (two stacks merged or split). A step
+        that DROPS a layout key of a pin outside the stack is never a stack:
+        the stack commands store the layout of every pin (`_free_rows`) and
+        remove none of theirs, while «Ripristina disposizione» (restore the
+        layout) removes them all and keeps its own name even when the points
+        stay put.
+
+        CONTRACT CHANGED (review of H2, 2026-11-20, finding 6): a MEMBER of the
+        stack may lose a layout key (a pin with a length of its own takes the
+        stack's), and the step is still named as a stack; the test of removed
+        keys ran before the members were skipped and named it «modifica pin».
+        """
+        from .edit_history import numbers_text
+        try:
+            old_groups = {frozenset(group) for group in row_stack_groups(before)}
+            new_groups = {frozenset(group) for group in row_stack_groups(after)}
+        except (ValueError, TypeError, KeyError):
+            return None
+        made, undone = new_groups - old_groups, old_groups - new_groups
+        # A stack grown by one more pin replaces its old group by a larger one.
+        if made and all(any(old <= new for new in made) for old in undone):
+            stacking, members = True, set().union(*made)
+        elif undone and all(any(new <= old for old in undone) for new in made):
+            stacking, members = False, set().union(*undone)
+        else:
+            return None
+        old_places, new_places = self._step_placements(before), self._step_placements(after)
+        if old_places is None or new_places is None or set(old_places) != set(new_places):
+            return None
+        if any(new_places[number] != place for number, place in old_places.items() if number not in members):
+            return None
+        old_rows = {str(row.get('pin', '')).strip(): row for row in before}
+        new_rows = {str(row.get('pin', '')).strip(): row for row in after}
+        for number, old in old_rows.items():
+            new = new_rows.get(number)
+            if new is None:
+                return None
+            if number in members:
+                # A member may lose a layout key of its own (its pin length
+                # goes when it joins the stack's points): that is the stack.
+                continue
+            if any(key in old and key not in new for key in self._STACK_STEP_LAYOUT_KEYS):
+                # A layout key removed from a pin OUTSIDE the stack: a reset
+                # of the layout, never a stack (review of H2, finding 6).
+                return None
+            changed = {key for key in set(old) | set(new) if old.get(key) != new.get(key)}
+            if changed - self._STACK_STEP_LAYOUT_KEYS:
+                return None
+        # The pins that entered or left a stack; all members when none did
+        # (two stacks merged into one, or one split in two).
+        stacked_before = set().union(*old_groups) if old_groups else set()
+        stacked_after = set().union(*new_groups) if new_groups else set()
+        moved = {number for number in members if (number in stacked_before) != (number in stacked_after)}
+        return (('impila pin {pins}' if stacking else 'separa pin {pins}'),
+                {'pins': numbers_text(moved or members)})
+
+    @staticmethod
+    def _step_placements(rows):
+        """{pin number: (x, y, angle)} of `rows` laid out, None when they do not lay out (the step names judge moves on it)."""
+        try:
+            pins, body = symbol_inputs(rows)
+            if not pins:
+                return None
+            layout = layout_symbol(pins, body, names_hidden=symbol_pin_names_hidden(rows))
+        except (ValueError, TypeError, KeyError):
+            return None
+        return {placed.pin.number: (round(placed.x, 4), round(placed.y, 4), placed.angle) for placed in layout.pins}
+
+    @staticmethod
+    def _step_body(rows):
+        """(width, height) mm of the body `rows` lay out to, None when they do not lay out (`symbol_step_name`'s `body_of`).
+
+        The first geometry edit of an automatic layout writes the body it
+        drew into `symbol_body`: compared on the drawn size, that write is
+        no body change (review 2026-11-21, C3-A1: placing the first drawn
+        element was named «modifica simbolo»).
+        """
+        try:
+            pins, body = symbol_inputs(rows)
+            if not pins:
+                return None
+            layout = layout_symbol(pins, body, names_hidden=symbol_pin_names_hidden(rows))
+        except (ValueError, TypeError, KeyError):
+            return None
+        return round(layout.width, 4), round(layout.height, 4)
+
+    def redo_step_name(self):
+        """@brief Name of the step «Ripeti» would redo.
+
+        @return (Italian template, values), or None when there is nothing to redo.
+        """
+        from .edit_history import symbol_step_name
+        index = self._history_index
+        if index < 0 or index + 1 >= len(self._history):
+            return None
+        before, after = self._history[index], self._history[index + 1]
+        return (self._stack_step_name(before, after)
+                or symbol_step_name(before, after, self._step_placements, self._step_body)
+                or ('modifica simbolo', {}))
+
+    def can_undo(self):
+        """@brief Whether «Annulla» has a step to undo.
+
+        @return True when the history holds an earlier snapshot.
+        """
+        return self._history_index > 0
+
+    def can_redo(self):
+        """@brief Whether «Ripeti» has a step to redo.
+
+        @return True when the history holds a later snapshot.
+        """
+        return 0 <= self._history_index < len(self._history) - 1

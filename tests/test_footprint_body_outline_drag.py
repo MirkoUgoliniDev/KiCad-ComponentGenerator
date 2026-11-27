@@ -248,16 +248,21 @@ def test_the_outline_menu_keeps_the_drawing_origin_and_adds_the_body_sizes(body,
     assert offered[-1][2:] == ["Sposta ancora qui", "Ripristina ancora del footprint",
                                "Modifica quota orizzontale…", "Modifica quota verticale…"]
     assert edited == [window.BODY_DIM_X]
+    # The background menu is only read: choosing nothing keeps its entries
+    # («Aggiungi pad qui», «Rinumera pad…») from starting a pad tool.
+    pick["index"] = len(offered[-1]) + 10
     inside = vp(window, 0.0, 3.0)
     QTest.mouseMove(viewport, inside)
     QTest.mousePress(viewport, Qt.MouseButton.RightButton, pos=inside)
     QTest.mouseRelease(viewport, Qt.MouseButton.RightButton, pos=inside)
     # CONTRACT CHANGED 2026-11-09 (plan F2): the background menu also offers the anchor entries;
+    # CONTRACT CHANGED 2026-11-19 (item 8): and, last, the pad entries of the background;
     # still no body size entry off the outline.
     assert offered[-1][0].startswith("Imposta origine di disegno:")
     assert offered[-1][1:] == ["Ripristina origine del footprint", "Sposta ancora qui",
-                               "Ripristina ancora del footprint"]
+                               "Ripristina ancora del footprint", "Aggiungi pad qui", "Rinumera pad…"]
     assert edited == [window.BODY_DIM_X]
+    assert len(window.package_geometry.pins) == len(PINS), "nothing chosen: no pad added"
 
 
 def test_the_outline_menu_moves_the_anchor_to_the_corner(body, monkeypatch):

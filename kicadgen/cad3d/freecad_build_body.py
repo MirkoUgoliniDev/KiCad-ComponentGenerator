@@ -605,6 +605,78 @@ def _safe(name, index):
 
 _FB_SWAP = {"front": "back", "back": "front"}
 
+#: Preview JSON: `role` of the parts that make the board, and the top-level
+#: field saying that this writer declares roles. The viewer
+#: (`gui/preview_3d_vtk.py`, ROLE_BOARD and PREVIEW_ROLES_FIELD) reads the
+#: same two strings; this script runs inside FreeCAD and cannot import them,
+#: so `tests/test_preview_view_tools.py` pins that they are equal.
+PREVIEW_ROLE_BOARD = "board"
+PREVIEW_ROLES_FIELD = "roles_declared"
+
+#: Component payload fields read here (`step_generator.PAYLOAD_UID_FIELD`,
+#: `PAYLOAD_HEIGHT_PROVENANCE_FIELD`) and the preview JSON fields written
+#: from them, which the viewer reads (`gui/preview_3d_vtk.py`, the PART_*
+#: constants). Same reason as above for repeating the strings: this script
+#: cannot import either module; `tests/test_component_identity.py` pins them.
+PAYLOAD_UID_FIELD = "uid"
+PAYLOAD_HEIGHT_PROVENANCE_FIELD = "height_provenance"
+PART_UID_FIELD = "uid"
+PART_HEIGHT_ESTIMATED_FIELD = "height_estimated"
+PART_HEIGHT_SOURCE_FIELD = "height_source"
+PART_MODEL_STATUS_FIELD = "model_status"
+#: Preview field saying where a component's solid comes from, and its two
+#: values: an imported KiCad library model, or a shape built here from the
+#: declared sizes. The parent reads the field to tell which solids carry an
+#: estimated height (`step_generator.PREVIEW_PART_SOURCE_FIELD`,
+#: `PREVIEW_SOURCE_APPROXIMATION`), pinned by the same test.
+PART_SOURCE_FIELD = "source"
+PART_SOURCE_LIBRARY = "kicad_library"
+PART_SOURCE_APPROXIMATION = "approximation"
+#: The one form of a uid, as `gui.component_state.COMPONENT_UID_PATTERN`
+#: gives it (32 lowercase hexadecimal digits); repeated for the same reason
+#: and pinned by the same test.
+COMPONENT_UID_PATTERN = "[0-9a-f]{32}"
+
+
+def _component_identity(component):
+    """The stable identity of a component payload, as a preview-part field.
+
+    Empty when the payload carries none (a row no uid was given to) or one
+    that does not have the form of a uid (COMPONENT_UID_PATTERN: a value of
+    any other shape or length is absent, never trimmed): the part is then
+    written without the field, never with an invented one.
+    """
+    import re
+    uid = component.get(PAYLOAD_UID_FIELD)
+    if isinstance(uid, str) and re.fullmatch(COMPONENT_UID_PATTERN, uid):
+        return {PART_UID_FIELD: uid}
+    return {}
+
+
+def _component_declarations(component):
+    """What a component payload DECLARES about itself, copied into its preview part.
+
+    The identity, the provenance of the height (whether the project calls
+    it an estimate, and its source keyword) and the status of the library
+    model match (`model_match.status`, the current state as the matching
+    documents it: «unresolved» is the magenta placeholder). Each field is
+    written only when the payload states it with the right type; nothing is
+    derived here, so the viewer shows the project's own words or nothing.
+    """
+    declared = _component_identity(component)
+    provenance = component.get(PAYLOAD_HEIGHT_PROVENANCE_FIELD)
+    if isinstance(provenance, dict):
+        if isinstance(provenance.get("estimated"), bool):
+            declared[PART_HEIGHT_ESTIMATED_FIELD] = provenance["estimated"]
+        source = provenance.get("source")
+        if isinstance(source, str) and source:
+            declared[PART_HEIGHT_SOURCE_FIELD] = source
+    match = component.get("model_match")
+    status = match.get("status") if isinstance(match, dict) else None
+    if isinstance(status, str) and status:
+        declared[PART_MODEL_STATUS_FIELD] = status
+    return declared
+
 
 def _body_local_point(x, y, body_turn):
     """@brief Bring a model-frame point into the frame of a turned body.
@@ -1232,10 +1304,17 @@ def main():
         # Real PCB: FR4 substrate between two thin soldermask layers. Seen
         # edge-on it reads as a board, not as a painted block.
         mask_t = float(substrate.get("mask_thickness_mm", 0.02))
-        add("Bottom_mask", turned(_slab(body_shape, 0.0, mask_t, bounds)), body_color)
-        add("FR4_substrate", turned(_slab(body_shape, mask_t, z1 - mask_t, bounds)),
-            substrate.get("color_hex", "#2f3f1f"))
-        add("Body", turned(_slab(body_shape, z1 - mask_t, z1, bounds)), body_color)
+        board_slabs = (
+            add("Bottom_mask", turned(_slab(body_shape, 0.0, mask_t, bounds)), body_color),
+            add("FR4_substrate", turned(_slab(body_shape, mask_t, z1 - mask_t, bounds)),
+                substrate.get("color_hex", "#2f3f1f")),
+            add("Body", turned(_slab(body_shape, z1 - mask_t, z1, bounds)), body_color),
+        )
+        for slab in board_slabs:
+            # Declared in the preview JSON (see PREVIEW_ROLES_FIELD below):
+            # the viewer measures heights from the board's top face and must
+            # not recognise the board by these object names.
+            metadata[slab.Name] = {"role": PREVIEW_ROLE_BOARD}
     else:
         # Face texts are classified on the body before it turns: build them
         # first, then turn the body (a copy keeps the classification intact).
@@ -1331,11 +1410,13 @@ def main():
                     obj = add(f"{base}_{j}", shape, color)
                     path = getattr(color, "model_path", None)
                     metadata[obj.Name] = {
-                        "source": "kicad_library" if path else "approximation",
+                        PART_SOURCE_FIELD: (PART_SOURCE_LIBRARY if path
+                                            else PART_SOURCE_APPROXIMATION),
                         "model_path": path,
                         "native_colors": bool(getattr(color, "face_colors", None)),
                         "component_index": index,
                         "source_row": component.get("source_row", index),
+                        **_component_declarations(component),
                     }
                     if path and component.get("_rendered_local_rotation_deg") is not None:
                         metadata[obj.Name]["model_local_rotation_deg"] = component["_rendered_local_rotation_deg"]
@@ -1363,7 +1444,11 @@ def main():
                                              local_angle=float(component.get("marking_angle", 0)))
                     if text_shape is not None:
                         mark_obj = add(f"{base}_mark", text_shape, component.get("marking_color_hex", "#c8c8c0"))
-                        metadata[mark_obj.Name] = {"source_row": component.get("source_row", index)}
+                        # The marking is a piece of the same body: same row,
+                        # same identity (it declares no origin of its own).
+                        metadata[mark_obj.Name] = {
+                            "source_row": component.get("source_row", index),
+                            **_component_identity(component)}
             except Exception as exc:  # noqa: BLE001 - one component less is not fatal
                 _warn("componente '{get}' non generato: {exc}", get=component.get('name'), exc=exc)
 
@@ -1518,7 +1603,10 @@ def main():
                     counted.add(obj.Name)
                 mesh_staged = _staging_path(data, "mesh", mesh_path)
                 with open(mesh_staged, "w", encoding="utf-8") as fh:
-                    json.dump({"parts": parts, "step_colors_exported": step_colors_exported}, fh)
+                    json.dump({"parts": parts, "step_colors_exported": step_colors_exported,
+                               # This writer states the role of its parts: a
+                               # part without `role` is positively no board.
+                               PREVIEW_ROLES_FIELD: True}, fh)
                 _publish(mesh_staged, mesh_path)
             print(f"KICADGEN_MESH_OK:{mesh_path}", flush=True)
         except Exception as exc:  # noqa: BLE001 - preview is best-effort

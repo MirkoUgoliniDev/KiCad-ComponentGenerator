@@ -79,7 +79,9 @@ def test_failed_save_can_restore_baseline_and_duplicates_with_pad_ids_block(qapp
 def test_graphic_edits_history_reset_and_reload(qapp):
     tab = SymbolTab()
     tab.set_data('Board', [{'pin': str(n), 'name': f'GPIO{n}'} for n in range(1, 9)])
-    assert tab.table.columnCount() == 3
+    # CONTRACT CHANGED 2026-11-19 (pin grid, item 12): number, name, type,
+    # graphic style, side, hidden, rail and stack; the first three keep their place.
+    assert tab.table.columnCount() == 8
     original = tab.draft_rows()
     assert tab.move_pin('1', 'top', 0.3)
     assert tab.draft_rows()[0]['symbol_offset'] == 0
@@ -263,11 +265,16 @@ def test_context_event_on_pin_opens_rotation_menu(qapp, monkeypatch):
     pin = tab._symbol.pins[0]
     point = tab.view.mapFromScene(QPointF(pin.x * 10, -pin.y * 10))
     def choose(menu, pos):
-        # Title, separator, four turns, separator, \u00abPropriet\u00e0 pin\u2026\u00bb (2026-10-12).
-        assert len(menu.actions()) == 8
+        # Title, separator, four turns, separator, the two pin-stack entries
+        # (CONTRACT CHANGED 2026-11-18: KLC S4.3 stacks), separator,
+        # \u00abPropriet\u00e0 pin\u2026\u00bb (2026-10-12).
+        assert len(menu.actions()) == 11
         assert [a.text() for a in menu.actions()[2:6]] == ["+90\u00b0", "-90\u00b0", "180\u00b0", "-180\u00b0"]
         assert all(not a.icon().isNull() and a.toolTip() for a in menu.actions()[2:6])
-        assert menu.actions()[7].text() == 'Propriet\u00e0 pin\u2026'
+        assert [a.text() for a in menu.actions()[7:9]] == ['Impila i pin selezionati', 'Separa i pin impilati']
+        # One lone pin: neither entry can act, and each says why.
+        assert all(not a.isEnabled() and a.toolTip() for a in menu.actions()[7:9])
+        assert menu.actions()[10].text() == 'Propriet\u00e0 pin\u2026'
         menu.actions()[3].trigger()
     monkeypatch.setattr(QMenu, 'exec', choose)
     event = QContextMenuEvent(QContextMenuEvent.Reason.Mouse, point,

@@ -35,12 +35,19 @@ def save_choices(directory, photo_png, components):
     @return Path of the saved audit document.
     @throws OSError If persistence fails; callers must inform the user.
     """
+    # The key and the reader of a row's stable identity live with the rows
+    # (pure data, no widget); imported here so this service names no key twice.
+    from ..gui.component_state import COMPONENT_UID_KEY, component_uid
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     data = {'version': 1, 'photo_sha256': hashlib.sha256(photo_png).hexdigest(),
             'components': [{
                 'key': component_key(c),
                 'name': c.get('name', ''),
+                # Stable identity of the row ("" when it has none yet): a new
+                # analysis of the same photo that finds the same unchanged
+                # body gets it back (`restore_choices`).
+                COMPONENT_UID_KEY: component_uid(c),
                 # Keep the complete local CAD state in the audit JSON.  Only
                 # explicit selections are restored automatically below; the
                 # other fields remain evidence for the next replay.
@@ -87,7 +94,13 @@ def restore_choices(directory, photo_png, components):
         manual rotation delta. An automatic model_match without an explicit
         selection stays in the audit JSON only.
     @note AI responses never authorize arbitrary model paths; only this local choice store does.
+    @note The stable identity of a row (`component_state.COMPONENT_UID_KEY`)
+        is restored through the same match, with or without an explicit
+        choice: a body found again unchanged on the same photo is the same
+        body. A body the match does not find (moved, resized, another photo,
+        duplicate geometry) arrives without identity and is a new body.
     """
+    from ..gui.component_state import COMPONENT_UID_KEY, component_uid
     result = deepcopy(components)
     target = Path(directory) / FILENAME
     if not target.is_file() or not photo_png:
@@ -106,8 +119,17 @@ def restore_choices(directory, photo_png, components):
     # Duplicate geometry has no unique identity: do not propagate one row's choice.
     choices = {r['key']: r for r in valid
                if recorded_counts[r['key']] == 1 and current_counts[r['key']] == 1}
+    # Identities already present among the current rows: never given twice.
+    taken = {component_uid(c) for c in result if isinstance(c, dict)} - {''}
     for component in result:
         record = choices.get(component_key(component), {})
+        # The identity follows the SAME match as the choices, and only it:
+        # identical photo, identical geometry and package key, unique on both
+        # sides. A row that already has an identity keeps it.
+        saved_uid = component_uid(record)
+        if saved_uid and not component_uid(component) and saved_uid not in taken:
+            component[COMPONENT_UID_KEY] = saved_uid
+            taken.add(saved_uid)
         selection = record.get('model_selection')
         explicit = isinstance(selection, dict) and selection.get('status') in ('confirmed', 'rejected')
         if explicit:

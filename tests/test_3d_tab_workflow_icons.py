@@ -87,7 +87,11 @@ def test_the_bottom_row_is_gone_and_the_bar_sits_above_the_model(window):  # noq
         for button in root.findChildren(QPushButton) if not button.isHidden()]
     assert visible_text_buttons == []
     pane = viewer_pane.layout()
-    assert pane.itemAt(pane.count() - 1).widget() is window.label_3d_status
+    # CONTRACT CHANGED (2026-11-19, wave 2 M1 and wave 5 W5a): under the model come the status row
+    # (status line, measure reading, envelope) and the magenta notice; nothing else follows them.
+    assert pane.itemAt(pane.count() - 1).widget() is window.label_3d_magenta_notice
+    status_row = pane.itemAt(pane.count() - 2).layout()
+    assert status_row is not None and status_row.indexOf(window.label_3d_status) == 0
 
 
 def test_icon_tooltips_carry_the_name_then_the_explanation(window):  # noqa: F811
