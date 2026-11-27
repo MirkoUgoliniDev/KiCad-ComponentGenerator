@@ -54,7 +54,11 @@ def test_pad_numbered_rows_say_pad_and_pin_numbered_rows_say_pin(qapp, monkeypat
     assert texts['estimated_pads'] == 'Confronta questi pad con il disegno quotato (pad 1–5)'
     assert texts['footprint_pads_overlap'] == 'Sposta uno dei due pad (pad 1–2)'
     assert texts['document_label_placement'] == 'Rivedi i nomi dei pin (pin 3–4)'
-    assert all('(pin ' not in texts[code] for code in ccd.PAD_NUMBER_CODES)
+    # CONTRACT CHANGED 2026-11-21 (review K7-4): «library_compare» joined
+    # PAD_NUMBER_CODES; this dialog holds no such row (it is covered by
+    # tests/test_fix_1121_e_library_compare.py), so only the codes shown here are read.
+    assert all('(pin ' not in texts[code] for code in ccd.PAD_NUMBER_CODES & texts.keys())
+    assert {'estimated_pads', 'footprint_pads_overlap'} <= ccd.PAD_NUMBER_CODES & texts.keys()
     dialog.close()
 
 

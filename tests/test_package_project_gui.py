@@ -109,7 +109,12 @@ def test_renamed_package_reopens_under_the_current_project_name(window, monkeypa
     monkeypatch.setattr(ProjectNameDialog, "project_name", lambda self: "Renamed")
     window._rename_project()
     assert window._component_name() == "Renamed"
-    assert window._save_project_config()
+    # CONTRACT CHANGED (review of 2026-11-21, GA-2): the rename writes the
+    # project file itself (`_apply_project_rename` saves at once, so the new
+    # name and the relabelled STEP identity never wait for the periodic
+    # save). The new name is on disk WITHOUT a further save, and a second
+    # save finds nothing new to write.
+    assert not window._save_project_config()
     folder = window._project_dir()
     assert read_project_config(folder)["package_geometry"]["name"] == "Renamed"
     # Also cover a saved file copied/renamed outside the application: its

@@ -230,11 +230,16 @@ def test_with_pads_selected_the_keys_never_act_on_the_hovered_drawing(fp, qapp):
     click(window, vp(window, -3, -2))
     pointer_on_drawing(window, qapp, 0)              # pointer left on the line
     assert window._fp_selected_pads() == [0]
-    for key in (Qt.Key.Key_Delete, Qt.Key.Key_R):
-        QTest.keyClick(window.preview_view, key)
+    # CONTRACT CHANGED (2026-11-19, item 8): the keys act on the selected pads (R turns the pad,
+    # Ctrl+D copies it and selects the copy, Delete removes the selected copy), never on the
+    # hovered line. The order keeps a pad selected for each key.
+    QTest.keyClick(window.preview_view, Qt.Key.Key_R)
     QTest.keyClick(window.preview_view, Qt.Key.Key_D, CTRL)
+    assert len(window.package_geometry.pins) == 5 and window._fp_selected_pads() == [4]
+    QTest.keyClick(window.preview_view, Qt.Key.Key_Delete)
     assert [dict(r) for r in window.footprint_drawings] == lines, "the line was neither deleted, turned nor duplicated"
-    assert top(window)["1"] == (-3.0, -2.0), "Delete and R do not touch pads"
+    assert top(window)["1"] == (-3.0, -2.0), "R turns the pad in place"
+    assert [pin.number for pin in window.package_geometry.pins] == ["1", "2", "3", "4"], "Delete took the copy"
     # Negative: with no pad selected Delete removes the hovered line, as before.
     window._clear_footprint_selection()
     pointer_on_drawing(window, qapp, 0)

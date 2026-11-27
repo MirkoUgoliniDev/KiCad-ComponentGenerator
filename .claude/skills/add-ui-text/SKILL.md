@@ -51,8 +51,11 @@ source references it (`test_the_removed_entries_are_not_referenced_by_any_source
 ## 4. Verify
 
 ```
-.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp=.venv/claude-test-i18n tests/test_i18n.py tests/test_untranslated_texts.py tests/test_qt_translations.py
+.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp=.venv/pytest-work/focused tests/test_i18n.py tests/test_untranslated_texts.py tests/test_qt_translations.py
 ```
+
+(`focused` is the coordinator's slot; an agent uses the `agent-<N>` its
+brief assigns, or no `--basetemp`; `.claude/rules/tests.md`.)
 
 `test_every_ui_string_has_a_four_language_entry` scans the GUI code for
 visible literals; if it reports a string, add the entry rather than

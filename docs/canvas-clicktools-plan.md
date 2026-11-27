@@ -194,7 +194,7 @@ Contract (binding for M, S, F):
 - The symbol's per-node commit (D12) is untouched: wire and shape commits still go through `_accept_geometry`; only click collection moves.
 - Offscreen: `MouseMove` is delivered, Enter/Leave and cursors are not: call `leaveEvent` / `router.leave()` directly, never assert cursor shapes; a button-less `QTest.mouseMove` to the same point produces no event; never register fonts in the shared session; compare rows, positions and counts, not pixels.
 - Private state the tests poke (`view.wiring`, `_wire_points`, `_shape_points`, `_shape_tool`, `_fp_draw_tool`, `_fp_draw_clicks`, `_fp_draw_hover`, `_draw_mode`): keep read-only properties; assignments in tests need the coordinator's call (grep tests for assignments first).
-- The machine is loaded by parallel agents: run ONE test file per command with a fresh basetemp, give probes a timeout, never the whole suite in parallel.
+- The machine is loaded by parallel agents: run ONE test file per command in the agent's own fixed slot `--basetemp=.venv/pytest-work/agent-<N>` (rule of 2026-11-20; it was «a fresh basetemp», which piled up 1.1 TB), give probes a timeout, never the whole suite in parallel.
 
 ## 7. Measurements (before/after, scratchpad `plan_ct/`)
 

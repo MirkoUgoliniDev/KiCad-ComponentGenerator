@@ -237,8 +237,8 @@ mancanti ricadono sull'inglese). La scheda Progetto guida il lavoro in due
 pagine, «1 · Documenti» e «2 · Montaggio e analisi»; un progetto aperto parte
 dalla prima.
 
-Le schede sono **Progetto** (Ctrl+1), **Anteprima footprint** (Ctrl+2),
-**Simbolo elettrico** (Ctrl+3), **Modello STEP** (Ctrl+4), **KiCad** (Ctrl+5) ed
+Le schede sono **Progetto** (Ctrl+1), **Simbolo** (Ctrl+2),
+**Footprint** (Ctrl+3), **Modello STEP** (Ctrl+4), **KiCad** (Ctrl+5) ed
 **Esportazioni** (Ctrl+6).
 
 ## Dati in ingresso
@@ -303,7 +303,7 @@ sua provenienza (dai documenti, stimato dall'AI, impostato da te;
 I parametri del pin header (righe, colonne, passo, interasse, diametri di pad
 e foro) e quelli castellated (corpo, piazzola, sporgenza, diametro del
 semi-foro, spessore) sono dati del progetto con intervalli validati:
-l'analisi li compila e l'anteprima del footprint modifica le piazzole
+l'analisi li compila e la scheda Footprint modifica le piazzole
 ospitanti. Un pin header inserito a mano senza analisi ha un footprint
 corretto ma **nessun corpo 3D** (decisione dell'utente del 15/10/2026); chiede
 comunque le parole chiave prima dell'installazione.
@@ -340,6 +340,14 @@ ritagli*, *Lettura sigle* (remote, a pagamento), *YOLO*, *Rete SMD locale*,
 la ferma (una richiesta già inviata deve concludersi; non ne partono altre).
 Il log AI (Ctrl+L) viene scritto in `analisi-ai.log` nella cartella del
 progetto.
+
+A lavoro finito la stessa finestra resta aperta con l'esito in evidenza,
+l'elenco dei passi (fatti, saltati con il motivo, con avviso) e il costo
+dell'analisi diviso per modello; **Chiudi**, Esc o Invio la chiudono. In una
+finestra bassa il contenuto scorre e i pulsanti restano raggiungibili. Se la
+generazione lascia pad con valori stimati la finestra lo dice in giallo e
+offre **Apri il controllo del componente**, che porta al passo 1 della
+scheda KiCad, dove quei pad sono elencati.
 
 Che cosa succede, in ordine:
 
@@ -411,9 +419,9 @@ sulle proposte salvate.
 
 ## Risultati
 
-### Anteprima footprint
+### Footprint
 
-![Anteprima footprint con piazzole numerate, nomi dei pin e quote d'ingombro](docs/images/it-footprint.png)
+![Footprint con piazzole numerate, nomi dei pin e quote d'ingombro](docs/images/it-footprint.png)
 
 Il disegno 2D in scala con quote e numeri dei pin, una griglia (1 mm o
 0.1 in) con una sotto-griglia puntinata per i disegni, i colori dei layer di
@@ -434,9 +442,9 @@ il mouse: otto maniglie, Maiusc per un ridimensionamento simmetrico, la
 calamita della griglia, Esc per annullare il trascinamento. La tabella del
 pinout elenca ogni piazzola del footprint, anche quelle senza nome.
 
-### Simbolo elettrico
+### Simbolo
 
-![Editor del simbolo elettrico con i 44 pin del modulo e la palette dei glifi](docs/images/it-symbol.png)
+![Editor del simbolo con i 44 pin del modulo e la palette dei glifi](docs/images/it-symbol.png)
 
 I numeri dei pin sono quelli delle piazzole del footprint e non si cambiano
 nella tabella; nomi e tipi elettrici sì. L'editor sposta i pin liberamente
@@ -486,7 +494,7 @@ foto dall'alto: restano da verificare.
 <Nome>/
 ├── <Nome>.pretty/<Nome>.kicad_mod
 ├── <Nome>.3dshapes/<Nome>.step, .wrl, .preview.json
-├── <Nome>.kicad_sym                (scritto da «Applica» nella scheda Simbolo elettrico)
+├── <Nome>.kicad_sym                (scritto da «Applica» nella scheda Simbolo)
 ├── project_config.json             (il file del progetto: impostazioni, tabelle, annotazioni)
 ├── docs/                           (i tuoi documenti, .document-roles.json, .history/)
 ├── photo-cache/                    (risposte AI, per modello, prompt e pixel; senza chiavi)
@@ -555,6 +563,20 @@ nel passo: un verdetto, una riga per ogni cosa da fare con il suo pulsante e
 i controlli superati; **Controlla di nuovo**, **Interrompi** e **Copia
 rapporto** agiscono su di esso. Non certifica pinout, misure o allineamento
 visivo 3D; ERC e DRC restano sul progetto finale.
+
+**Rapporto di verifica…**, nello stesso passo, salva il rapporto del
+componente in tre file (`<nome>-verifica.json`, `.html` e `.pdf`) nella
+cartella che scegli: i file consegnati con il loro SHA-256, l'esito del
+controllo, la provenienza di ogni valore dei pad e del corpo, i documenti
+letti, gli strumenti e i modelli AI usati, le immagini di simbolo e
+footprint. È disponibile dopo un controllo completo dei file attuali. I
+percorsi nel rapporto sono relativi alla cartella del progetto e non
+nominano il computer, l'utente o una chiave; un valore che non viene da una
+lettura resta segnato come da verificare. Una finestra mostra le fasi
+(lettura, immagini, composizione, scrittura); **Interrompi** lo ferma
+subito e, se la scrittura non è iniziata, non viene scritto nulla. Senza
+KiCad CLI (niente immagini) o con il PDF non scrivibile il rapporto viene
+salvato lo stesso e la finestra lo dice sulla fase che riguarda.
 
 L'esito decide il passo 3:
 
@@ -645,7 +667,7 @@ Anche il **simbolo** viene installato: è aggiunto alla libreria condivisa
 sostituito dopo una conferma) e punta già al suo footprint
 `KiCadGen:<nome>`. Senza file del simbolo l'installazione porta solo
 footprint e modello STEP, e il rapporto dice di premere *Applica* nella
-scheda Simbolo elettrico. Senza modello STEP (per esempio su un computer
+scheda Simbolo. Senza modello STEP (per esempio su un computer
 senza FreeCAD) la prova e le due installazioni funzionano lo stesso dopo una
 conferma: il footprint arriva in KiCad senza vista 3D e `KiCadGen.3dshapes`
 non viene creato.
@@ -771,15 +793,23 @@ Il diagramma mostra solo la direzione principale: ogni pacchetto usa anche
 ## Test
 
 ```powershell
-.venv/Scripts/python.exe tools/run_test_halves.py both -- --basetemp=.venv/claude-test-run
+.venv/Scripts/python.exe tools/run_test_halves.py both
 ```
 
 La suite è ampia (oltre undicimila test; il conteggio aggiornato è in
 `HANDOFF.md`) e gira in due metà, ciascuna nel proprio processo, sia in
 locale sia in CI, perché un processo unico può morire con un crash nativo
 Qt/VTK. Per i file toccati da una modifica, lanciali direttamente:
-`.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp=.venv/claude-test-<argomento> tests/test_<area>.py`.
-Usa una directory temporanea nuova per ogni esecuzione.
+`.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp=.venv/pytest-work/focused tests/test_<area>.py`.
+Dentro il repository la cartella di lavoro dei test sta solo in un posto
+fisso di `.venv/pytest-work` (`full-1`/`full-2`, usati da soli dallo script delle due
+metà, `focused`, `agent-1` .. `agent-8`): pytest svuota il posto all'inizio
+di ogni corsa, quindi non si accumula nulla; i test rifiutano ogni altra
+cartella (e, fuori dai posti fissi, una cartella esistente con dei file che
+non sia una loro cartella di lavoro). `tools/clean_test_temp.py` elenca le cartelle di
+lavoro rimaste altrove in `.venv` e in `.venv/pytest-work`; `--yes` cancella
+solo quelle con il file marcatore della suite ed elenca le altre da
+togliere a mano.
 
 ## Licenza
 

@@ -590,7 +590,16 @@ def test_3d_actions_are_in_the_top_bar_outside_scroll_and_splitter(window):
     bar = window.model_3d_action_bar
     assert bar.isAncestorOf(window.btn_regen_3d)
     layout = bar.layout()
-    assert layout.itemAt(0).widget() is window.chk_pin_numbers
+    # The view tools come first, all of them before the divider; their order
+    # among themselves follows the tab chrome shared by the three tabs (item 6
+    # of 2026-11-18), so no single button is pinned in position 0.
+    widgets = [layout.itemAt(i).widget() for i in range(layout.count())]
+    divider = widgets.index(window.toolbar_3d_divider)
+    view_tools = (window.chk_ortho_3d, window.btn_show_all_3d, window.chk_footprint_overlay_3d,
+                  window.chk_pin_numbers, window.chk_measure_3d)
+    assert widgets[0] in view_tools
+    assert all(widgets.index(tool) < divider for tool in view_tools)
+    assert widgets.index(window.btn_regen_3d) > divider
     assert any(layout.itemAt(i).spacerItem() is not None for i in range(layout.count()))
     parent = bar.parentWidget()
     while parent is not None:

@@ -100,6 +100,13 @@ def _finish_automatic_generation(window, monkeypatch):
 
 def test_the_finished_card_of_an_automatic_run_shows_the_analysis_cost_by_model(window, monkeypatch):  # noqa: F811
     overlay = _finish_automatic_generation(window, monkeypatch)
+    # CONTRACT CHANGED 2026-11-27 (review V1): a finished card folds its per-model lines into
+    # the total's tooltip when the window is too low for them; the test window is given the
+    # room of a real one (the low-window case has its own test, test_card_redesign_1127).
+    overlay.parentWidget().resize(1400, 1000)
+    # A hidden test window gets its resize event only when shown: the card refits as the
+    # event filter does for a visible window.
+    overlay._refit()
     assert overlay.is_holding_completed()
     assert "0.1200" in overlay.cost.text() and not overlay.cost.isHidden()
     lines = overlay.cost_models.text().split("\n")

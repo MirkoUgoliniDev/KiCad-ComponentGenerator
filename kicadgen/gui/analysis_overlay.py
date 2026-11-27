@@ -10,8 +10,8 @@ from ..services.messages import WARNING, Message, kind_of
 from PyQt6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (QColor, QFont, QFontMetrics, QFontMetricsF, QPainter, QPainterPath,
                          QPalette, QPen, QTextDocument)
-from PyQt6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton,
-                             QVBoxLayout, QWidget)
+from PyQt6.QtWidgets import (QAbstractButton, QApplication, QFrame, QHBoxLayout, QLabel, QProgressBar,
+                             QPushButton, QScrollArea, QStyle, QVBoxLayout, QWidget)
 
 #: The tools that can work during an analysis, each with its own graphic
 #: mark. The distinction that matters to the viewer is not aesthetic: the
@@ -1417,6 +1417,11 @@ class AnalysisOverlay(QWidget):
     #: Emitted when the user closes a card left open after the work finished
     #: (`show_completed`): whoever left it open resumes from there.
     closed = pyqtSignal()
+    #: Emitted with its key when the user presses one of the buttons a finished
+    #: card offers next to «Chiudi» (`set_completed_actions`). The card does
+    #: not know what the action does: whoever offered it acts, as for
+    #: `abort_requested`.
+    completed_action = pyqtSignal(str)
     #: Emitted at the start of an operation with the title already translated,
     #: and at the end: the window status bar says «Pronto» (Ready) or what is
     #: in progress.
@@ -1437,6 +1442,9 @@ class AnalysisOverlay(QWidget):
         self.i18n = i18n
         self.setObjectName("analysisOverlay")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        # The card itself can hold the focus when it shows no command, so Tab
+        # and Esc stay on it instead of reaching the window underneath.
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setStyleSheet("""
             QWidget#analysisOverlay { background: rgba(10, 12, 22, 205); }
             QFrame#analysisCard { background: #1e1e2e; border: 1px solid #585b70;
@@ -1447,11 +1455,43 @@ class AnalysisOverlay(QWidget):
             QProgressBar { background: #313244; border: none; border-radius: 5px;
                            height: 10px; text-align: center; color: transparent; }
             QProgressBar::chunk { background: #89b4fa; border-radius: 5px; }
+            QScrollArea#analysisScroll { background: transparent; border: none; }
+            QWidget#analysisScrollViewport, QWidget#analysisScrollBody { background: transparent; }
+            QScrollArea#analysisScroll QScrollBar:vertical { background: transparent; width: 12px; }
+            QScrollArea#analysisScroll QScrollBar::handle:vertical { background: #585b70; border-radius: 4px;
+                                                                     min-height: 24px; margin: 2px; }
+            QScrollArea#analysisScroll QScrollBar::add-page:vertical,
+            QScrollArea#analysisScroll QScrollBar::sub-page:vertical { background: transparent; }
+            QScrollArea#analysisScroll QScrollBar::add-line:vertical,
+            QScrollArea#analysisScroll QScrollBar::sub-line:vertical { height: 0px; }
         """)
-        outer = QVBoxLayout(self)
+        # The card sits in a scroll area that only scrolls when the card is
+        # taller than the window: on a low window (a 1366x768 laptop at 125%)
+        # a card squeezed below its layout's minimum drew its lines on top of
+        # each other, and one left taller had «Interrompi» / «Chiudi» off
+        # screen (review of 2026-11-27, N1/N4). The card is never squeezed:
+        # what does not fit is reached by scrolling, and Tab scrolls to the
+        # command it focuses (`focusNextPrevChild`).
+        frame = QVBoxLayout(self)
+        frame.setContentsMargins(0, 0, 0, 0)
+        self.scroll = QScrollArea()
+        self.scroll.setObjectName("analysisScroll")
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.viewport().setObjectName("analysisScrollViewport")
+        # The scroll area takes no focus of its own: the card's commands do.
+        self.scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        body = QWidget()
+        body.setObjectName("analysisScrollBody")
+        self.scroll.setWidget(body)
+        frame.addWidget(self.scroll)
+        outer = QVBoxLayout(body)
         outer.setContentsMargins(*(4 * (_OVERLAY_MARGIN,)))
         outer.addStretch()
-        self.card = QFrame()
+        self._scroll_body_layout = outer
+        self.scroll.verticalScrollBar().rangeChanged.connect(self._fit_scroll_margins)
+        self.card = QFrame(body)
         self.card.setObjectName("analysisCard")
         content = QVBoxLayout(self.card)
         content.setContentsMargins(_CARD_PADDING, 24, _CARD_PADDING, 24)
@@ -1642,6 +1682,12 @@ class AnalysisOverlay(QWidget):
         self.close_button.hide()
         buttons.addWidget(self.close_button)
         buttons.addStretch()
+        #: The row's layout, kept to place the actions of a finished card
+        #: before «Chiudi» (`set_completed_actions`).
+        self._buttons_layout = buttons
+        #: (key, label source, explanation source, button) of each action the
+        #: finished card offers; empty while work runs.
+        self._completed_actions: list[tuple[str, str, str, QPushButton]] = []
         self.button_row = QWidget()
         self.button_row.setLayout(buttons)
         content.addWidget(self.button_row)
@@ -1669,6 +1715,7 @@ class AnalysisOverlay(QWidget):
         # the overlay's style sheet gives it narrows the text space, and a
         # card that is not yet a child of the overlay does not know it.
         outer.addWidget(self.card, alignment=Qt.AlignmentFlag.AlignHCenter)
+        self._sync_card_font()
         self._size_the_card()
         self.status.installEventFilter(self)
         outer.addStretch()
@@ -1696,8 +1743,7 @@ class AnalysisOverlay(QWidget):
         tr = self.i18n.text if self.i18n is not None else None
         set_tool_texts(self.log_button, "Apri log AI", "",
                        "Apri il log completo dell'analisi AI, aggiornato in tempo reale", tr)
-        set_tool_texts(self.abort_button, "Interrompi", "",
-                       "Interrompi l'operazione in corso: verrà chiesta conferma.", tr)
+        self._set_abort_tip()
         # CONTRACT CHANGED 2026-11-15 (round 2): every composed text of the
         # card follows the switch -- header, steps and their results, count
         # and running status -- not only the phases and the outcome (they
@@ -1720,6 +1766,106 @@ class AnalysisOverlay(QWidget):
             self._render_outcome()
         elif getattr(self, "status", None) is not None:
             self._refresh_running_status()
+        self._retranslate_completed_actions()
+        # Other words, other heights: a finished card fits its new texts (review N2).
+        self._refit_finished()
+
+    def _reveal_focus(self):
+        """Scroll the card's focused command into view once the layout has settled.
+
+        @note On a card taller than the window the focused command (the log,
+            «Interrompi», the suggested action, «Chiudi») sat below the visible
+            area: Enter then pressed a command the user could not see (review
+            of 2026-11-27, third round, 1). Deferred one event cycle: the card's
+            new height is laid out only then.
+        """
+        def reveal():
+            try:
+                focused = QApplication.focusWidget()
+                if not self.isHidden() and focused is not None and self.card.isAncestorOf(focused):
+                    self.scroll.ensureWidgetVisible(focused)
+            except RuntimeError:
+                pass  # the card was destroyed before the deferred call: nothing to show
+        QTimer.singleShot(0, reveal)
+
+    def _fit_scroll_margins(self, _minimum=0, maximum=0):
+        """Give the vertical scroll bar's width back from the right margin while it shows.
+
+        @param maximum The scroll bar's range end: above 0 the card is taller
+            than the window and the bar takes room beside it.
+        @note The card's width is derived from the window minus both margins
+            (`_available_card_width`); the 24 px margin is wider than a scroll
+            bar, so taking the bar's width from it keeps the card whole
+            instead of cutting its right edge.
+        """
+        extent = self.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent)
+        right = max(0, _OVERLAY_MARGIN - extent) if maximum > 0 else _OVERLAY_MARGIN
+        self._scroll_body_layout.setContentsMargins(_OVERLAY_MARGIN, _OVERLAY_MARGIN, right, _OVERLAY_MARGIN)
+
+    #: What «Interrompi» does when the operation gives no explanation of its own.
+    ABORT_TIP_DEFAULT = "Interrompi l'operazione in corso: verrà chiesta conferma."
+
+    def _set_abort_tip(self):
+        """Write «Interrompi»'s tooltip in the active language: this operation's explanation or the general one."""
+        from .review_tools import set_tool_texts
+        tr = self.i18n.text if self.i18n is not None else None
+        set_tool_texts(self.abort_button, "Interrompi", "",
+                       getattr(self, "_abort_tip_source", "") or self.ABORT_TIP_DEFAULT, tr)
+
+    def keyPressEvent(self, event):
+        """@brief Esc closes a finished card; Enter presses the focused command of the card.
+
+        @param event Qt key event.
+        @note A command button outside a dialog has no default action, and a
+            finished card had no keyboard way out but Tab to «Chiudi» (review
+            of 2026-11-27): Esc is the dialog convention for «close».
+        """
+        key = event.key()
+        if key == Qt.Key.Key_Escape and self.is_holding_completed():
+            self._close_completed()
+            return
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            focused = QApplication.focusWidget()
+            if isinstance(focused, QAbstractButton) and self.card.isAncestorOf(focused) and focused.isEnabled():
+                focused.click()
+                return
+        super().keyPressEvent(event)
+
+    def _card_commands(self):
+        """The card's command buttons that can take the focus now, in the order they sit on the row.
+
+        Tool buttons («Apri log AI», «Interrompi») and push buttons alike.
+        """
+        layout = self._buttons_layout
+        buttons = [layout.itemAt(index).widget() for index in range(layout.count())]
+        return [button for button in buttons
+                if isinstance(button, QAbstractButton) and not button.isHidden() and button.isEnabled()]
+
+    def focusNextPrevChild(self, next_child):
+        """@brief Keep Tab and Shift+Tab inside the card, in the order its commands sit.
+
+        @param next_child True for Tab, False for Shift+Tab.
+        @return True: the focus moved among the card's commands (or stays when
+            there is none).
+        @note The card covers the window, but the keyboard went on through it:
+            Tab from «Chiudi» reached the KiCad tab's buttons underneath and
+            could start a second report (review of 2026-11-27, I2). While the
+            card is shown the focus cycles among its own commands, in visual
+            order (the actions sit before «Chiudi» though created after it).
+        """
+        if self.isHidden():
+            return super().focusNextPrevChild(next_child)
+        commands = self._card_commands()
+        if not commands:
+            self.setFocus()
+            return True
+        focused = QApplication.focusWidget()
+        index = commands.index(focused) if focused in commands else (-1 if next_child else 0)
+        target = commands[(index + (1 if next_child else -1)) % len(commands)]
+        target.setFocus(Qt.FocusReason.TabFocusReason if next_child else Qt.FocusReason.BacktabFocusReason)
+        # On a card taller than the window the focused command is scrolled into view.
+        self.scroll.ensureWidgetVisible(target)
+        return True
 
     def _refresh_running_status(self):
         """Compose the running status again in the active language (count line or last message)."""
@@ -1864,6 +2010,11 @@ class AnalysisOverlay(QWidget):
                                        _WORST_CASE_STATUS)
         lines = max(_STATUS_LINES,
                     math.ceil(wrapped.height() / max(1, metrics.lineSpacing())))
+        if not getattr(self, "_reserve_rows", True):
+            # An operation that declared short statuses (`start(reserve_rows=False)`,
+            # the report: one line each) reserves one line; a longer one still
+            # takes its height through the label (third review of 2026-11-27, 4).
+            lines = 1
         self._status_base_height = lines * metrics.lineSpacing() + metrics.descent()
         # The list extra is added to the reserved lines: the default lines
         # stay the floor (a card that shrinks when the list ends is the same
@@ -1872,10 +2023,9 @@ class AnalysisOverlay(QWidget):
         self.tool.setMinimumHeight(self.tool.fontMetrics().lineSpacing())
         # One line per step (one below the other, user 2026-09-26), but only
         # when there are steps: single-phase operations do not pay for that
-        # space (a low window does not have it).
-        self.steps.setMinimumHeight(
-            (len(self._step_labels) + len(getattr(self, '_step_results', {}))) * self.steps.fontMetrics().lineSpacing()
-            + self.steps.fontMetrics().lineSpacing() // 2 if self._step_labels else 0)
+        # space (a low window does not have it). Measured on the real markup,
+        # results announced by `set_steps` included (review of 2026-11-27, V8).
+        self._reserve_steps_room(usable)
         self.cost.setMinimumHeight(self.cost.fontMetrics().lineSpacing())
         self.phases.setMinimumHeight(0)
         # The elapsed time too: it starts empty and receives its first text
@@ -1888,9 +2038,17 @@ class AnalysisOverlay(QWidget):
         # jumping when the tool, the bar or the cost appear with the operation
         # running. The logical visibility does not change (isVisibleTo stays
         # false).
+        # On a FINISHED card (`show_completed` until the next `start`) nothing
+        # is running any more, so nothing can appear mid-run: a hidden bar,
+        # phase list, cost line or tool header gives its room back instead of
+        # leaving empty bands (user, 2026-11-27: «è orrendo»; review V3: the
+        # report's card kept 41 px under its title for a header it never had).
+        finished = getattr(self, "_outcome", None) is not None
+        # An operation that declared it never shows them (`start(reserve_rows=False)`) reserves none.
+        reserve = not finished and getattr(self, "_reserve_rows", True)
         for row in (self.tool, self.progress_row, self.cost, self.phases):
             policy = row.sizePolicy()
-            policy.setRetainSizeWhenHidden(True)
+            policy.setRetainSizeWhenHidden(reserve)
             row.setSizePolicy(policy)
         # The finished-phase lines take only the space the window has left
         # AFTER everything else, up to PHASE_HISTORY_ROWS: a low window shows
@@ -1917,7 +2075,13 @@ class AnalysisOverlay(QWidget):
         # shows how many lines fit now and a text left from the old
         # measurement does not enter the `sizeHint`.
         self._render_phases()
+        # The status rows the outcome may grow into (`_fit_outcome`): kept
+        # apart from the label's minimum height, which a finished card lowers
+        # to its outcome (`_fit_finished_card`).
+        self._status_budget = self.status.minimumHeight()
         self.card.setMinimumHeight(self.card.sizeHint().height())
+        if finished:
+            self._fit_finished_card()
 
     def changeEvent(self, event):
         """@brief Re-derive the card size when the font or the style changes.
@@ -1934,7 +2098,26 @@ class AnalysisOverlay(QWidget):
             return
         if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange,
                             QEvent.Type.ApplicationFontChange):
+            self._sync_card_font()
             self._refit()
+
+    def _sync_card_font(self):
+        """Give the card the overlay's own font.
+
+        @note Under the overlay's style sheet Qt does not carry the font
+            through the scroll area to the card and its labels (measured: a
+            16 pt window left them at the application's 9 pt), so the rows were
+            measured and drawn on a font the window does not use. Set
+            explicitly on the card and on every widget in it, here and again
+            on every font change of the overlay (`changeEvent`) -- which the
+            event filter raises when the host window's font changes, since Qt
+            does not pass it on to the styled overlay either. A label's own
+            style-sheet size (the title, a larger outcome) still applies over it.
+        """
+        font = self.font()
+        for widget in [self.card] + self.card.findChildren(QWidget):
+            if widget.font() != font:
+                widget.setFont(font)
 
     def _refit(self):
         """@brief Re-derive the card AND re-lay the current status on new geometry.
@@ -1958,12 +2141,13 @@ class AnalysisOverlay(QWidget):
             self._render_status()
         if getattr(self, "_outcome", None) is not None:
             self._fit_outcome()
+            self._fit_finished_card()
 
     def eventFilter(self, watched, event):
         """@brief Keep the overlay covering its parent and sized on its metrics.
 
-        @param watched Object the event is for: the parent widget (resize) or
-            the status label (font change).
+        @param watched Object the event is for: the parent widget (resize,
+            font change) or the status label (font change).
         @param event Qt event being filtered.
         @return The base class result: the event is never consumed here.
         @note The width ceiling depends on the window, so it is recomputed on
@@ -1978,6 +2162,12 @@ class AnalysisOverlay(QWidget):
         if watched is self.parentWidget() and event.type() == QEvent.Type.Resize:
             self.setGeometry(watched.rect())
             self._refit()
+        elif watched is self.parentWidget() and event.type() == QEvent.Type.FontChange:
+            # Qt does not pass a window's new font to a child with a style
+            # sheet: taken here, and through `changeEvent` to the card
+            # (`_sync_card_font`) and its sizing (third review of 2026-11-27, 3).
+            if self.font() != watched.font():
+                self.setFont(watched.font())
         elif watched is self.status and event.type() == QEvent.Type.FontChange:
             self._refit()
         return super().eventFilter(watched, event)
@@ -2006,14 +2196,35 @@ class AnalysisOverlay(QWidget):
         return self._abortable
 
     def start(self, title='Analisi AI in corso', status='Preparazione dei documenti…',
-              abortable=False):
+              abortable=False, log=True, abort_tip="", reserve_rows=True):
         """@brief Show the overlay for a new operation, with no tool yet claimed.
 
         @param title Heading of the card.
         @param status First status line.
         @param abortable True when the caller knows how to stop this operation.
+        @param log False for an operation that writes nothing in the AI log
+            (the verification report): «Apri log AI» is then not offered,
+            since it would open a log that says nothing about this work.
+        @param abort_tip Italian source of what «Interrompi» does for THIS
+            operation, or "" for the general explanation (a confirmation is
+            asked). An operation stopped without a question says so here
+            (review of 2026-11-27: the report's tooltip promised a question).
+        @param reserve_rows False for an operation that never shows a tool
+            header, a count bar or an AI cost (the verification report): their
+            rows are then not reserved, instead of empty bands under the title
+            and around the status (review of 2026-11-27, N4).
         """
         self.set_abortable(abortable)
+        self._reserve_rows = bool(reserve_rows)
+        # A new operation owns the card from here (`start_serial`).
+        self._start_serial = getattr(self, "_start_serial", 0) + 1
+        self.log_button.setVisible(bool(log))
+        self._abort_tip_source = str(abort_tip or "")
+        self._set_abort_tip()
+        # The actions of the previous finished card do not carry over.
+        self.set_completed_actions(())
+        # Rows a previous finished card folded away to fit (`_fit_finished_card`) come back.
+        self._restore_compacted_rows()
         # An operation that gives way to this one without a stop (the analysis
         # flowing into its automatic generation) still reports its work.
         self._report_work()
@@ -2051,7 +2262,15 @@ class AnalysisOverlay(QWidget):
         self._tick()
         self.show()
         self.raise_()
-        self.log_button.setFocus()
+        # A new operation opens at the top, whatever the previous one was
+        # scrolled to (review of 2026-11-27, third round, 2).
+        self.scroll.verticalScrollBar().setValue(0)
+        # Focus on a command the card shows: the log, else the stop, else the
+        # card itself (no command: Tab and Esc must still stay on the card).
+        focus = next((button for button in (self.log_button, self.abort_button)
+                      if not button.isHidden()), self)
+        focus.setFocus()
+        self._reveal_focus()
         self.timer.start()
         self.operation_started.emit(self.title.text())
 
@@ -2104,13 +2323,17 @@ class AnalysisOverlay(QWidget):
         self.tool.setText(f"{name} · {detail}" if name and detail else name)
         self.tool.setToolTip(self.tool.text())
 
-    def set_steps(self, labels, unavailable=None):
+    def set_steps(self, labels, unavailable=None, results=()):
         """@brief Show the steps of a multi-phase job, none of them started yet.
 
         @param labels Italian source texts of the steps, in order.
         @param unavailable Optional {index: reason}: steps that will not run
             (e.g. FreeCAD missing), drawn struck through with the reason.
+        @param results Indices of the steps that will show a result line
+            while the job runs (`set_step_result`): their line is reserved
+            now, so the card does not grow when the result arrives.
         """
+        self._step_result_slots = {int(index) for index in results}
         # A stepped job ticks its steps: the phase list is not needed and
         # its space goes back to the status (the resize is just below).
         self._phases_reserved = False
@@ -2120,6 +2343,7 @@ class AnalysisOverlay(QWidget):
         # language of the moment they were set).
         self._step_sources = [str(label) for label in labels]
         self._step_result_sources = {}
+        self._step_warnings = set()
         self._step_unavailable_sources = {int(index): str(reason)
                                           for index, reason in (unavailable or {}).items()}
         self._translate_steps()
@@ -2129,17 +2353,27 @@ class AnalysisOverlay(QWidget):
         # now the height it will keep for the whole generation.
         self._size_the_card()
 
-    def set_step_result(self, index, result):
+    def set_step_result(self, index, result, warning=False):
         """@brief Keep a phase result visible while subsequent steps run.
 
         @param index Position in the list given to `set_steps`; out of range,
             or no steps shown, is ignored rather than raising.
         @param result Outcome text shown under that step's label.
+        @param warning True when the result asks the user to check something
+            (estimated pads, a PDF not made): it is drawn in amber with «⚠»,
+            and the finished step's mark becomes «⚠» instead of «✓» -- in the
+            success green, a warning read as one more success (user, 2026-11-27).
         """
         if not self._step_labels or not 0 <= int(index) < len(self._step_labels):
             return
         if not hasattr(self, "_step_result_sources"):
             self._step_result_sources = {}
+        if not hasattr(self, "_step_warnings"):
+            self._step_warnings = set()
+        if warning:
+            self._step_warnings.add(int(index))
+        else:
+            self._step_warnings.discard(int(index))
         self._step_result_sources[int(index)] = str(result)
         self._step_results[int(index)] = self._translate(str(result))
         self._render_steps()
@@ -2199,6 +2433,11 @@ class AnalysisOverlay(QWidget):
         self.set_abortable(False)
         self._report_work()
         self.spinner.set_finished(True)
+        # The tool at work is over: its header («FreeCAD … · corpo e
+        # terminali») under the finish flag read as work still running
+        # (review of 2026-11-27, V2).
+        self.tool.hide()
+        self.transfer.hide()
         self._outcome = (message, source, partial)
         self._outcome_total = total_seconds
         self._outcome_total_whole = bool(total_is_whole)
@@ -2206,6 +2445,10 @@ class AnalysisOverlay(QWidget):
         self._render_outcome()
         self.close_button.show()
         self.close_button.setFocus()
+        # The rows that cannot appear any more give their room back (see
+        # `_size_the_card`): the card closes up once, when the outcome appears.
+        self._size_the_card()
+        self._reveal_focus()
         self.operation_finished.emit()
 
     #: Size of the highlighted outcome relative to the running status lines.
@@ -2313,13 +2556,79 @@ class AnalysisOverlay(QWidget):
             needed = QFontMetrics(font).boundingRect(
                 QRect(0, 0, self._status_text_width(), 0), int(Qt.TextFlag.TextWordWrap),
                 self.status.text()).height()
-            larger = needed <= self.status.minimumHeight()
+            # Against the rows reserved for the status (`_status_budget`), not
+            # the label's minimum height, which a finished card lowers to the
+            # outcome itself (`_fit_finished_card`).
+            larger = needed <= getattr(self, "_status_budget", self.status.minimumHeight())
         # A size change sends a font change, which comes back here through `_refit`.
         self._fitting_outcome = True
         try:
             self._set_outcome_look(outcome, larger=larger)
         finally:
             self._fitting_outcome = False
+
+    def _fit_finished_card(self):
+        """Close up a finished card around its outcome and keep it inside the window.
+
+        @note The outcome's band is only as tall as the outcome: the three
+            status rows are reserved for the running lines, and a one-line
+            outcome sat in the middle of them with empty bands above and below
+            (review of 2026-11-27, V5). The size choice of `_fit_outcome` still
+            reads the reserved rows (`_status_budget`).
+        @note A card taller than the window it covers lost its bottom --
+            «Chiudi» included -- on a low window (V1). The per-model cost lines
+            and the cached-answer lines are folded into the cost line's tooltip
+            first: the total stays on the card, the detail is one hover away
+            and in the AI log. `start` gives them back (`_restore_compacted_rows`).
+        """
+        if getattr(self, "_outcome", None) is None or getattr(self, "_fitting_finished", False):
+            return
+        self._fitting_finished = True
+        try:
+            # Measured on the text with the label's current font (the outcome's
+            # size is already chosen), as `_fit_outcome` measures it: the
+            # label's own height-for-width answers with its reserved rows.
+            metrics = self.status.fontMetrics()
+            margins = self.status.contentsMargins()
+            text_height = metrics.boundingRect(QRect(0, 0, self._status_text_width(), 0),
+                                               int(Qt.TextFlag.TextWordWrap), self.status.text()).height()
+            needed = (max(metrics.lineSpacing(), text_height) + metrics.descent()
+                      + margins.top() + margins.bottom() + 2 * self.status.margin())
+            self.status.setMinimumHeight(needed)
+            room = self._available_card_height()
+            # Folded again from scratch on every fit: a window enlarged since
+            # gets the detail back.
+            self._restore_compacted_rows()
+            folded = []
+            for row in (self.cost_cached, self.cost_models):
+                if self.card.minimumSizeHint().height() <= room and self.card.sizeHint().height() <= room:
+                    break
+                if row.isHidden():
+                    continue
+                row.hide()
+                folded.append(row)
+            self._compacted_rows = folded
+            # The total's tooltip carries what was folded, composed from the
+            # CURRENT texts on every fit: a tooltip kept from the first fold
+            # went back over a later cost or a language change (review N3).
+            self.cost.setToolTip("\n".join(text for text in [self.cost.text()] + [
+                row.text() for row in (self.cost_models, self.cost_cached) if row in folded] if text))
+            # Never below what the card's layout needs: squeezed, its lines were
+            # drawn on top of each other (review N1). What still does not fit
+            # is reached through the scroll area around the card.
+            self.card.setMinimumHeight(self.card.sizeHint().height())
+        finally:
+            self._fitting_finished = False
+
+    def _restore_compacted_rows(self):
+        """Show again the cost rows a finished card folded away (`_fit_finished_card`), tooltip as before."""
+        folded = getattr(self, "_compacted_rows", [])
+        for row in folded:
+            row.setVisible(bool(row.text()))
+        if folded:
+            # As `set_cost` writes it: the total itself.
+            self.cost.setToolTip(self.cost.text())
+        self._compacted_rows = []
 
     def _running_status_metrics(self):
         """Metrics of the status line's RUNNING font, also while an outcome is highlighted.
@@ -2348,11 +2657,19 @@ class AnalysisOverlay(QWidget):
         if not outcome and not self.status.property("outcome") and not self.status.styleSheet():
             return
         if not self.status.styleSheet():
-            # The running size, read before anything of the outcome applies.
+            # The running size and family, read before anything of the outcome applies.
             self._status_running_pt = self.status.font().pointSizeF()
+            self._status_running_family = self.status.font().family()
         running = getattr(self, "_status_running_pt", -1.0)
         sheet = (f"font-size: {running * self.OUTCOME_SCALE:.1f}pt;"
                  if outcome and larger and running > 0 else "")
+        if outcome:
+            # The text's own family first, then a symbol font: the outcome's
+            # «⚠»/«✓» come from it, drawn in the outcome's colour, instead of the
+            # colour emoji the system falls back to (review of 2026-11-27, N6).
+            family = getattr(self, "_status_running_family", "") or self.status.font().family()
+            sheet = (f'font-family: "{family}", {self._WARNING_MARK_FONTS.replace(chr(39), chr(34))}; '
+                     + sheet)
         # Only what changes is touched: every change re-polishes the label.
         if sheet != self.status.styleSheet():
             self.status.setStyleSheet(sheet)
@@ -2369,8 +2686,85 @@ class AnalysisOverlay(QWidget):
         """
         return not self.isHidden() and not self.close_button.isHidden()
 
+    def set_completed_actions(self, actions):
+        """@brief Offer buttons next to «Chiudi» on a finished card, replacing those offered before.
+
+        @param actions Iterable of (key, label, explanation): Italian sources
+            of the button text and of its tooltip (explanation may be ""); a
+            press emits `completed_action` with the key. Empty removes them.
+        @note Real buttons in the command row, not links in the step text:
+            they take the keyboard focus, and the row is where a finished
+            card's commands already are. The caller offers them after
+            `show_completed`; `start` removes them, so an action never
+            outlives the outcome it belongs to.
+        @note The FIRST action is the one the card suggests: it has the
+            program's primary-button look (`QPushButton#primary` of the theme)
+            and the keyboard focus, so Enter does it and Esc closes.
+        @note Offering the same actions again (a language change re-offers
+            them) keeps the buttons: rebuilding them lost the keyboard focus
+            (review of 2026-11-27, V10). Only the texts are written again.
+        """
+        wanted = [(str(key), str(label), str(detail or "")) for key, label, detail in actions]
+        if wanted == [(key, label, detail) for key, label, detail, _button in self._completed_actions]:
+            self._retranslate_completed_actions()
+            return
+        for _key, _label, _detail, button in self._completed_actions:
+            self._buttons_layout.removeWidget(button)
+            button.hide()
+            button.deleteLater()
+        self._completed_actions = []
+        for position, (key, label, detail) in enumerate(wanted):
+            button = QPushButton()
+            # The card's font, as `_sync_card_font` gives every widget in it.
+            button.setFont(self.card.font())
+            button.setObjectName("primary" if position == 0 else "analysisCompletedAction")
+            # Composed here from the kept sources, also on a language change.
+            button.setProperty("i18n_skip", True)
+            button.clicked.connect(lambda _checked=False, chosen=key: self.completed_action.emit(chosen))
+            self._buttons_layout.insertWidget(self._buttons_layout.indexOf(self.close_button), button)
+            # Shown now: a child added to a shown card is otherwise shown only
+            # at the next event cycle, and the focus given below would miss it.
+            button.show()
+            self._completed_actions.append((key, label, detail, button))
+        self._retranslate_completed_actions()
+        if self._completed_actions and self.is_holding_completed():
+            self._completed_actions[0][3].setFocus()
+            self._reveal_focus()
+
+    def start_serial(self):
+        """@brief Number of the operation the card shows, raised by every `start`.
+
+        @return 0 before the first operation. Whoever started an operation
+            keeps the number and acts on the card only while it is unchanged:
+            another operation started meanwhile owns the card (review of
+            2026-11-27, M1: a report kept steering a paid re-read's card).
+        """
+        return getattr(self, "_start_serial", 0)
+
+    def completed_action_keys(self):
+        """@brief Keys of the actions the finished card offers now (for the window and tests).
+
+        @return The keys in the order the buttons sit, [] when none is offered.
+        """
+        return [key for key, _label, _detail, _button in self._completed_actions]
+
+    def completed_action_button(self, key):
+        """@brief The button of one offered action.
+
+        @param key Key given to `set_completed_actions`.
+        @return Its QPushButton, or None when the card does not offer it.
+        """
+        return next((button for chosen, _label, _detail, button in self._completed_actions if chosen == key), None)
+
+    def _retranslate_completed_actions(self):
+        """Write the offered actions' texts and tooltips in the active language."""
+        for _key, label, detail, button in getattr(self, "_completed_actions", ()):
+            button.setText(self._translate(label))
+            button.setToolTip(self._translate(detail) if detail else "")
+
     def _close_completed(self):
         self.close_button.hide()
+        self.set_completed_actions(())
         self.stop()
         self.closed.emit()
 
@@ -2535,6 +2929,8 @@ class AnalysisOverlay(QWidget):
         """@brief Hide the step row (single-phase operations have none)."""
         self._step_labels, self._step_unavailable, self._step_current = [], {}, -1
         self._step_sources, self._step_result_sources, self._step_unavailable_sources = [], {}, {}
+        self._step_warnings = set()
+        self._step_result_slots = set()
         self._steps_plain = []
         self.steps.clear()
         self.steps.hide()
@@ -2542,9 +2938,9 @@ class AnalysisOverlay(QWidget):
     def steps_plain_text(self):
         """@brief The step row as plain text, marks included (for logs and tests).
 
-        @return One line per step, «mark number · label» as drawn, and a
-            step's result on the line below it, indented; "" when no steps
-            are shown.
+        @return One line per step, «mark label» as drawn (the steps are not
+            numbered since 2026-11-27), and a step's result on the line below
+            it, indented; "" when no steps are shown.
         @note Composed from the rows `_render_steps` draws, not read back
             from the label: the marks sit in a column of their own, and Qt's
             plain text of a table puts every cell on a line of its own, which
@@ -2552,44 +2948,142 @@ class AnalysisOverlay(QWidget):
         """
         return "\n".join(getattr(self, '_steps_plain', []))
 
+    #: Colours of the step list (user, 2026-11-27: «è orrendo», every line was in
+    #: the success green, a warning included). The MARK says the state; the
+    #: step's name stays in the card's text colour, so the list reads as a
+    #: list of steps, not as a block of green text.
+    _STEP_COLORS = {
+        "done": "#a6e3a1",       # mark of a finished step
+        "warning": "#f9e2af",    # mark and result of a step that asks for a check
+        "running": "#f5e0dc",    # name of the running step
+        "waiting": "#6c7086",    # mark of a step not reached yet
+        "name": "#cdd6f4",       # name of a finished step
+        "pending": "#a6adc8",    # name of a step not reached yet
+        "result": "#a6adc8",     # result line of a step
+        "skipped": "#6c7086",    # a step that will not run, with its reason
+    }
+    #: Vertical room between two steps, in px, so each step reads as an item.
+    _STEP_GAP_PX = 6
+
     def _render_steps(self):
+        """Draw the step list: one row per step, mark in its own column, result under the name.
+
+        @note The steps are no longer numbered (user, 2026-11-27): the order is
+            the list's, and a «1 ·» next to a result that said «(scheda KiCad,
+            passo 1)» spoke of two different steps 1.
+        @note The result is smaller and quieter than the name; a warning
+            result is amber, and the mark of its finished step is an amber «⚠».
+        """
+        markup, plain = self._steps_markup(getattr(self, '_step_results', {}))
+        self._steps_plain = plain
+        self.steps.setText(markup)
+        self.steps.setVisible(bool(plain))
+
+    #: Fonts asked for the «⚠» mark of a step: a symbol font draws it as a
+    #: monochrome glyph in the mark's amber; the text font falls back to a
+    #: colour emoji (orange, heavier than the ✓), review of 2026-11-27, V4.
+    #: Given on a span around the mark (Qt's rich text ignores a font family on a
+    #: table cell), in a double-quoted style attribute.
+    _WARNING_MARK_FONTS = "'Segoe UI Symbol', 'Noto Sans Symbols2', 'DejaVu Sans'"
+
+    def _steps_markup(self, results, full_size=()):
+        """Rich text and plain lines of the step list, with `results` {index: text} under the steps.
+
+        @param results The result line of each step that has one (the real
+            ones, or placeholders when the room is measured, `_reserve_steps_room`).
+        @param full_size Indices whose result is drawn at the text's full size
+            (as a warning is): the measure reserves the larger of the two.
+        @return (markup, plain lines); ("", []) without steps.
+        """
+        colors = self._STEP_COLORS
+        warnings = set(getattr(self, "_step_warnings", set())) | set(full_size)
         rows, plain = [], []
         for index, label in enumerate(self._step_labels):
-            text = html.escape(f"{index + 1} · {label}")
-            result = getattr(self, '_step_results', {}).get(index)
+            text = html.escape(label)
+            result = results.get(index)
+            warned = index in warnings
+            weight = ""
             if index in self._step_unavailable:
                 reason = self._step_unavailable[index]
-                style, mark = "color:#6c7086", ""
-                text = f"<s>{text}</s> ({html.escape(reason)})"
-                plain.append(f"{index + 1} · {label} ({reason})")
+                mark_color, name_color, mark = colors["skipped"], colors["skipped"], "&#8211;"
+                # The struck name is dim; its reason stays readable (review V11:
+                # 3.35:1 on the card was below the 4.5:1 of normal text).
+                text = (f"<s>{text}</s> <span style='color:{colors['result']}'>"
+                        f"({html.escape(reason)})</span>")
+                plain.append(f"– {label} ({reason})")
             elif index < self._step_current:
-                style, mark = "color:#a6e3a1", "&#10003;"
-                plain.append(f"✓ {index + 1} · {label}")
+                mark_color = colors["warning"] if warned else colors["done"]
+                name_color = colors["name"]
+                mark = "&#9888;" if warned else "&#10003;"
+                if warned:
+                    # In a symbol font, so it is drawn in the cell's amber (review V4).
+                    mark = (f'<span style="font-family:{self._WARNING_MARK_FONTS}; color:{mark_color}">'
+                            f'{mark}</span>')
+                plain.append(f"{'⚠' if warned else '✓'} {label}")
             elif index == self._step_current:
                 # The running step's mark pulses like the running phase's «●»
                 # (user, 2026-09-30): only the colour of the mark moves.
-                style = "color:#f5e0dc; font-weight:600"
-                mark = f'<span style="color:{self._pulse_color()}">&#9679;</span>'
-                plain.append(f"● {index + 1} · {label}")
+                mark_color, name_color, weight = self._pulse_color(), colors["running"], "font-weight:600;"
+                mark = "&#9679;"
+                plain.append(f"● {label}")
             else:
-                style, mark = "color:#a6adc8", "&#9675;"
-                plain.append(f"○ {index + 1} · {label}")
+                mark_color, name_color, mark = colors["waiting"], colors["pending"], "&#9675;"
+                plain.append(f"○ {label}")
             if result:
                 # Under the step's own text, never under its mark (user,
                 # 2026-11-15: «qui va a capo male?», the result line started
                 # below the ✓ and stuck out of the column).
-                text += '<br/>' + html.escape(result)
+                # A warning is amber at the text's own size: it is what the user
+                # must act on (review V7: it was the smallest text of the card);
+                # an informational result is smaller and quieter. Its «⚠» is the
+                # step's mark, not repeated here.
+                result_style = (f"color:{colors['warning']}" if warned
+                                else f"font-size:small; color:{colors['result']}")
+                text += (f"<br/><span style='{result_style}; font-weight:normal'>"
+                         f"{html.escape(result)}</span>")
                 plain.append(f"    {result}")
-            rows.append(f"<tr><td valign='top' style='padding:1px 4px 1px 0; {style}'>{mark}</td>"
-                        f"<td style='padding:1px 0; {style}'>{text}</td></tr>")
+            top = 0 if not rows else self._STEP_GAP_PX
+            rows.append(f"<tr><td valign='top' style='padding:{top}px 10px 0 0; color:{mark_color}; "
+                        f"font-weight:600'>{mark}</td>"
+                        f"<td style='padding:{top}px 0 0 0; color:{name_color}; {weight}'>{text}</td></tr>")
         # One below the other (user, 2026-09-26): in a row they wrapped in
         # the middle of a step. A column centred as a block, lines aligned
-        # left; the marks ✓ ● ○ in a column of their own, so every line of a
-        # step -- its result included -- starts where its text starts.
-        self._steps_plain = plain
-        self.steps.setText(f"<table align='center' cellspacing='0'>{''.join(rows)}</table>"
-                           if rows else "")
-        self.steps.setVisible(bool(rows))
+        # left; the marks in a column of their own, so every line of a step
+        # -- its result included -- starts where its text starts.
+        markup = f"<table align='center' cellspacing='0'>{''.join(rows)}</table>" if rows else ""
+        return markup, plain
+
+    def _reserve_steps_room(self, width=None):
+        """Give the step list the height its real markup takes, results announced by `set_steps` included.
+
+        @param width Width the list is laid out in, or None for the card's text width.
+        @note Measured, not counted: the old count (one line per step and per
+            result) ignored the gaps between steps and the smaller result font,
+            and a result arriving mid-run made the card grow (review of
+            2026-11-27, V8). A step announced with a result (`set_steps`
+            `results`) has its line reserved from the start, at the full text
+            size a warning takes (review N5: a placeholder in the small font
+            left a warning's line short); a result the caller did not announce
+            still fits, through the label's own size.
+        @note Declared limit: ONE line is reserved per announced result. A
+            result long enough to wrap onto a second line grows the card once,
+            when it arrives (its length is not known before).
+        """
+        if not self._step_labels:
+            self.steps.setMinimumHeight(0)
+            return
+        width = int(width or self._status_text_width())
+        results = dict(getattr(self, '_step_results', {}))
+        slots = set(getattr(self, '_step_result_slots', ()))
+        for index in slots:
+            results.setdefault(index, "M")
+        markup, _plain = self._steps_markup(results, full_size=slots)
+        probe = QLabel()
+        probe.setTextFormat(Qt.TextFormat.RichText)
+        probe.setWordWrap(True)
+        probe.setFont(self.steps.font())
+        probe.setText(markup)
+        self.steps.setMinimumHeight(probe.heightForWidth(width))
 
     def set_progress(self, done=None, total=None, unit=""):
         """@brief Show a percentage only when a real count backs it.
@@ -2677,6 +3171,17 @@ class AnalysisOverlay(QWidget):
         self.cost.setText(str(text or ""))
         self.cost.setToolTip(self.cost.text())
         self.cost.setVisible(bool(text))
+        self._refit_finished()
+
+    def _refit_finished(self):
+        """Fit a FINISHED card again after one of its rows changed (a late cost, a language change).
+
+        The rows a finished card folded could otherwise come back with no new
+        fit and overlap the outcome (review of 2026-11-27, N2). A running card
+        keeps its reserved rows and needs nothing here.
+        """
+        if getattr(self, "_outcome", None) is not None and getattr(self, "card", None) is not None:
+            self._size_the_card()
 
     def set_cost_models(self, lines):
         """@brief Show the cost of each model of the analysis, one per line; no line hides the row.
@@ -2687,6 +3192,7 @@ class AnalysisOverlay(QWidget):
         lines = [str(line) for line in (lines or ()) if line]
         self.cost_models.setText("\n".join(lines))
         self.cost_models.setVisible(bool(lines))
+        self._refit_finished()
 
     def set_cost_cached(self, lines):
         """@brief Show the models that answered from the local cache, one per line; no line hides the row.
@@ -2697,6 +3203,7 @@ class AnalysisOverlay(QWidget):
         lines = [str(line) for line in (lines or ()) if line]
         self.cost_cached.setText("\n".join(lines))
         self.cost_cached.setVisible(bool(lines))
+        self._refit_finished()
 
     def set_status(self, message, composed=False):
         """@brief Show one status written for a person, never a service line.

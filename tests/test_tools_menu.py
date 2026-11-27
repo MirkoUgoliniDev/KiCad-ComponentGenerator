@@ -20,7 +20,9 @@ def _write_outputs(window, *, step):  # noqa: F811
 
 def test_the_menu_bar_order_and_the_tools_entries(window):  # noqa: F811
     titles = [action.text() for action in window.menuBar().actions()]
-    assert titles == ["File", "Configurazione", "Strumenti", "?"]
+    # CONTRACT CHANGED 2026-11-19 (item 20): «Modifica» (Edit) joins the bar
+    # in its usual place, right after File; the other menus keep their order.
+    assert titles == ["File", "Modifica", "Configurazione", "Strumenti", "?"]
     texts = [a.text() for a in window.menu_tools.actions() if not a.isSeparator()]
     # CONTRACT CHANGED 2026-11-15: one name for the preview command, the KiCad
     # tab's «Apri in KiCad» (review of the guided tab), no longer «Prova in KiCad...».

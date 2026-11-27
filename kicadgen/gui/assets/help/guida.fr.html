@@ -70,7 +70,7 @@ pas à pas.</p>
     <li><a href="#analisi">Lancer l’analyse et contrôler les coûts</a></li>
     <li><a href="#revisione">Revoir les corps trouvés sur la photo</a></li>
     <li><a href="#generazione">Génération : empreinte et modèle STEP</a></li>
-    <li><a href="#simbolo">L’onglet « Symbole électrique »</a></li>
+    <li><a href="#simbolo">L’onglet « Symbole »</a></li>
     <li><a href="#modello3d">L’onglet « Modèle STEP »</a></li>
     <li><a href="#step">Choisir le modèle STEP d’un composant</a></li>
     <li><a href="#pin">Broches mâles sous la carte</a></li>
@@ -390,7 +390,7 @@ fenêtre en indique la raison. Une erreur de la 3D n’annule pas l’empreinte 
 <p>Quand la génération réussit, la fenêtre reste ouverte avec toutes les étapes cochées et
 l’état « Terminé » : on la ferme avec <span class="ui">Fermer</span>. En cas d’erreur
 ou d’interruption, elle se ferme d’elle-même et l’erreur est affichée.</p>
-<p>L’onglet <span class="ui">Aperçu empreinte</span> affiche le dessin 2D à l’échelle
+<p>L’onglet <span class="ui">Empreinte</span> affiche le dessin 2D à l’échelle
 avec les cotes, les numéros des broches et la <span class="ui">Grille</span> (pas de
 1 mm ou de 0.1 in, avec une sous-grille pointillée pour les dessins) ; l’icône du
 tableau ouvre le brochage. L’aperçu est un <strong>brouillon</strong>, comme le symbole :
@@ -432,8 +432,8 @@ et ne régénère pas le modèle STEP. Les choix sont synchronisés avec ceux de
 du module 3D, tirée de la photo, reste inchangée. Un contact castellé
 qui ne possède qu’un demi-trou n’est pas transformé en trou traversant.</p>
 
-<h2 id="simbolo">9. L’onglet « Symbole électrique »</h2>
-<p>Entre « Aperçu empreinte » et « Modèle STEP » se trouve le symbole à utiliser dans le
+<h2 id="simbolo">9. L’onglet « Symbole »</h2>
+<p>Entre « Projet » et « Empreinte » se trouve le symbole à utiliser dans le
 schéma. Les numéros sont ceux des pastilles électriques de l’empreinte et ne se modifient pas
 dans ce tableau. Vous pouvez corriger la fonction, choisir le type électrique et
 déplacer librement les broches dans l’éditeur.</p>
@@ -497,9 +497,9 @@ en double ou absents de l’empreinte empêchent l’exportation.</p>
 relié à l’empreinte <code>KiCadGen:nome_componente</code> : inutile de
 l’exporter. <strong>Exporter le symbole KiCad</strong> enregistre tout de même une copie
 du symbole dans un fichier <code>.kicad_sym</code> de votre choix, pour l’utiliser ailleurs.</p>
-<p>Raccourcis : Ctrl+3 ouvre le symbole, Ctrl+4 le modèle STEP, Ctrl+5 KiCad.</p>
+<p>Raccourcis : Ctrl+1 ouvre le projet, Ctrl+2 le symbole, Ctrl+3 l’empreinte, Ctrl+4 le modèle STEP, Ctrl+5 KiCad, Ctrl+6 les exportations.</p>
 <h3>Types électriques suggérés par l’IA</h3>
-<p>Dans l’onglet <span class="ui">Symbole électrique</span>, <span class="ui">Suggérer les types de broches avec l’IA</span>
+<p>Dans l’onglet <span class="ui">Symbole</span>, <span class="ui">Suggérer les types de broches avec l’IA</span>
 utilise les documents déclarés comme brochage ou fiche technique et le modèle IA configuré. Avant l’appel,
 le modèle et les documents sont affichés ; l’analyse peut entraîner des coûts. Les propositions indiquent la source
 et la justification : contrôlez-les et sélectionnez celles à utiliser. Les cas incertains restent à vérifier ;
@@ -651,7 +651,7 @@ régénérez le modèle STEP et répétez la commande.</p>
 installés à cet endroit : les autres symboles restent tels quels, et un symbole du même
 nom est remplacé après une confirmation. Si le composant n’a pas encore son fichier de
 symbole, l’installation n’apporte que l’empreinte et le modèle STEP, et le rapport dit
-comment y remédier (<span class="ui">Appliquer</span> dans l’onglet « Symbole électrique »).</p>
+comment y remédier (<span class="ui">Appliquer</span> dans l’onglet « Symbole »).</p>
 <p>Avant d’écraser un composant déjà installé, ou de déplacer une bibliothèque
 <code>KiCadGen</code> déjà enregistrée ailleurs, le programme demande confirmation. Avant
 de modifier une table, il en conserve une copie <code>.kicadgen-backup</code> et, si une
@@ -793,6 +793,25 @@ le STEP manque (l’installation demande confirmation et apporte le composant sa
 Les références et les transformations 3D d’origine sont contrôlées séparément de la
 copie temporaire normalisée. Les chemins relatifs ou les variables KiCad non résolus
 doivent être vérifiés dans le projet de destination.</p>
+
+<p><span class="ui">Rapport de vérification…</span>, à l’étape 1, enregistre le rapport du
+composant dans trois fichiers (<code>&lt;nom&gt;-verifica.json</code>, <code>.html</code> et
+<code>.pdf</code>) dans le dossier que vous choisissez : contrôles, pastilles, corps, documents,
+modèles IA et images du symbole et de l’empreinte. Il est disponible après un contrôle complet
+des fichiers actuels ; si les fichiers existent déjà, la question est posée une fois avant de
+les écraser. Pendant la préparation, une fenêtre couvre le programme et en montre les phases :
+lecture des fichiers et de la version de KiCad, création des images, composition, écriture.
+<span class="ui">Interrompre</span> l’arrête aussitôt, sans question : si l’écriture des
+fichiers n’a pas encore commencé, rien n’est écrit. À la fin,
+<span class="ui">Ouvrir le rapport</span> ouvre le HTML dans le navigateur et
+<span class="ui">Ouvrir le dossier</span> le dossier des fichiers ; <span class="ui">Fermer</span>
+ou <kbd>Échap</kbd> ferment la fenêtre. Si le PDF ne peut pas être créé (par exemple parce
+qu’il est ouvert dans un autre programme) ou si KiCad n’est pas installé et que les images
+manquent, le rapport est enregistré quand même et la fenêtre l’indique, en jaune, sur la phase
+concernée.</p>
+<p>Quand une génération laisse des pastilles aux valeurs estimées, sa fenêtre finale le signale
+en jaune et propose <span class="ui">Ouvrir le contrôle du composant</span> : elle ferme la
+fenêtre et vous amène ici, à l’étape 1, où les pastilles estimées sont listées.</p>
 
 <h2 id="log">14. Où se trouvent les journaux</h2>
 <table>

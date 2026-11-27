@@ -70,7 +70,7 @@ step by step.</p>
     <li><a href="#analisi">Starting the analysis and checking the costs</a></li>
     <li><a href="#revisione">Reviewing the bodies found on the photo</a></li>
     <li><a href="#generazione">Generation: footprint and STEP model</a></li>
-    <li><a href="#simbolo">The «Electrical symbol» tab</a></li>
+    <li><a href="#simbolo">The «Symbol» tab</a></li>
     <li><a href="#modello3d">The «STEP model» tab</a></li>
     <li><a href="#step">Choosing the STEP model of a component</a></li>
     <li><a href="#pin">Male pins under the board</a></li>
@@ -390,7 +390,7 @@ written.</p>
 <p>When the generation succeeds the window stays open with all the steps ticked and the
 state «Completed»: close it with <span class="ui">Close</span>. In case of error
 or interruption it closes by itself and the error is shown.</p>
-<p>The <span class="ui">Footprint preview</span> tab shows the 2D drawing to
+<p>The <span class="ui">Footprint</span> tab shows the 2D drawing to
 scale with the dimensions, the pin numbers and the <span class="ui">Grid</span> (step
 1 mm or 0.1 in, with a dotted sub-grid for drawings); the table
 icon opens the pinout. The preview is a <strong>draft</strong>, like the symbol:
@@ -432,8 +432,8 @@ and does not regenerate the STEP model. The choices are kept in sync with those 
 of the 3D module, derived from the photo, stays unchanged. A castellated contact
 that has only a half-hole is not turned into a through hole.</p>
 
-<h2 id="simbolo">9. The «Electrical symbol» tab</h2>
-<p>Between «Footprint preview» and «STEP model» you find the symbol to use in the
+<h2 id="simbolo">9. The «Symbol» tab</h2>
+<p>Between «Project» and «Footprint» you find the symbol to use in the
 schematic. The numbers are those of the footprint's electrical pads and cannot be changed
 in this table. You can correct the function, choose the electrical type and
 move the pins freely in the editor.</p>
@@ -497,9 +497,9 @@ that are duplicated or absent from the footprint prevent the export.</p>
 linked to the footprint <code>KiCadGen:nome_componente</code>: there is no need to
 export it. <strong>Export KiCad symbol</strong> still saves a copy of the
 symbol in a <code>.kicad_sym</code> file of your choice, to use elsewhere.</p>
-<p>Shortcuts: Ctrl+3 opens the symbol, Ctrl+4 the STEP model, Ctrl+5 KiCad.</p>
+<p>Shortcuts: Ctrl+1 opens the project, Ctrl+2 the symbol, Ctrl+3 the footprint, Ctrl+4 the STEP model, Ctrl+5 KiCad, Ctrl+6 the exports.</p>
 <h3>Electrical types suggested by the AI</h3>
-<p>In the <span class="ui">Electrical symbol</span> tab, <span class="ui">Suggest pin types with AI</span>
+<p>In the <span class="ui">Symbol</span> tab, <span class="ui">Suggest pin types with AI</span>
 uses the documents declared as pinout or datasheet and the configured AI model. Before the call
 the model and the documents are shown; the analysis may incur costs. The proposals include source
 and reasoning: check them and select the ones to use. Uncertain cases stay to be verified;
@@ -650,7 +650,7 @@ library, which collects the symbols of every component installed there: the othe
 symbols stay as they are, and a symbol with the same name is replaced after a
 confirmation. If the component does not have its symbol file yet, the installation
 brings only footprint and STEP model and the report says how to fix it
-(<span class="ui">Apply</span> in the «Electrical symbol» tab).</p>
+(<span class="ui">Apply</span> in the «Symbol» tab).</p>
 <p>Before overwriting a component already installed, or moving a
 <code>KiCadGen</code> library already registered elsewhere, the program asks for confirmation. Before
 changing a table it keeps a <code>.kicadgen-backup</code> copy of it and, if a
@@ -777,6 +777,23 @@ without a 3D view); installation stays disabled until there is a footprint.
 The original 3D references and transformations are checked separately from the
 normalised temporary copy. Relative paths or KiCad variables that are not resolved
 need checking in the destination project.</p>
+
+<p><span class="ui">Check report…</span>, in step 1, saves the component's report in three
+files (<code>&lt;name&gt;-verifica.json</code>, <code>.html</code> and <code>.pdf</code>) in the
+folder you choose: checks, pads, body, documents, AI models and pictures of the symbol and the
+footprint. It is available after a complete check of the current files; if the files already
+exist you are asked once before they are overwritten. While the report is prepared a window
+covers the program and shows its phases: reading the files and the KiCad version, making the
+images, composing, writing. <span class="ui">Stop</span> stops it at once, without a question:
+if writing the files has not started yet, nothing is written. At the end
+<span class="ui">Open the report</span> opens the HTML in the browser and
+<span class="ui">Open folder</span> the folder of the files; <span class="ui">Close</span> or
+<kbd>Esc</kbd> close the window. If the PDF cannot be made (for example because it is open in
+another program) or KiCad is not installed and the images are missing, the report is saved
+anyway and the window says so, in yellow, on the phase concerned.</p>
+<p>When a generation leaves pads with estimated values, its final window says so in yellow and
+offers <span class="ui">Open the component check</span>: it closes the window and brings you
+here, to step 1, where the estimated pads are listed.</p>
 
 <h2 id="log">14. Where the logs are</h2>
 <table>

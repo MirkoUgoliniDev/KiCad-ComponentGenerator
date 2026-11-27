@@ -35,6 +35,10 @@ WINDOW_SIZE = (1440, 900)
 #: Milliseconds given to Qt and VTK to lay out and render a tab before grabbing it.
 SETTLE_MS = 1500
 
+#: Longest wait, in milliseconds, for the KiCad tab's automatic component
+#: check to end before its capture; a patience limit, not a tuned value.
+CHECK_WAIT_MS = 240_000
+
 #: Workspace path shown on the start page: the installed program's default,
 #: instead of the temporary folder that names the developer's account.
 DISPLAYED_WORKSPACE = r"C:\Users\<user>\Documents\KiCadGen"
@@ -78,6 +82,26 @@ def _grab(window, path: Path) -> None:
     if not pixmap.save(str(path), "PNG"):
         raise OSError(f"cannot write {path}")
     print(f"wrote {path.relative_to(ROOT) if path.is_relative_to(ROOT) else path}")
+
+
+def _wait_for_component_check(app, window) -> None:
+    """Let the KiCad tab's automatic component check end before the capture.
+
+    The tab starts the check by itself a moment after it is shown; a capture
+    taken at once would show «Sto controllando il componente...» (the check
+    in progress) instead of its outcome. The wait is bounded: a check that
+    never ends is captured as it is.
+    """
+    panel = getattr(window, "kicad_check_panel", None)
+    if panel is None:
+        return
+    # The automatic start is delayed by a timer: give it time to begin.
+    _settle(app, window.KICAD_CHECK_DELAY_MS + 1000)
+    for _ in range(CHECK_WAIT_MS // 500):
+        if not panel.is_running():
+            break
+        _settle(app, 500)
+    _settle(app, SETTLE_MS)
 
 
 def _clear_manual_drawings(project: Path) -> None:
@@ -161,6 +185,8 @@ def capture(project: Path, language: str, out_dir: Path, without_drawings: bool 
             # The 3D viewer is created lazily on first entry and loads the mesh
             # in the background: give it longer.
             _settle(app, 8000 if index == gui.TAB_MODEL_3D else SETTLE_MS)
+            if index == gui.TAB_KICAD:
+                _wait_for_component_check(app, window)
             _grab(window, out_dir / f"{language}-{name}.png")
 
         window.close()

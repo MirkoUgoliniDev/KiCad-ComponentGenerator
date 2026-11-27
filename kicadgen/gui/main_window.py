@@ -9,8 +9,9 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import asdict, is_dataclass, replace
+from dataclasses import asdict, dataclass, is_dataclass, replace
 from html import escape
+import hashlib
 import json
 from functools import partial, wraps
 import math
@@ -60,7 +61,7 @@ from ..core.footprint import text_grid_origin, user_draw_width
 from ..core.footprint_layers import (COPPER_COLOURS as _ZONE_COPPER_COLOURS, LAYERS as _FOOTPRINT_LAYER_TABLE,
                                       drawable_layers as _drawable_fp_layers, is_back_layer as _is_back_layer)
 from ..core import object_snap as _object_snap
-from ..core.package_geometry import (DOUBT_BODY_OVER_LANDS, DOUBT_BODY_PADS, PackageGeometry,
+from ..core.package_geometry import (DOUBT_BODY_OVER_LANDS, DOUBT_BODY_PADS, PackageGeometry, PinSpec,
                                      package_from_mapping)
 from ..services import component_types, prompt_catalog, recent_projects
 from ..services.analysis_profiles import ProfileStore, ProfileError
@@ -104,7 +105,9 @@ from .project_wizard import CollapsibleTools, ProjectWizard
 from ..generators.host_mounting import header_footprint_params
 from .start_page import NO_PROJECTS_TOOLTIP, StartPage
 from .component_state import (BoundedValue, FlagValue, MAX_LENGTH_MM, MIN_HEIGHT_MM,
-                              MIN_LENGTH_MM, TextValue, normalised_side)
+                              MIN_LENGTH_MM, TextValue, component_box_provenance,
+                              component_uid, normalised_side, valid_component_uid,
+                              with_component_uids)
 from .analysis_overlay import AnalysisOverlay
 from .generation_options_dialog import GenerationOptionsDialog
 from .guided_documents import GuidedDocuments
@@ -164,8 +167,12 @@ from ..services.component_image_match import CROP_GEOMETRY_KEYS as _CROP_GEOMETR
 from .theme import BASE, BLUE, GREEN, RED, SUBTEXT, SURFACE1, SURFACE2, TEXT, YELLOW, APP_QSS
 from .canvas_hit import OutlineEllipseItem, OutlinePathItem, OutlinePolygonItem, OutlineRectItem
 from .canvas_measure import DIMENSION_COLOR
+from .footprint_view import SIDE_PANEL_WIDTH_PX as _SIDE_PANEL_WIDTH_PX
 from .kicad_text_item import REFERENCE_PX as _KICAD_TEXT_REFERENCE_PX, cap_height_px as _kicad_cap_height_px, kicad_text_item as _kicad_text_item, text_baseline_px as _kicad_text_baseline_px
 from .tooltips import install_tooltip_filter
+# The index maps of single pad edits, passed to the exposed-pad follow-up (re-review of
+# 2026-11-21, R2-M1).
+from .footprint_pad_dialogs import append_index_map, in_place_index_map, removal_index_map
 # Workers and call-contract helpers: moved to gui/workers.py
 # (HANDOFF 130, T6/G5) and re-exported here, where callers and tests look for them.
 from .quit_wait import disconnect_quit_wait
@@ -179,15 +186,31 @@ from .workers import (
 )
 from ..services.messages import tx
 
-#: Icon of every tab, in tab order: line SVGs in the style of the
-#: icon bars.
-TAB_ICONS = ("tab-project.svg", "tab-preview.svg", "tab-symbol.svg", "tab-model3d.svg", "tab-kicad.svg",
-             "tab-exports.svg")
-
 #: Positions of the tabs in `MainWindow.tabs`. Footprint 2D and Genera were
 #: removed on 2026-09-26 with the «Utente avanzato» mode; their parameters
-#: live in `component_state` values, not in widgets.
-TAB_PROJECT, TAB_PREVIEW, TAB_SYMBOL, TAB_MODEL_3D, TAB_KICAD, TAB_EXPORTS = range(6)
+#: live in `component_state` values, not in widgets. Symbol before footprint
+#: before STEP model (user, 2026-11-27): the order KiCad works in. Every
+#: other table below is keyed by these names, so the order lives here only.
+TAB_PROJECT, TAB_SYMBOL, TAB_PREVIEW, TAB_MODEL_3D, TAB_KICAD, TAB_EXPORTS = range(6)
+
+#: Icon of every tab, in tab order: line SVGs in the style of the
+#: icon bars.
+TAB_ICONS = tuple({TAB_PROJECT: "tab-project.svg", TAB_PREVIEW: "tab-preview.svg", TAB_SYMBOL: "tab-symbol.svg",
+                   TAB_MODEL_3D: "tab-model3d.svg", TAB_KICAD: "tab-kicad.svg",
+                   TAB_EXPORTS: "tab-exports.svg"}[index] for index in range(6))
+
+#: Mark appended to a tab title while that tab holds a draft not applied yet
+#: (`MainWindow._refresh_tab_titles`). A character, not a colour: it reads
+#: the same in every theme and for a user who does not tell colours apart.
+TAB_DRAFT_MARK = " •"
+#: Mark appended to a tab title while the tab's FILE on disk is out of date
+#: with respect to the current parameters. «⚠» is the warning sign the
+#: checks and the analysis card already use.
+TAB_STALE_MARK = " ⚠"
+#: Catalogue key of each tab title, by tab position.
+TAB_TITLE_KEYS = {TAB_PROJECT: "tab.project.name", TAB_PREVIEW: "tab.preview.name",
+                  TAB_SYMBOL: "tab.symbol.name", TAB_MODEL_3D: "tab.model3d.name",
+                  TAB_KICAD: "tab.kicad.name", TAB_EXPORTS: "tab.exports.name"}
 
 #: The three steps of a generation, as the modal shows them (user,
 #: 2026-09-26). Who works in each one is stated by the header: see
@@ -252,6 +275,88 @@ CONTENT_MARGIN_PX = 10
 #: Options of Configurazione -> Opzioni di generazione (generation options) that follow the project.
 PROJECT_OPTIONS = ("include_nc_pins", "silk_pin_labels", "pause_after_inventory",
                    "show_pins_3d", "pin_numbers_3d", "functional_symbol")
+#: Parameters «Modifica → Storia dei parametri…» lists (item 20): the
+#: project fields the generated files are built from, with the catalog
+#: label they had in the removed editors (the history strips the colon).
+#: Fields without such a label are left out rather than shown by their key.
+PARAMETER_HISTORY_FIELDS = {
+    "field_rows": "Righe:", "field_cols": "Colonne:",
+    "field_pitch": "Passo (pitch, tra pin nella riga):", "field_row_spacing": "Distanza tra righe:",
+    "field_pad": "Diametro pad:", "field_drill": "Drill:", "field_populated_pins": "Pin popolati:",
+    "field_body_length": "Lunghezza corpo:", "field_body_width": "Larghezza corpo:",
+    "field_body_height": "Altezza corpo:", "field_body_offset_x": "Offset X (da pin 1):",
+    "field_body_offset_y": "Offset Y (da riga pin):", "field_body_color": "Colore corpo:",
+    "field_pin_color": "Colore pin:", "field_pin_length_3d": "Lunghezza pin (3D):",
+    "field_cast_body_length": "Lunghezza corpo:", "field_cast_body_width": "Larghezza corpo:",
+    "field_cast_pcb": "Spessore PCB (3D):", "field_cast_pad_length": "Lunghezza pad:",
+    "field_cast_pad_width": "Larghezza pad:", "field_cast_overhang": "Sporgenza pad dal bordo:",
+    "field_cast_inset": "Rientro componenti (3D):", "field_cast_hole": "Diametro semi-foro (3D):",
+    "field_cast_thru_drill": "Foro passante (0 = nessuno):", "field_cast_thru_pad": "Piazzola foro passante:",
+}
+#: The history fields each footprint generator READS, by project kind
+#: (`MainWindow._footprint_kind`): the fields `_current_params` (pin header,
+#: plus the pin-matrix 3D body of `_current_body_params`), `_current_castellated_params`
+#: (plus its 3D body) and the package 3D body of `_current_body_params` take their
+#: values from. A field outside its kind's set does not drive the files: a
+#: package's body comes from `package_geometry` (`_sync_body_fields` only
+#: shows it), a pin header's spacing means nothing to a castellated module.
+#: Listing or restoring such a field showed a change that changes nothing
+#: (review of 2026-11-21, GA-3), so the history lists and restores only the
+#: fields of the open project's kind (`MainWindow._parameter_listed`, which
+#: also applies the two conditions the builders state). Structural, kept in
+#: step with those builders by `tests/test_fix_1121_a2_history.py`: every
+#: field is changed once and must be listed exactly when the footprint or
+#: STEP inputs move.
+PARAMETER_HISTORY_KIND_FIELDS = {
+    "pin_header": frozenset({
+        "field_rows", "field_cols", "field_pitch", "field_row_spacing", "field_pad", "field_drill",
+        "field_populated_pins", "field_body_length", "field_body_width", "field_body_height",
+        "field_body_offset_x", "field_body_offset_y", "field_body_color", "field_pin_color",
+        "field_pin_length_3d", "field_cast_pcb"}),
+    "castellated": frozenset({
+        "field_cast_body_length", "field_cast_body_width", "field_cast_pcb", "field_cast_pad_length",
+        "field_cast_pad_width", "field_cast_overhang", "field_cast_inset", "field_cast_hole",
+        "field_cast_thru_drill", "field_cast_thru_pad", "field_body_height", "field_body_color",
+        "field_pin_color"}),
+    # CONTRACT CHANGED (re-review of 2026-11-21, R7-G2): no «field_drill»
+    # for a package. It filled `Body3DParams.pin_diameter_mm`, which
+    # `generate_single_package_3d_model` replaces with
+    # `single_part_lead_diameter` (quoted lead or the estimate from the
+    # smallest hole) before FreeCAD; an SMD package has no leads at all.
+    # Restoring it rebuilt an identical STEP.
+    "package": frozenset({"field_pin_length_3d", "field_body_color", "field_pin_color"}),
+}
+#: The history fields of each kind that reach ONLY the STEP model (the
+#: FreeCAD payload), never the footprint text: listed only while a solid is
+#: built (`MainWindow._current_body_params` not None: the «Modello 3D»
+#: group on and the body declared). Declared from the builders: the
+#: footprint generators read none of them (`build_pin_header` uses the body
+#: plan only through `body_length`/`body_width`, which
+#: `MATRIX_BODY_PLAN_FIELDS` handles; `build_castellated_module` validates
+#: but does not draw `pcb_thickness` and `component_inset`; a package's
+#: footprint comes from `package_geometry` alone). Re-review of 2026-11-21,
+#: R7-G2 (low part); kept honest by `tests/test_fix_1121_h1_history.py`,
+#: which judges on the footprint text and the FreeCAD payload.
+PARAMETER_HISTORY_STEP_ONLY_FIELDS = {
+    "pin_header": frozenset({"field_body_height", "field_body_color", "field_pin_color",
+                             "field_pin_length_3d", "field_cast_pcb"}),
+    "castellated": frozenset({"field_cast_pcb", "field_cast_inset", "field_body_height",
+                              "field_body_color", "field_pin_color"}),
+    "package": frozenset({"field_pin_length_3d", "field_body_color", "field_pin_color"}),
+}
+#: The pin matrix's body plan fields: they draw the F.Fab/silkscreen body of
+#: the footprint while the «Modello 3D» group is on and the body declared
+#: (`MainWindow._current_params`), and the solid while one is built.
+MATRIX_BODY_PLAN_FIELDS = frozenset({"field_body_length", "field_body_width",
+                                     "field_body_offset_x", "field_body_offset_y"})
+#: Options the history lists, with their label and default: the two of
+#: «Opzioni di generazione...», whose only setter is `_set_project_option`.
+#: The 3D display toggles and «Simbolo funzionale» keep their own visible
+#: switch, one click away, and are not listed.
+PARAMETER_HISTORY_OPTIONS = {"include_nc_pins": ("Includi i pin NC (Not Connected)", True),
+                             "silk_pin_labels": ("Incidi le sigle dei pin", False)}
+#: Prefix of an option's key in the parameter history (a field key never has it).
+OPTION_HISTORY_PREFIX = "option:"
 #: How often, in milliseconds, the program checks whether the project changed. A
 #: choice: often enough not to lose anything on an abrupt close, rarely enough
 #: not to write on every keystroke. A file is written only if the state is
@@ -713,6 +818,176 @@ def _source_frame_delta(package, dx_mm: float, dy_mm: float) -> tuple:
     if (int(package.source_view == "bottom") + int(package.mirrored)) % 2:
         sx = -sx
     return sx, sy
+
+
+def _top_view_to_source(package, x_mm: float, y_mm: float, first_seen=None) -> tuple:
+    """@brief A point of the footprint as seen from the top, in the package's source frame.
+
+    @param package The `PackageGeometry` (at least one pad).
+    @param x_mm Top-view X, mm (right).
+    @param y_mm Top-view Y, mm (down).
+    @param first_seen The package's first pad seen from the top
+        (`pins_seen_from_top()[0]`) when the caller already has it: a caller
+        bringing many points over passes it once, since computing it
+        validates the whole package (review G1 of 2026-11-20, finding 2:
+        400 copied pads took 49.6 s on the GUI thread). None computes it.
+    @return (x, y) in the frame the package stores its pads in, such that a
+        pad stored there is seen at (x, y) RELATIVE to the package's first
+        pad: measured from that pad, through `_source_frame_delta`.
+    @note Relative, not absolute: with an origin other than «body_center»
+        the body centre is estimated from the pad field
+        (`PackageGeometry.body_frame_offset`, a declared heuristic), so a
+        new pad shifts every pad on screen by the same amount; their
+        distances are exact and the caller keeps the untouched pads still
+        (`MainWindow._keep_unmoved_pads_on_screen`).
+    """
+    reference = package.pins[0]
+    seen = first_seen if first_seen is not None else package.pins_seen_from_top()[0]
+    sx, sy = _source_frame_delta(package, x_mm - seen.x_mm, y_mm - seen.y_mm)
+    return round(float(reference.x_mm) + sx, 6) + 0.0, round(float(reference.y_mm) + sy, 6) + 0.0
+
+
+@dataclass(frozen=True)
+class _PadClip:
+    """@brief A package pad in the footprint clipboard.
+
+    @param pin The pad as the package stores it (source frame).
+    @param x_mm Its centre seen from the top, mm, moved by each paste.
+    @param y_mm Its centre seen from the top, mm (Y down).
+    @param seen_rotation_deg Its angle seen from the top, degrees: a paste
+        into a package seen another way keeps the angle on screen.
+    """
+
+    pin: PinSpec
+    x_mm: float
+    y_mm: float
+    seen_rotation_deg: float
+
+    def seen_pin(self) -> PinSpec:
+        """@brief The copied pad placed where the record says, as seen from the top (for its copper)."""
+        return replace(self.pin, x_mm=self.x_mm, y_mm=self.y_mm, rotation_deg=self.seen_rotation_deg)
+
+
+def _pad_copy_clearance(package, pin) -> float:
+    """@brief Free copper, mm, a copied pad keeps from every other pad's copper.
+
+    @param package The `PackageGeometry` the copy goes into.
+    @param pin The copied pad (or an existing pad it is compared with).
+    @return `pin_header.MIN_PAD_GAP_MM` (0.2 mm: the default clearance of a
+        KiCad project and above the copper spacing of standard PCB
+        manufacturers, declared there), or the larger local clearance the
+        pad or the footprint declares (`LocalOverrides.clearance_mm`).
+    @note The larger of the pad's and the footprint's local values is a
+        conservative reading of KiCad's rule (the pad's own value wins over
+        the footprint's): a copy never lands closer than either asks.
+    """
+    from ..generators.pin_header import MIN_PAD_GAP_MM
+    values = [MIN_PAD_GAP_MM]
+    for overrides in (getattr(pin, "overrides", None), getattr(package, "overrides", None)):
+        value = getattr(overrides, "clearance_mm", None)
+        if value is not None:
+            values.append(float(value))
+    return max(values)
+
+
+def _copper_record(package, pin) -> tuple:
+    """@brief (box, copper, clearance) of a top-view pad: enclosing box (x0, y0, x1, y1) mm, `pad_copper_shape`, `_pad_copy_clearance`."""
+    from ..core.package_geometry import pad_copper_shape
+    core, radius = pad_copper_shape(pin)
+    xs = [point[0] for point in core]
+    ys = [point[1] for point in core]
+    box = (min(xs) - radius, min(ys) - radius, max(xs) + radius, max(ys) + radius)
+    return box, (core, radius), _pad_copy_clearance(package, pin)
+
+
+def _declared_lattice_values(package, row_spacing) -> tuple:
+    """@brief (pitch, row spacing), mm, the documents declare for a package's pads; each None when not declared.
+
+    @param package The package (`terminal_dimensions`, role «pitch», nominal).
+    @param row_spacing The declared row spacing (`MainWindow._declared_row_spacing`).
+    @return Each value as a finite positive float, else None (nothing
+        declared, or a damaged value). Pitch and row spacing are different
+        values and never stand in for each other.
+    """
+    def positive(value):
+        """`value` as a finite positive float, else None."""
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return number if math.isfinite(number) and number > 0 else None
+    dimensions = getattr(package, "terminal_dimensions", None)
+    pitch = positive(getattr(dimensions.get("pitch") if dimensions is not None else None, "nom_mm", None))
+    return pitch, positive(row_spacing)
+
+
+def _package_off_axis_turn(package):
+    """@brief The package orientation, degrees in [0, 360), when its rows are off the screen axes; None when on them.
+
+    @param package The package (`orientation_deg`), or None.
+    @return None for a multiple of 90 degrees (to 1e-9) or without a
+        package; else the orientation. «Crea serie…» copies along the view's
+        X and Y, which follow the rows of a package only on the axes
+        (review of 2026-11-21, G10-3).
+    """
+    try:
+        orientation = float(getattr(package, "orientation_deg", 0.0) or 0.0) % 360.0
+    except (TypeError, ValueError):
+        return None
+    turn = orientation % 90.0
+    return None if min(turn, 90.0 - turn) <= 1e-9 else orientation
+
+
+class _CopperField:
+    """@brief The copper of a footprint's pads, sorted along X, asked whether a moved copy keeps its clearance.
+
+    @note Built once per copy command (`MainWindow._free_pad_copy_step`):
+        every candidate offset then costs one bisection per copy and an
+        exact `copper_separation` only for the pads whose boxes come within
+        the clearance, so a 400-pad field is searched without re-validating
+        the package at each offset (review G1 of 2026-11-20, finding 2).
+    """
+
+    def __init__(self, records) -> None:
+        """@brief Index `_copper_record` tuples of the existing pads (top view)."""
+        self._records = sorted(records, key=lambda record: record[0][0])
+        self._starts = [record[0][0] for record in self._records]
+        self._widest = max((record[0][2] - record[0][0] for record in self._records), default=0.0)
+        self._clearance = max((record[2] for record in self._records), default=0.0)
+
+    @property
+    def records(self) -> list:
+        """@brief The indexed `_copper_record` tuples, sorted along X."""
+        return list(self._records)
+
+    def clears(self, record, dx: float, dy: float) -> bool:
+        """@brief Whether a copy's copper moved by (dx, dy) mm keeps, from every pad, the larger clearance of the two.
+
+        @param record `_copper_record` of the copy at offset 0.
+        @param dx Offset along X, mm.
+        @param dy Offset along Y, mm (down).
+        @return True when no existing pad's copper comes closer than
+            max(copy clearance, pad clearance); exact on the copper KiCad
+            draws (`copper_separation`), boxes only to skip far pads.
+        """
+        import bisect
+        from ..core.package_geometry import copper_separation
+        (x0, y0, x1, y1), (core, radius), clearance = record
+        x0, x1, y0, y1 = x0 + dx, x1 + dx, y0 + dy, y1 + dy
+        reach = max(clearance, self._clearance)
+        low = bisect.bisect_left(self._starts, x0 - reach - self._widest)
+        high = bisect.bisect_right(self._starts, x1 + reach)
+        moved = None
+        for (ex0, ey0, ex1, ey1), copper, other in self._records[low:high]:
+            need = max(clearance, other) - 1e-6
+            # Boxes apart by the clearance along one axis: the copper is too.
+            if ex0 - x1 >= need or x0 - ex1 >= need or ey0 - y1 >= need or y0 - ey1 >= need:
+                continue
+            if moved is None:
+                moved = ([(px + dx, py + dy) for px, py in core], radius)
+            if copper_separation(moved, copper) < need:
+                return False
+        return True
 
 
 def _side_pinout(side: dict) -> list[dict]:
@@ -1197,6 +1472,68 @@ def _positive_frame(length, width):
     return values if all(math.isfinite(v) and v > 0 for v in values) else None
 
 
+#: «No memo yet» marker of `MainWindow._current_preview_inputs_key` (None is a valid key).
+_NO_MEMO = object()
+
+
+def _typed_inputs_key(value):
+    """@brief An immutable key of `value` that carries the type of every part of it.
+
+    @param value Footprint build parameters (dataclasses, lists, dicts,
+        numbers, texts), any depth.
+    @return Nested tuples: a dataclass becomes (class name, ((field, key),
+        ...)), a list or tuple (type name, keys), a dict ("dict", sorted
+        (repr(key), key) pairs), anything else (type name, value). Two keys
+        are equal when the values are equal AND of the same types.
+    @note Review of M12, finding 6: `AssumedSize(1.2) == 1.2`, yet the
+        castellated generator may reduce only the assumed size, so two inputs
+        equal by value built pads 1.07 and 1.2 mm wide. The type of every
+        value is part of the key.
+    """
+    if is_dataclass(value) and not isinstance(value, type):
+        from dataclasses import fields as dataclass_fields
+        return (type(value).__qualname__,
+                tuple((field.name, _typed_inputs_key(getattr(value, field.name)))
+                      for field in dataclass_fields(value)))
+    if isinstance(value, dict):
+        items = [(repr(key), _typed_inputs_key(item)) for key, item in value.items()]
+        return ("dict", tuple(sorted(items, key=lambda pair: pair[0])))
+    if isinstance(value, (list, tuple, set, frozenset)):
+        parts = [_typed_inputs_key(item) for item in value]
+        if isinstance(value, (set, frozenset)):
+            parts.sort(key=repr)
+        return (type(value).__qualname__, tuple(parts))
+    if isinstance(value, float) and math.isnan(value):
+        # NaN never equals itself: one marker, so equal inputs stay equal
+        # keys (review of the M12 fixes, finding 3).
+        return (type(value).__qualname__, "nan")
+    return (type(value).__qualname__, value)
+
+
+def _one_preview_inputs_read(method):
+    """@brief Decorator: inside the call, the current footprint inputs are built and keyed once (`_current_preview_inputs_key`).
+
+    @param method A `MainWindow` method that reads the drawn footprint
+        several times (cross-probe, pin/pad table).
+    @return The wrapped method; nested wrapped calls share the outer memo,
+        which is dropped when the outermost call returns (review of M12,
+        finding 7).
+    """
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        depth = self.__dict__.get("_preview_inputs_memo_depth", 0)
+        self._preview_inputs_memo_depth = depth + 1
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self._preview_inputs_memo_depth = depth
+            if depth == 0:
+                self._preview_inputs_memo = _NO_MEMO
+                # The STEP numbering of `_step_scene_keys`, kept for the same operation.
+                self._step_keys_memo = _NO_MEMO
+    return wrapper
+
+
 def _is_positive_length(value) -> bool:
     """@brief True when `value` is a finite positive number (mm), never a bool.
 
@@ -1496,6 +1833,16 @@ def _wrap_textbox_line(line: str, size: float, column_mm: float, thickness: floa
 KICAD_LAYER_COLORS = {entry.name: entry.colour for entry in _FOOTPRINT_LAYER_TABLE}
 
 
+#: Colour and opacity of the front solder paste in the 2D preview (item 11):
+#: MEASURED, not recalled -- `kicad-cli fp export svg -l F.Paste` of KiCad 10
+#: with the default theme (and `_builtin_default`) fills the paste with
+#: #B4A09A at opacity 0.9 (2026-11-19). Translucent here so the copper of the
+#: land shows under its windows.
+#: Not a drawable layer, so not in `core.footprint_layers.LAYERS`.
+_PASTE_COLOUR = "#b4a09a"
+_PASTE_ALPHA = 0.9
+
+
 def _layer_color(layer: str) -> str:
     """@brief The KiCad default colour of a footprint layer (silkscreen when unknown)."""
     return KICAD_LAYER_COLORS.get(layer, KICAD_LAYER_COLORS["F.SilkS"])
@@ -1617,6 +1964,103 @@ class _ResizeWatcher(QObject):
         """
         if event.type() == QEvent.Type.Resize:
             self._callback()
+        return False
+
+
+class _LeftPressRecorder(QObject):
+    """@brief Event filter: remember where the last left press landed on the watched widget.
+
+    @note Used on the footprint preview's viewport: its `background_clicked`
+        signal carries no position, and the window must tell a click on the
+        empty background from a click on a pad that cannot be selected
+        (defect 6 of 2026-11-20). Nothing is consumed.
+    """
+
+    def __init__(self, parent: QObject | None = None):
+        """@brief Start with no press recorded.
+
+        @param parent Qt owner of the filter (the watched widget).
+        """
+        super().__init__(parent)
+        #: Widget position (QPoint) of the last left press, or None.
+        self.position = None
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802 - Qt override
+        """@brief Record a left press position; never consume the event.
+
+        @param watched The widget the filter is installed on.
+        @param event The event being delivered.
+        @return Always False, so the widget handles the event as usual.
+        """
+        if event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            self.position = event.position().toPoint()
+        return False
+
+
+#: Farthest a right button may travel between press and release and still be
+#: a click, px. The same value as the 3D viewer's own `_CLICK_TOLERANCE_PX`
+#: (kicadgen/gui/preview_3d_vtk.py), which is not imported here because that
+#: module loads VTK: beyond it the gesture is VTK's drag zoom, not a menu.
+VIEWER_3D_CLICK_TOLERANCE_PX = 4
+
+
+class _Viewer3DPointerFilter(QObject):
+    """@brief Event filter of the 3D viewer: still right clicks and hover tooltips.
+
+    @note The viewer itself announces a right click only over a mounted
+        component (`component_menu_requested`). The window also offers a menu
+        on the board, a contact, a text and the empty background, so it
+        watches the same gesture here and asks the viewer what lies under the
+        pointer afterwards. Nothing is consumed except a tooltip the window
+        answered: VTK keeps every mouse event.
+    """
+
+    def __init__(self, on_right_click, on_tooltip, menu_stamp, parent: QObject | None = None):
+        """@brief Keep the callbacks.
+
+        @param on_right_click Called as (widget QPoint, global QPoint, stamp)
+            after a still right click was delivered to the viewer; `stamp` is
+            what `menu_stamp` answered BEFORE the viewer saw the release.
+        @param on_tooltip Called as (widget QPoint, global QPoint) for a
+            tooltip request; returns True when it showed a tooltip.
+        @param menu_stamp Called with no argument: a value that changes each
+            time the window opens the viewer's own component menu, so the
+            deferred call can tell that this click was already served.
+        @param parent Qt owner of the filter (the watched viewer).
+        """
+        super().__init__(parent)
+        self._on_right_click = on_right_click
+        self._on_tooltip = on_tooltip
+        self._menu_stamp = menu_stamp
+        self._press = None
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802 - Qt override
+        """@brief Follow the right button and answer tooltip requests.
+
+        @param watched The viewer the filter is installed on.
+        @param event The event being delivered.
+        @return True only for a tooltip request the window answered.
+        """
+        kind = event.type()
+        if kind == QEvent.Type.MouseButtonPress:
+            self._press = event.pos() if event.button() == Qt.MouseButton.RightButton else None
+        elif kind == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.RightButton:
+            start, self._press = self._press, None
+            if (start is not None and (event.pos() - start).manhattanLength()
+                    <= VIEWER_3D_CLICK_TOLERANCE_PX):
+                position, global_position = event.pos(), event.globalPosition().toPoint()
+                stamp = self._menu_stamp()
+                # After the viewer handled the release: its own component
+                # menu, when there is one, is served first. The filter is
+                # the context: this PyQt6 has no `singleShot(msec, context,
+                # slot)` overload, so the deferred call checks that the
+                # filter -- deleted with the viewer it is the child of, and
+                # with the window -- still exists, and does nothing otherwise.
+                from PyQt6 import sip
+                QTimer.singleShot(0, lambda: None if sip.isdeleted(self) else
+                                  self._on_right_click(position, global_position, stamp))
+        elif kind == QEvent.Type.ToolTip:
+            return bool(self._on_tooltip(event.pos(), event.globalPos()))
         return False
 
 
@@ -1815,14 +2259,36 @@ def _pad_number_text(value) -> str:
     return str(value)
 
 
+#: Number of GEOMETRY fields at the head of a pad record (number ... drill
+#: offset). After them a record built here carries two override signatures:
+#: the pad's own local overrides and the footprint's
+#: (`core.footprint.overrides_signature` / `overrides_signature_from_node`),
+#: each () when nothing is set. A record of `step_source_pads` keeps the
+#: geometry fields only: the STEP does not depend on solder mask, paste,
+#: clearance or zone connection (`MainWindow._step_pads_for`).
+PAD_RECORD_GEOMETRY_FIELDS = 9
+
+#: Marker of a recovered footprint draft without a ``package_identity`` key
+#: (written before 2026-11-19), told apart from an identity that is None (a
+#: draft made without a package): `MainWindow._footprint_recovery_state`.
+_MISSING_IDENTITY = object()
+
+
 def footprint_pad_records(footprint) -> list[tuple]:
     """@brief The pad records of a footprint built in memory by one of the generators.
 
     @param footprint `core.footprint.Footprint` (its `pads` list is read).
     @return One record per pad, see the block comment above
         `PAD_COMPARE_TOLERANCE`; mechanical holes included (a moved mounting
-        hole is a geometry change too).
+        hole is a geometry change too). After the geometry fields
+        (`PAD_RECORD_GEOMETRY_FIELDS`), the pad's override signature and the
+        footprint's: equal to what `read_footprint_pad_records` reads back
+        from the file written from this footprint, () when none is set.
+    @throws ValueError When an override of the model cannot be written
+        (`core.footprint.overrides_signature`).
     """
+    from ..core.footprint import overrides_signature
+    footprint_level = overrides_signature(getattr(footprint, "overrides", None))
     records = []
     for pad in footprint.pads:
         # A slot gives (w, h), as `read_footprint_pad_records` reads the
@@ -1832,7 +2298,8 @@ def footprint_pad_records(footprint) -> list[tuple]:
         offset = tuple(float(v) for v in getattr(pad, "drill_offset", (0.0, 0.0)))
         records.append((str(pad.number), str(pad.pad_type), float(pad.at[0]), float(pad.at[1]),
                         float(pad.rotation or 0.0) % 360.0, float(pad.size[0]),
-                        float(pad.size[1]), drill, offset))
+                        float(pad.size[1]), drill, offset,
+                        overrides_signature(getattr(pad, "overrides", None)), footprint_level))
     return records
 
 
@@ -1958,12 +2425,22 @@ def _extents_differ(first: dict, second: dict) -> bool:
 
 
 def _pad_records_from_root(root) -> list[tuple] | None:
-    """@brief Pad records of a parsed footprint form, None when a pad cannot be read."""
+    """@brief Pad records of a parsed footprint form, None when a pad cannot be read.
+
+    @param root The parsed `(footprint ...)` form (`parse_sexpr`).
+    @return The records in the form of `footprint_pad_records`: the geometry
+        fields, then the override signature of the pad node and that of the
+        footprint node's direct children (`overrides_signature_from_node`),
+        () when the file sets none -- every file written before overrides
+        existed.
+    """
+    from ..core.footprint import overrides_signature_from_node
 
     def child(form, name):
         return next((item for item in form if isinstance(item, list) and item
                      and item[0] == name), None)
 
+    footprint_level = overrides_signature_from_node(root)
     records = []
     try:
         for form in root:
@@ -1981,7 +2458,8 @@ def _pad_records_from_root(root) -> list[tuple] | None:
                     offset = (float(offset_form[1]), float(offset_form[2]))
             rotation = float(at[3]) if len(at) > 3 and isinstance(at[3], float) else 0.0
             records.append((_pad_number_text(form[1]), str(form[2]), float(at[1]), float(at[2]),
-                            rotation % 360.0, float(size[1]), float(size[2]), drill, offset))
+                            rotation % 360.0, float(size[1]), float(size[2]), drill, offset,
+                            overrides_signature_from_node(form), footprint_level))
     except (TypeError, ValueError):
         return None
     return records or None
@@ -1994,7 +2472,13 @@ def _pad_records_differ(first, second) -> bool:
         `read_footprint_pad_records`.
     @param second Records to compare with.
     @return True when a pad is missing, extra, renumbered, of another type,
-        or moved/resized/redrilled by more than `PAD_COMPARE_TOLERANCE`.
+        or moved/resized/redrilled by more than `PAD_COMPARE_TOLERANCE`, or
+        -- when BOTH records carry them -- when the pad's or the footprint's
+        local overrides differ (their signatures hold the file's resolution,
+        so they are compared exactly).
+    @note A record with the geometry fields only (`step_source_pads`, saved
+        before overrides existed and never with them: the STEP does not
+        depend on them) is compared on its geometry alone.
     @note Order-independent: pads are paired inside each (number, type)
         group by nearest match, because KiCad may save pads in another order
         and several pads may share a number (a ground tab, a thermal pad).
@@ -2009,6 +2493,9 @@ def _pad_records_differ(first, second) -> bool:
                 360.0 - abs(a[4] - b[4]) % 360.0 > PAD_COMPARE_TOLERANCE:
             return False
         if len(a[7]) != len(b[7]):
+            return False
+        if (len(a) > PAD_RECORD_GEOMETRY_FIELDS and len(b) > PAD_RECORD_GEOMETRY_FIELDS
+                and tuple(a[PAD_RECORD_GEOMETRY_FIELDS:]) != tuple(b[PAD_RECORD_GEOMETRY_FIELDS:])):
             return False
         values_a = (a[2], a[3], a[5], a[6], *a[7], *a[8])
         values_b = (b[2], b[3], b[5], b[6], *b[7], *b[8])
@@ -2026,6 +2513,27 @@ def _pad_records_differ(first, second) -> bool:
             return True
         candidates.pop(match)
     return False
+
+
+def _valid_probe_keys(value) -> list[tuple] | None:
+    """@brief The saved cross-probe keys of the STEP's terminals (`step_probe_keys`), or None when absent or malformed.
+
+    @param value The JSON value: a list of [number, [identity values]].
+    @return [(number text, identity tuple)], as `MainWindow._electrical_pad_keys`
+        builds them; None for anything else (the numbering is then unknown,
+        never guessed).
+    """
+    if not isinstance(value, list):
+        return None
+    keys = []
+    for item in value:
+        if (not isinstance(item, list) or len(item) != 2 or not isinstance(item[0], (str, int))
+                or isinstance(item[0], bool) or not isinstance(item[1], list)):
+            return None
+        if not all(part is None or isinstance(part, (str, int, float)) for part in item[1]):
+            return None
+        keys.append((item[0], tuple(item[1])))
+    return keys
 
 
 def _valid_pad_records(value) -> list[tuple] | None:
@@ -2128,6 +2636,265 @@ def _waits_for_user(method):
         with overlay.waiting_for_user():
             return method(self, *args, **kwargs)
     return asking
+
+
+@dataclass(frozen=True)
+class _ReportOutcome:
+    """@brief What a verification report run ended with (`_VerificationReportWorker.done`).
+
+    @param kind «ok», «cancelled» or «failed».
+    @param paths The files written, in the order JSON, HTML, PDF (only the
+        ones actually written).
+    @param error Text of the failure (kind «failed»), else ''.
+    @param write_error True when the failure is a file that could not be
+        written (OSError): the remedy is another folder or closing the file.
+    @param pdf_error Text of a PDF that could not be written while JSON and
+        HTML were (kind «ok»), else ''.
+    @param stale Files of an EARLIER report left beside this one
+        (`verification_report.ReportWriteOutcome.stale`: the older PDF when
+        the new one could not be made), said with the outcome (K7-5).
+    """
+    kind: str
+    paths: tuple = ()
+    error: str = ""
+    write_error: bool = False
+    pdf_error: str = ""
+    stale: tuple = ()
+    #: `verification_report.ReportNote`s of the symbol and footprint pictures
+    #: that were not made (KiCad missing, a kicad-cli export that failed):
+    #: the report is saved without them, and the card says so (review of
+    #: 2026-11-27, X2: the pictures' phase was ticked green regardless).
+    image_notes: tuple = ()
+
+
+#: The phases of a verification report, in the order `_VerificationReportWorker.run`
+#: goes through them: (key, Italian source of the card's step). The ONE place
+#: the order lives: the worker announces a phase by its key, the card's steps
+#: and the steps a result is written under are derived from here (review of
+#: 2026-11-27, T1: the numbers were written in three places).
+REPORT_PHASES = (
+    ("read", "Lettura dei file e della versione di KiCad"),
+    ("images", "Creazione delle immagini di simbolo e footprint"),
+    ("compose", "Composizione del rapporto"),
+    ("write", "Scrittura di JSON, HTML e PDF"),
+)
+
+
+def report_phase(key: str) -> int:
+    """@brief Position of a report phase on the card.
+
+    @param key A key of `REPORT_PHASES`.
+    @return Its index.
+    @throws StopIteration When the key is not a report phase (a programming error).
+    """
+    return next(index for index, (phase, _label) in enumerate(REPORT_PHASES) if phase == key)
+
+
+class _VerificationReportWorker(QThread):
+    """@brief Build and write the verification report off the GUI thread (item 21).
+
+    @note The slow parts run here: `verification_report.detect_tool_versions`
+        (``kicad-cli version``), `export_svg_images` (two kicad-cli exports),
+        the file hashes of `build_report` and the PDF. The inputs are
+        gathered on the GUI thread beforehand
+        (`MainWindow._verification_report_inputs`), so nothing here reads the
+        window.
+    @note Same ownership as `PreviewRenderWorker`: the thread belongs to
+        QApplication, so closing the window never destroys it while it runs;
+        application exit stops it (`stop` kills the kicad-cli in flight) and
+        waits at most `quit_wait.QUIT_WAIT_MS`; the finished thread deletes
+        itself. The service functions are looked up on the module at run
+        time, so a test that replaces them there reaches the code that runs.
+    @note Cancellable between the steps and during a kicad-cli export; once
+        the files are being written they are written, as ONE set
+        (`verification_report.write_report_files`, review 2026-11-21, K7-5).
+    @note The symbol and the footprint are never read here: the window read
+        them once (`inputs["file_bytes"]`, K7-1), and the pads, their hashes
+        and the drawings come from those bytes, so a file rewritten meanwhile
+        cannot make them disagree.
+    @note CONTRACT CHANGED (re-review of 2026-11-21, R1-F4): the STEP and WRL
+        models, which the window read in full on its thread, are read here
+        once (`verification_report.read_deferred_files` on
+        `inputs["deferred_stamps"]`, taken by the window at the gate); a
+        model whose size or modification time changed since fails the report
+        with «il file … è cambiato durante la preparazione del rapporto».
+    """
+    done = pyqtSignal(object, object)
+    #: (index, token) emitted right BEFORE each phase of `run` starts, the
+    #: index of its key in `REPORT_PHASES`: the card shows the phase really
+    #: running, not an estimate (user, 2026-11-27: a modal with a loader).
+    step = pyqtSignal(int, object)
+
+    def __init__(self, inputs: dict, targets: dict, *, language: str = "", token=None, parent=None):
+        """@brief Prepare one report.
+
+        @param inputs Keyword arguments of `verification_report.build_report`
+            without ``tools`` and ``images`` (made here).
+        @param targets {"json"|"html"|"pdf": Path} of the files to write.
+        @param language Interface language code, for the page's ``lang``.
+        @param token Opaque value emitted back with the outcome.
+        @param parent Owner of the thread; defaults to QApplication.instance().
+        """
+        import threading
+        from .quit_wait import connect_quit_wait
+        super().__init__(parent if parent is not None else QApplication.instance())
+        self.inputs = dict(inputs)
+        self.targets = dict(targets)
+        self.language = language
+        self.token = token
+        #: Set by `stop`: no step starts after it.
+        self.cancel = threading.Event()
+        self._process = None
+        self._lock = threading.Lock()
+        connect_quit_wait(self, stop=self.stop)
+        self.finished.connect(self._release)
+
+    def _release(self) -> None:
+        """Drop the exit-time wait and delete the finished thread (see `PreviewRenderWorker._release`)."""
+        disconnect_quit_wait(self)
+        self.deleteLater()
+
+    def stop(self) -> None:
+        """@brief Stop the report: no further step starts and the kicad-cli in flight is killed.
+
+        @note Idempotent, non-blocking and callable from any thread.
+        """
+        self.cancel.set()
+        with self._lock:
+            process = self._process
+        if process is not None:
+            from ..cad3d.process_log import kill_process_tree
+            try:
+                kill_process_tree(process)
+            except OSError:
+                pass  # already gone between the read and the kill
+
+    def _run(self, command, timeout=None, cwd=None):
+        """The `run` of `export_svg_images`: a contained kicad-cli that `stop` can kill."""
+        import subprocess
+        from ..services import kicad_library
+
+        def register(process):
+            """Keep the process for `stop`; a stop asked before the start refuses it."""
+            with self._lock:
+                if self.cancel.is_set():
+                    raise subprocess.SubprocessError("report stopped before the export started")
+                self._process = process
+        if self.cancel.is_set():
+            raise subprocess.SubprocessError("report stopped before the export started")
+        try:
+            return kicad_library._run_contained(command, timeout=timeout, cwd=cwd, on_start=register)
+        finally:
+            with self._lock:
+                self._process = None
+
+    def run(self):
+        """@brief QThread override: always emit one `_ReportOutcome`.
+
+        @note Any error becomes a «failed» outcome, so nothing reaches
+            sys.excepthook from this thread.
+        """
+        from ..services import verification_report as report_service
+        try:
+            if self.cancel.is_set():
+                raise _ReportCancelled()
+            # The component's files and the KiCad version.
+            self.step.emit(report_phase("read"), self.token)
+            # The STEP and WRL models were only stamped on the GUI thread
+            # (re-review of 2026-11-21, R1-F4): read here, refused when
+            # rewritten since the report was asked.
+            stamps = self.inputs.pop("deferred_stamps", None)
+            if stamps:
+                deferred = report_service.read_deferred_files(self.inputs.get("files") or {}, stamps)
+                self.inputs["file_bytes"] = {**(self.inputs.get("file_bytes") or {}), **deferred}
+            if self.cancel.is_set():
+                raise _ReportCancelled()
+            tools = report_service.detect_tool_versions()
+            if self.cancel.is_set():
+                raise _ReportCancelled()
+            # The symbol and footprint pictures (two kicad-cli exports).
+            self.step.emit(report_phase("images"), self.token)
+            images = report_service.export_svg_images(self.inputs.get("files") or {},
+                                                      self.inputs.get("name", ""), run=self._run,
+                                                      file_bytes=self.inputs.get("file_bytes"))
+            if self.cancel.is_set():
+                raise _ReportCancelled()
+            # The report itself (hashes, pads, checks).
+            self.step.emit(report_phase("compose"), self.token)
+            report = report_service.build_report(**self.inputs, tools=tools, images=images)
+            if self.cancel.is_set():
+                raise _ReportCancelled()
+            # JSON, HTML and PDF written as one set.
+            self.step.emit(report_phase("write"), self.token)
+            written = report_service.write_report_files(report, self.targets, language=self.language or None)
+            outcome = _ReportOutcome("ok", tuple(written.written), pdf_error=written.pdf_error,
+                                     stale=tuple(written.stale),
+                                     image_notes=tuple(getattr(images, "notes", ()) or ()))
+        except _ReportCancelled:
+            outcome = _ReportOutcome("cancelled")
+        except report_service.ComponentFileChanged as exc:
+            # Not a write error: the remedy is to ask the report again.
+            outcome = _ReportOutcome("failed", error=tx(
+                "il file {path} è cambiato durante la preparazione del rapporto", path=exc.path))
+        except OSError as exc:
+            outcome = _ReportOutcome("failed", error=str(exc) or type(exc).__name__, write_error=True)
+        except Exception as exc:  # noqa: BLE001 - the signal must always fire
+            outcome = _ReportOutcome("failed", error=str(exc) or type(exc).__name__)
+        self.done.emit(outcome, self.token)
+
+
+class _ReportCancelled(Exception):
+    """Raised inside `_VerificationReportWorker.run` when `stop` was asked between two steps."""
+
+
+class _LibrarySuggestionsWorker(QThread):
+    """@brief Search the KiCad footprint libraries for a part number off the GUI thread («Scegli…»).
+
+    @note `library_compare.suggested_references` walks every installed
+        ``.pretty`` folder: 1.2-2 s measured on the developer's PC (review
+        2026-11-19 round 4, L6), during which the window froze.
+    @note Same ownership as `_VerificationReportWorker`: the thread belongs to
+        QApplication, so closing the window never destroys it while it runs;
+        application exit waits for it at most `quit_wait.QUIT_WAIT_MS`; the
+        finished thread deletes itself. The search cannot be interrupted: a
+        window that no longer wants it ignores its result by the token.
+    @note The service function is looked up on its module at run time, so a
+        test that replaces it there reaches the code that runs.
+    """
+    done = pyqtSignal(object, object)
+
+    def __init__(self, part: str, *, token=None, parent=None):
+        """@brief Prepare one search.
+
+        @param part The part number to search for.
+        @param token Opaque value emitted back with the result.
+        @param parent Owner of the thread; defaults to QApplication.instance().
+        """
+        from .quit_wait import connect_quit_wait
+        super().__init__(parent if parent is not None else QApplication.instance())
+        self.part = str(part)
+        self.token = token
+        connect_quit_wait(self)
+        self.finished.connect(self._release)
+
+    def _release(self) -> None:
+        """Drop the exit-time wait and delete the finished thread (see `PreviewRenderWorker._release`)."""
+        disconnect_quit_wait(self)
+        self.deleteLater()
+
+    def run(self):
+        """@brief QThread override: always emit the suggestions, [] when the folders cannot be read.
+
+        @note Any error becomes an empty list, so nothing reaches
+            sys.excepthook from this thread; the window then says to type
+            the reference by hand.
+        """
+        from ..services import library_compare
+        try:
+            suggestions = list(library_compare.suggested_references(self.part))
+        except Exception:  # noqa: BLE001 - unreadable libraries: no suggestion, typed by hand
+            suggestions = []
+        self.done.emit(suggestions, self.token)
 
 
 class MainWindow(QMainWindow):
@@ -2236,6 +3003,10 @@ class MainWindow(QMainWindow):
         #: from the fields (after a restart) and not really extracted:
         #: nothing is generated automatically on that base.
         self._relaunch_base_synthesized = False
+        #: True only while `_on_reconciled` applies such a synthesised base:
+        #: the project's document and pad facts are then kept
+        #: (`_review_extraction_questions`, defect (b) of 2026-11-20).
+        self._applying_synthesized_relaunch = False
         self.package_geometry: PackageGeometry | None = None
         self.fillet_annotations: list[EdgeFilletAnnotation] = []
         self.face_text_annotations: list[FaceTextAnnotation] = []
@@ -2322,11 +3093,77 @@ class MainWindow(QMainWindow):
         #: anchor is origin + (drop - press)); None otherwise.
         self._fp_text_drag: tuple | None = None
         from .canvas_menus import ElementClipboard
-        from ..core.footprint import translate_drawing
-        #: Drawings copied with Ctrl+C / «Copia», pasted with Ctrl+V one
-        #: drawing-grid step further at each paste (shared clipboard of the
-        #: symbol editor and the footprint preview, plan C-M3).
-        self._fp_clipboard = ElementClipboard(translate_drawing)
+        #: Drawings and package pads copied with Ctrl+C / «Copia», pasted
+        #: with Ctrl+V one grid step further at each paste (shared clipboard
+        #: of the symbol editor and the footprint preview, plan C-M3; the
+        #: pads since 2026-11-19, `_translate_clipboard_record`).
+        self._fp_clipboard = ElementClipboard(self._translate_clipboard_record)
+        #: The pad the last «Aggiungi pad» copies its properties from when no
+        #: pad is selected: the last pad edited or selected (`_pad_template`).
+        self._fp_pad_template = None
+        #: The «Rinumera pad…» session in progress: {"next", "prefix",
+        #: "pushed", "renumbered"}; None when the tool is not armed.
+        self._fp_renumber = None
+        #: (applied pads, package, renames) of the last `_fp_pad_renames`,
+        #: compared by identity: the symbol refresh asks for it often.
+        self._fp_rename_memo = None
+        #: (number, copper identity) of the electrical package pads the
+        #: symbol editor's rows were numbered for at their last load
+        #: (`_refresh_symbol_tab`); None when the rows carry the applied
+        #: numbers by construction (no package, unreadable pads, a package
+        #: an analysis just replaced). Whatever comes back from the editor
+        #: is renumbered from these pads to the APPLIED ones
+        #: (`_rows_in_applied_numbering`), so `self.pinout` always holds the
+        #: applied footprint's numbers, whatever was applied or discarded
+        #: in between.
+        self._symbol_tab_pads = None
+        #: How far the symbol editor's drawing is evidence of where each pin
+        #: stood at the next load (`_symbol_drawing_reference`): None, by pin
+        #: number; "copper", only pins whose pads are the same copper (a new
+        #: analysis replaced the package); "all", no evidence (an undo took
+        #: back the placement the drawing shows). Cleared by the next load.
+        self._symbol_drawing_reset = None
+        #: Placements stored by the footprint's «Applica»
+        #: (`_record_symbol_placement`), latest last: what an undo of those
+        #: pads puts back (`_undone_symbol_placement`). Each entry holds the
+        #: applied pad keys before and after the apply and the pinout before
+        #: and after the placement. Forgotten on a project switch and when a
+        #: new package replaces the pads (`_sync_footprint_draft_package`).
+        self._symbol_placement_history = []
+        #: Rows an undo of added pads took away with what the user gave them
+        #: (a name, a type): {pin number: (pad keys, row keys)}, given back when
+        #: the very same pads return (`_returning_pin_rows`, review of H4,
+        #: finding 4). Forgotten on a project switch and when a new package
+        #: replaces the pads (`_sync_footprint_draft_package`).
+        self._dropped_pin_rows = {}
+        #: Rows typed in the «Pinout» table for pads that only the unapplied
+        #: footprint draft has: {pin number: (pad identities, row)}. They
+        #: cannot enter `self.pinout` (keyed by the applied footprint), so
+        #: the table offers them again, with what was typed, while the very
+        #: same pads stand under that number (`_pinout_rows_for_dialog`);
+        #: its next OK after the footprint's «Applica» stores them (review
+        #: of 2026-11-21, GB2), and the «Applica» itself folds in those whose
+        #: pads it applies unchanged (re-review of 2026-11-21, R1-F5). Kept
+        #: in memory only: forgotten on a project switch and when the program
+        #: closes, which the message says (`_draft_pin_rows_kept_text`).
+        self._draft_pin_rows_pending = {}
+        #: Rows typed in «Pinout» while the pinout or the pads changed under
+        #: the open table (GB6): {pin number in the table's numbering: (pad
+        #: identities of that number at the opening, row)}. Offered again by
+        #: the next opening of the table, only where the very same pads still
+        #: carry the number, then forgotten (re-review of 2026-11-21, R1-F9).
+        #: Forgotten on a project switch.
+        self._pinout_rows_interrupted = {}
+        #: (pad keys, pinout digest): the electrical pads the stored pinout
+        #: was last DRAWN for as it stands (`_note_shown_pinout_drawing`),
+        #: and the digest of that drawing (`_pinout_digest`: pin set and the
+        #: keys that position a pin, names excluded). Written with the
+        #: project file (`symbol_pinout_pads`, `_project_file_state`) and read
+        #: back on opening, it is the evidence of where each stored pin stood
+        #: when the editor holds no drawing of this project
+        #: (`_pinout_drawing_evidence`, review of H5, finding 1). None when
+        #: unknown; trusted only while the digest names the pinout.
+        self._pinout_drawn_pads = None
         from .canvas_selection import IndexSelection
         #: Selected user drawings (shared selection model of the symbol
         #: editor and the footprint preview, plan docs/canvas-selection-plan.md).
@@ -2398,6 +3235,11 @@ class MainWindow(QMainWindow):
         #: project saved before the record existed). See
         #: `_step_alignment_reason`.
         self._step_source_pads: list | None = None
+        #: The same pads as (number, copper identity) keys of the package
+        #: (`_electrical_pad_keys`): the numbering of the STEP scene's
+        #: terminals, for the cross-probe; None = unknown (not a package, or
+        #: a STEP not written in this session).
+        self._step_probe_keys: list | None = None
         #: Body, colours and 3D annotations the STEP on disk was built from
         #: (`_step_body_fingerprint`), recorded with `_step_source_pads` and
         #: saved as `step_source_body`; None = unknown (review pass 2, L1).
@@ -2508,6 +3350,10 @@ class MainWindow(QMainWindow):
         #: True while `_flush_footprint_rewrite` starts the rewrite of an
         #: APPLIED edit: `_generate` must not ask about a newer draft then.
         self._fp_rewrite_flushing: bool = False
+        #: True from the moment `_flush_footprint_rewrite` started the worker
+        #: until that generation wrote the current footprint or finished:
+        #: the file on disk is behind meanwhile (`_footprint_file_behind`).
+        self._fp_rewrite_in_flight: bool = False
         #: True while `_run_pending_regen_3d` restarts the 3D model by itself:
         #: `_regenerate_3d` does not ask about the footprint draft then.
         self._regen_3d_automatic: bool = False
@@ -2669,7 +3515,11 @@ class MainWindow(QMainWindow):
                 if isinstance(value, BoundedValue) or (isinstance(value, TextValue) and key in {
                         "field_body_color", "field_pin_color", "field_populated_pins"}):
                     value.on_change(lambda _value: self._invalidate_generated_mesh())
+        # The parameter history (item 20) hears the same fields; what the
+        # start-up settings write is the baseline, not a change.
+        self._watch_parameter_history()
         self._init_project_settings()
+        self._rebase_parameter_history()
         self._refresh_start_page()
         self._prepare_native_preview_3d_slot()
         # A config.json value replaced by its default, or a corrupt file
@@ -2758,6 +3608,26 @@ class MainWindow(QMainWindow):
         # (decision of 2026-09-26).
         file_menu.addSeparator()
         self.action_exit = file_menu.addAction(self.i18n.text("Esci"), self.close)
+
+        # «Modifica» (item 20): «Annulla»/«Ripeti» of the CURRENT tab's own
+        # undo history, named after the step, and the parameter history.
+        # The entries carry no shortcut of their own: Ctrl+Z / Ctrl+Y belong
+        # to the canvases (a window-wide shortcut on the same keys would be
+        # ambiguous with theirs, and Qt then runs neither); the menu shows
+        # the keys as a hint after a tab (`_refresh_edit_menu`).
+        edit_menu = self.menu_edit = self.menuBar().addMenu(self.i18n.text("Modifica"))
+        edit_menu.setToolTipsVisible(True)
+        # «Annulla modifica»/«Ripeti modifica», the toolbar buttons' sources
+        # (Undo/Redo): the bare «Annulla» of the catalog is Cancel.
+        self.action_edit_undo = edit_menu.addAction(self.i18n.text("Annulla modifica"), self._edit_menu_undo)
+        self.action_edit_redo = edit_menu.addAction(self.i18n.text("Ripeti modifica"), self._edit_menu_redo)
+        edit_menu.addSeparator()
+        self.action_parameter_history = edit_menu.addAction(
+            self.i18n.text("Storia dei parametri…"), self._show_parameter_history)
+        self.action_parameter_history.setToolTip(self.i18n.text(
+            "Le ultime modifiche dei parametri del progetto (passo, interasse, corpo…), con l'ora e il valore "
+            "prima e dopo; ognuna si può ripristinare."))
+        edit_menu.aboutToShow.connect(self._refresh_edit_menu)
 
         config_menu = self.menu_config = self.menuBar().addMenu(self.i18n.tr("app.configuration"))
         config_menu.setToolTipsVisible(True)
@@ -3064,6 +3934,352 @@ class MainWindow(QMainWindow):
         general = getattr(self, "_general_project_state", None)
         if isinstance(general, dict):
             general.setdefault("options", {})[key] = bool(value)
+        # The options the parameter history lists (item 20) are told here,
+        # the one setter every path of theirs goes through.
+        if key in PARAMETER_HISTORY_OPTIONS:
+            self._note_parameter(OPTION_HISTORY_PREFIX + key, bool(value))
+        # Several options are inputs of the generated files (NC pins, pins in
+        # the model, pin numbers): gate and tab marks follow the choice.
+        self._schedule_parameter_refresh()
+
+    # ── «Modifica» menu: undo/redo of the current tab, named (item 20) ──────
+
+    def _edit_menu_history(self):
+        """@brief The undo history of the tab on screen, as the «Modifica» menu drives it.
+
+        @return (tab name source, undo name, redo name, undo callable, redo
+            callable) for the footprint preview and the symbol editor; None for
+            a tab without an undo history (Progetto, Modello STEP, KiCad,
+            Esportazioni) or before the tabs exist. A name is (template,
+            values) or None when there is no step.
+        @note Delegation only: the footprint's steps are `_undo_footprint_drawing`
+            / `_redo_footprint_drawing` (its toolbar buttons), the symbol's
+            `SymbolTab.undo` / `redo`; the names come from the snapshots
+            around the step (`edit_history`), never from a second record.
+        """
+        from .edit_history import footprint_step_name
+        tabs = getattr(self, "tabs", None)
+        if tabs is None:
+            return None
+        index = tabs.currentIndex()
+        if index == TAB_PREVIEW and hasattr(self, "_fp_drawings_undo"):
+            current = self._footprint_edit_state()
+            undo = footprint_step_name(self._fp_drawings_undo[-1], current) if self._fp_drawings_undo else None
+            redo = footprint_step_name(current, self._fp_drawings_redo[-1]) if self._fp_drawings_redo else None
+            # A step whose two states compare equal still exists: named generically.
+            undo = undo or (("modifica footprint", {}) if self._fp_drawings_undo else None)
+            redo = redo or (("modifica footprint", {}) if self._fp_drawings_redo else None)
+            return ("tab.preview.name", undo, redo, self._undo_footprint_drawing, self._redo_footprint_drawing)
+        symbol_tab = getattr(self, "symbol_tab", None)
+        if index == TAB_SYMBOL and symbol_tab is not None and hasattr(symbol_tab, "undo_step_name"):
+            return ("tab.symbol.name", symbol_tab.undo_step_name(), symbol_tab.redo_step_name(),
+                    symbol_tab.undo, symbol_tab.redo)
+        return None
+
+    def _refresh_edit_menu(self) -> None:
+        """@brief Name «Annulla»/«Ripeti» after the current tab's steps, or disable them with the reason.
+
+        @note Run when the menu opens (the current tab and its history are
+            read then), on a language change and after each menu step.
+        """
+        undo_action = getattr(self, "action_edit_undo", None)
+        if undo_action is None:
+            return
+        from .edit_history import compose_step_name
+        t = self.i18n.text
+        history = self._edit_menu_history()
+        entries = ((undo_action, 1, "Annulla modifica", "Annulla: {step}", "Ctrl+Z", "Niente da annullare in questo tab."),
+                   (self.action_edit_redo, 2, "Ripeti modifica", "Ripeti: {step}", "Ctrl+Y",
+                    "Niente da ripetere in questo tab."))
+        for action, slot, plain, named, keys, empty in entries:
+            if history is None:
+                action.setText(f"{t(plain)}\t{keys}")
+                action.setEnabled(False)
+                action.setToolTip(t("Questo tab non ha una storia di annulla: «Annulla» e «Ripeti» valgono nei "
+                                    "tab Footprint e Simbolo."))
+                continue
+            name = history[slot]
+            if name is None:
+                action.setText(f"{t(plain)}\t{keys}")
+                action.setEnabled(False)
+                action.setToolTip(t(empty))
+            else:
+                action.setText(f"{t(named).format(step=compose_step_name(name, t))}\t{keys}")
+                action.setEnabled(True)
+                action.setToolTip("")
+
+    def _edit_menu_undo(self) -> None:
+        """@brief «Modifica → Annulla»: undo the current tab's last step through its own undo."""
+        history = self._edit_menu_history()
+        if history is not None and history[1] is not None:
+            history[3]()
+        self._refresh_edit_menu()
+
+    def _edit_menu_redo(self) -> None:
+        """@brief «Modifica → Ripeti»: redo the current tab's next step through its own redo."""
+        history = self._edit_menu_history()
+        if history is not None and history[2] is not None:
+            history[4]()
+        self._refresh_edit_menu()
+
+    # ── Parameter history (item 20) ────────────────────────────────────────
+
+    def _parameter_history_store(self):
+        """The window's `edit_history.ParameterHistory`, created on first use."""
+        store = getattr(self, "_parameter_history", None)
+        if store is None:
+            from .edit_history import ParameterHistory
+            store = self._parameter_history = ParameterHistory()
+        return store
+
+    def _watch_parameter_history(self) -> None:
+        """@brief Report every change of the listed parameters to the history (once, from `__init__`).
+
+        @note The fields' own change listeners (`component_state`): every
+            path that sets a value -- an analysis, an answer, a dialog, a
+            restore -- is seen, none has to remember to report.
+        """
+        for key in PARAMETER_HISTORY_FIELDS:
+            value = getattr(self, key, None)
+            if isinstance(value, (BoundedValue, TextValue)):
+                value.on_change(lambda new, k=key: self._note_parameter(k, new))
+        self._rebase_parameter_history()
+
+    def _parameter_snapshot(self) -> dict:
+        """@brief The current value of every parameter the history lists.
+
+        @return {history key: value}: field keys as in `PROJECT_WIDGETS`,
+            options as `OPTION_HISTORY_PREFIX` + option name.
+        """
+        values = {}
+        for key in PARAMETER_HISTORY_FIELDS:
+            value = getattr(self, key, None)
+            if isinstance(value, BoundedValue):
+                values[key] = value.value()
+            elif isinstance(value, TextValue):
+                values[key] = value.text()
+        for key, (_label, default) in PARAMETER_HISTORY_OPTIONS.items():
+            values[OPTION_HISTORY_PREFIX + key] = bool(self._project_option(key, default))
+        return values
+
+    def _rebase_parameter_history(self) -> None:
+        """@brief Empty the parameter history and take the current values as its baseline (project opened)."""
+        self._parameter_history_store().rebase(self._parameter_snapshot())
+
+    def _note_parameter(self, key: str, value) -> None:
+        """@brief Tell the history that a parameter took `value`; while a project is being read in, only the baseline moves.
+
+        @param key History key.
+        @param value The new value.
+        """
+        store = self._parameter_history_store()
+        if getattr(self, "_restoring_project", False):
+            with store.suspended():
+                store.note(key, value)
+        else:
+            store.note(key, value)
+
+    def _parameter_label(self, key: str) -> str:
+        """@brief The translated label of a history key (the catalog's field label, without its colon).
+
+        @param key History key.
+        @return The label; the key itself for one the tables do not list.
+        """
+        if key.startswith(OPTION_HISTORY_PREFIX):
+            source = PARAMETER_HISTORY_OPTIONS.get(key[len(OPTION_HISTORY_PREFIX):], (key, None))[0]
+        else:
+            source = PARAMETER_HISTORY_FIELDS.get(key, key)
+        return self.i18n.text(source).rstrip(" : ")
+
+    def _parameter_value_text(self, key: str, value) -> str:
+        """@brief A parameter value as the history shows it: «sì»/«no», numbers without trailing zeros, texts as typed.
+
+        @param key History key.
+        @param value The value.
+        @return The text; «—» for an empty text.
+        """
+        if isinstance(value, bool):
+            return self.i18n.text("sì") if value else self.i18n.text("no")
+        if isinstance(value, float):
+            return f"{value:.4f}".rstrip("0").rstrip(".")
+        text = str(value)
+        return text if text else "—"
+
+    def _restore_parameter(self, change) -> bool:
+        """@brief «Ripristina il valore precedente»: set a parameter back through its own setter.
+
+        @param change The `edit_history.ParameterChange` chosen.
+        @return True when the parameter was set (its listener records the
+            restore as a new change, and the usual invalidation follows).
+        @note The restore is the user's (table 9), whatever the restored
+            change's own source: attributed explicitly, so it stays the
+            user's even if it ever ran inside an analysis apply.
+        """
+        from .edit_history import SOURCE_USER
+        with self._parameter_history_store().attributed(SOURCE_USER):
+            return self._restore_parameter_value(change)
+
+    def _footprint_kind(self) -> str:
+        """@brief Which generator the open project's footprint comes from: «package», «castellated» or «pin_header».
+
+        @return The kind `_footprint_inputs_now` builds: a package geometry
+            first, then a castellated module, else the pin header.
+        """
+        if getattr(self, "package_geometry", None) is not None:
+            return "package"
+        return "castellated" if self._is_castellated() else "pin_header"
+
+    def _parameter_listed(self, key: str) -> bool:
+        """@brief True when the history shows and restores `key` for the open project (GA-3).
+
+        @param key History key.
+        @return Options always; a field only when its kind's generator reads it
+            (`PARAMETER_HISTORY_KIND_FIELDS`) in the project's present state:
+            a castellated module-wide size only while declared, the board
+            thickness of a pin matrix only on a photographed board.
+        @note CONTRACT CHANGED (re-review of 2026-11-21, R7-G2): a field that
+            reaches only the STEP model (`PARAMETER_HISTORY_STEP_ONLY_FIELDS`)
+            is listed only while a solid is built (`_current_body_params`
+            not None: the «Modello 3D» group on, a package with its three
+            body dimensions, a pin matrix with its body and height declared);
+            a pin matrix's body plan (`MATRIX_BODY_PLAN_FIELDS`) also while
+            it draws the footprint's body outline. For a package, the lead
+            length only with a through-hole lead (an SMD part has none), the
+            lead colour only with a lead or an SMD terminal (the terminals
+            take it): what the FreeCAD payload of
+            `generate_single_package_3d_model` really carries.
+        @note Review of the third round, 2026-11-21, M3-L5: a pin matrix's
+            lead length is listed only while its solid is a plain matrix
+            with lead cylinders. A populated board (`_matrix_solid_is_board`)
+            connects through male strips of catalogue size
+            (`step_generator._generate_populated_tht` sends «male_header»,
+            and `freecad_build_body` draws those boxes INSTEAD of the
+            cylinders), or through nothing with «mostra pin» off: the lead
+            length reaches no solid either way. The reviewer suggested
+            listing it with «mostra pin» on; the generator shows it does not
+            reach the strips then either, so it is never listed for a board.
+        """
+        if key.startswith(OPTION_HISTORY_PREFIX):
+            return key[len(OPTION_HISTORY_PREFIX):] in PARAMETER_HISTORY_OPTIONS
+        kind = self._footprint_kind()
+        if key not in PARAMETER_HISTORY_KIND_FIELDS.get(kind, frozenset()):
+            return False
+        # Two inputs are read only under a condition the builders state; the
+        # same condition decides here, so a field is listed exactly while it
+        # drives the files.
+        if kind == "castellated" and key in self.CAST_MODULE_SIZE_REFERENCES:
+            # A module-wide castellated size reaches the generator only while
+            # declared (`_declared_cast_size`); otherwise its estimate does.
+            return key in getattr(self, "_cast_declared_sizes", ())
+        plan = kind == "pin_header" and key in MATRIX_BODY_PLAN_FIELDS
+        if key in PARAMETER_HISTORY_STEP_ONLY_FIELDS.get(kind, frozenset()) or plan:
+            # The footprint side of a matrix's body plan: its outline is drawn
+            # while the group is on and the body declared (`_current_params`).
+            if plan and self.group_3d.isChecked() and self._matrix_body_declared():
+                return True
+            # The STEP side: nothing is built without a solid (R7-G2).
+            if self._current_body_params(photo_components=False) is None:
+                return False
+        if kind == "pin_header" and key == "field_cast_pcb":
+            # The board thickness drives a pin matrix's STEP on a photographed
+            # board only (`_current_body_params`).
+            return self._photo_inventory_family() is True
+        if kind == "package" and key in ("field_pin_length_3d", "field_pin_color"):
+            return self._package_step_reads(key)
+        if kind == "pin_header" and key == "field_pin_length_3d":
+            # Lead cylinders exist only on a plain matrix's solid (M3-L5).
+            return not self._matrix_solid_is_board()
+        return True
+
+    def _matrix_solid_is_board(self) -> bool:
+        """@brief True when a pin matrix's STEP is built as a populated board (male strips, no lead cylinders).
+
+        @return The dispatch of `step_generator.generate_3d_model`
+            (`body.populated_board or body.components`), read from what
+            fills those two values in `_current_body_params`: the family
+            «aggregate_tht», or photo components in the table (the rows
+            `_components_from_table` turns into components, counted without
+            decoding the photo).
+        """
+        return self._selected_family() == "aggregate_tht" or bool(getattr(self, "_photo_rows", None))
+
+    def _package_step_reads(self, key: str) -> bool:
+        """@brief True when the package's FreeCAD payload carries the lead field `key`.
+
+        @param key «field_pin_length_3d» or «field_pin_color».
+        @return The lead length reaches the solid only through the cylinders
+            of through-hole leads; the lead colour through those leads and
+            through the terminal boxes of SMD pads
+            (`generate_single_package_3d_model`). False without such pads
+            (a package of mechanical holes, or none read).
+        """
+        types = {str(getattr(pin, "pad_type", "")) for pin in getattr(self.package_geometry, "pins", None) or ()}
+        if key == "field_pin_length_3d":
+            return "thru_hole" in types
+        return bool(types & {"thru_hole", "smd"})
+
+    def _listed_parameter_history(self):
+        """@brief The parameter history as «Storia dei parametri…» shows it: the changes of the open kind's inputs.
+
+        @return An object with the `entries()` of `edit_history.ParameterHistory`,
+            newest first, leaving out the fields the open project's generator
+            does not read (`_parameter_listed`). The store keeps recording
+            every field, so a field that becomes an input (a pin header
+            turned castellated) still has its baseline.
+        """
+        window = self
+
+        class _Listed:
+            """A read-only view of the window's history (the dialog reads `entries` only)."""
+
+            def entries(self) -> list:
+                """@brief The listed changes, newest first."""
+                return [change for change in window._parameter_history_store().entries()
+                        if window._parameter_listed(change.key)]
+        return _Listed()
+
+    def _restore_parameter_value(self, change) -> bool:
+        """The body of `_restore_parameter`: set the old value through the parameter's own setter.
+
+        A field the open project's generator does not read is refused
+        (False): setting it would change a field and nothing in the files
+        (review of 2026-11-21, GA-3, `_parameter_listed`).
+        """
+        key = change.key
+        if not self._parameter_listed(key):
+            return False
+        if key.startswith(OPTION_HISTORY_PREFIX):
+            option = key[len(OPTION_HISTORY_PREFIX):]
+            if option not in PARAMETER_HISTORY_OPTIONS:
+                return False
+            # The same path as «Opzioni di generazione...»: the setter, then the save.
+            self._set_project_option(option, bool(change.old))
+            self._save_config_safely()
+            return True
+        value = getattr(self, key, None) if key in PARAMETER_HISTORY_FIELDS else None
+        try:
+            if isinstance(value, BoundedValue):
+                value.setValue(change.old)
+            elif isinstance(value, TextValue):
+                value.setText(change.old)
+            else:
+                return False
+        except (TypeError, ValueError):
+            return False
+        return True
+
+    def _show_parameter_history(self) -> None:
+        """@brief «Modifica → Storia dei parametri…»: the recent parameter changes, read-only, with «Ripristina» (modal)."""
+        from .edit_history import ParameterHistoryDialog
+        history_dialog = ParameterHistoryDialog(
+            self.i18n.text, self._listed_parameter_history(), label_of=self._parameter_label,
+            format_value=self._parameter_value_text, restore=self._restore_parameter, parent=self)
+        #: The open parameter history, for the tests (None when closed).
+        self._parameter_history_dialog = history_dialog
+        try:
+            self._run_modal(history_dialog.dialog)
+        finally:
+            self._parameter_history_dialog = None
 
     def _include_nc_pins(self) -> bool:
         """@brief Tell whether the physically present NC pins are generated (default yes)."""
@@ -3149,9 +4365,7 @@ class MainWindow(QMainWindow):
         if not self._functional_symbol():
             show()
             return False
-        prefix = self.SYMBOL_LAYOUT_PREFIX
-        custom = (any(key.startswith(prefix) and key != "symbol_side" for row in rows for key in row)
-                  and not is_composed_layout(rows))
+        custom = self._has_custom_symbol_layout(rows) and not is_composed_layout(rows)
         if custom and not replace_layout:
             show()
             return False
@@ -3172,7 +4386,18 @@ class MainWindow(QMainWindow):
 
         @param checked True composes coil and contacts (replacing a custom
             layout: the user asked for it), False strips every `symbol_*`
-            key so the automatic box with the pin names comes back.
+            LAYOUT key so the automatic box with the pin names comes back.
+        @note The declared per-pin attributes
+            (`symbol.SYMBOL_PIN_ATTRIBUTE_KEYS`) are kept in both directions:
+            they are not layout (`_is_symbol_layout_key`).
+        @note Going back to the box drops the stacks with the layout: a pin
+            hidden only because it was stacked is shown again, a pin the user
+            hid on purpose stays hidden (`symbol.rows_without_orphan_stack_flags`,
+            read against the rows BEFORE the layout keys are dropped, which
+            still carry the stack provenance).
+        @note CONTRACT CHANGED (review of H6, 2026-11-20, finding 1): the
+            editor is refreshed BEFORE the project save, so the file gets the
+            record of the drawing of the rows it stores.
         """
         self._set_project_option("functional_symbol", checked)
         rows = [dict(row) for row in self.pinout or () if isinstance(row, dict)]
@@ -3186,16 +4411,27 @@ class MainWindow(QMainWindow):
                 self._save_config_safely()
                 return
         else:
-            prefix = self.SYMBOL_LAYOUT_PREFIX
+            from ..generators.symbol import rows_without_orphan_stack_flags
             drawn = any(row.get("symbol_graphics") for row in rows)
-            self.pinout = [{key: value for key, value in row.items() if not key.startswith(prefix)}
-                           for row in rows]
+            # Only the LAYOUT goes: what each pin is declared to be drawn
+            # like (graphic style, hidden flag, text size) stays on its pin.
+            stripped = [{key: value for key, value in row.items()
+                         if not self._is_symbol_layout_key(key)} for row in rows]
+            # The stack provenance is layout and has just been dropped, the
+            # hidden flag is an attribute and stayed: read the provenance from
+            # the rows as they were, or a stacked pin would stay hidden alone.
+            self.pinout = rows_without_orphan_stack_flags(rows, stripped)
             self._append_log(tx("Simbolo funzionale disattivato: riquadro con i nomi dei pin.")
                              + (" " + tx("I disegni e i fili del simbolo composto sono stati tolti.")
                                 if drawn else ""))
+        # The editor draws the new rows first, so the save below carries the
+        # record of that drawing (`_note_shown_pinout_drawing`, review of H6,
+        # finding 1): saved first, the record named the rows replaced, was
+        # left out of the file, and the drawing of the new rows was noted in
+        # memory only, after the write.
+        self._refresh_symbol_tab(force=True)
         self._save_project_config(force=True)
         self._save_config_safely()
-        self._refresh_symbol_tab(force=True)
 
     def _inventory_pause_enabled(self) -> bool:
         """@brief Tell whether the run stops to review the paid inventory after it.
@@ -3357,6 +4593,21 @@ class MainWindow(QMainWindow):
                     "finestra quando è terminata."), STATUS_WARNING)
             event.ignore()
             return
+        if self._report_running() and not self._background_work_running():
+            # A verification report can be stopped at once and costs nothing,
+            # but the window must not close over it in silence (review of
+            # 2026-11-27, I4/K4): asked, with the stop's real effect.
+            answer = QMessageBox.question(
+                self, self.i18n.text("Rapporto di verifica"),
+                self.i18n.text("Il rapporto di verifica è ancora in preparazione. Interromperlo e chiudere la "
+                               "finestra? Se la scrittura dei file è già iniziata, i file vengono completati."),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+            stop_report = True
+        else:
+            stop_report = False
         if self._background_work_running():
             QMessageBox.information(
                 self, self.i18n.text('Operazione in corso'),
@@ -3367,6 +4618,17 @@ class MainWindow(QMainWindow):
             if not self._can_leave_project():
                 event.ignore()
                 return
+            if stop_report and self._report_running():
+                # Only now that the close is accepted: a refused close keeps the
+                # report going. Asked again after the dialogs: a report that
+                # ended meanwhile was saved, not stopped (review R2-4).
+                worker = getattr(self, "_report_worker", None)
+                if worker is not None:
+                    try:
+                        worker.stop()
+                    except RuntimeError:
+                        pass  # already finished and deleted by Qt
+                self._append_log(tx("Rapporto di verifica interrotto alla chiusura della finestra."))
             self._flush_footprint_checkpoint()
             self._window_closed = True
             # The project is free for other KiCadGen windows again.
@@ -4199,8 +5461,8 @@ class MainWindow(QMainWindow):
         ("Ctrl+O", "Apri progetto", "_open_project"),
         ("F2", "Rinomina progetto", "_rename_project"),
         ("Ctrl+1", "Scheda Progetto", "_shortcut_tab_project"),
-        ("Ctrl+2", "Scheda Anteprima footprint", "_shortcut_tab_preview"),
-        ("Ctrl+3", "Scheda Simbolo elettrico", "_shortcut_tab_symbol"),
+        ("Ctrl+2", "Scheda Simbolo", "_shortcut_tab_symbol"),
+        ("Ctrl+3", "Scheda Footprint", "_shortcut_tab_preview"),
         ("Ctrl+4", "Scheda Modello STEP", "_shortcut_tab_model_3d"),
         ("Ctrl+5", "Scheda KiCad", "_shortcut_tab_kicad"),
         ("Ctrl+6", "Scheda Esportazioni", "_shortcut_tab_exports"),
@@ -4712,12 +5974,12 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         # Navigation tabs use stable translation keys and are refreshed explicitly.
         self.tabs.setProperty("i18n_skip_tabs", True)
-        self.tabs.addTab(project_tab, self.i18n.tr("tab.project.name"))
-        self.tabs.addTab(preview_tab, self.i18n.tr("tab.preview.name"))
-        self.tabs.addTab(symbol_tab, self.i18n.tr("tab.symbol.name"))
-        self.tabs.addTab(model_3d_tab, self.i18n.tr("tab.model3d.name"))
-        self.tabs.addTab(kicad_tab, self.i18n.tr("tab.kicad.name"))
-        self.tabs.addTab(exports_tab, self.i18n.tr("tab.exports.name"))
+        # Added in the order of the TAB_* positions, so the constants and the
+        # visible order cannot diverge.
+        pages = {TAB_PROJECT: project_tab, TAB_PREVIEW: preview_tab, TAB_SYMBOL: symbol_tab,
+                 TAB_MODEL_3D: model_3d_tab, TAB_KICAD: kicad_tab, TAB_EXPORTS: exports_tab}
+        for index in sorted(pages):
+            self.tabs.addTab(pages[index], self.i18n.tr(TAB_TITLE_KEYS[index]))
         # Line icons in the style of the bars, instead of the colour emoji that
         # were in the title (user, 2026-09-24: «stonata con il resto» (out of tune with the rest)).
         for index, asset in enumerate(TAB_ICONS):
@@ -4758,6 +6020,7 @@ class MainWindow(QMainWindow):
         self.analysis_overlay.log_requested.connect(self.ai_log_dialog.exec)
         self.analysis_overlay.abort_requested.connect(self._request_abort)
         self.analysis_overlay.closed.connect(self._on_completed_overlay_closed)
+        self.analysis_overlay.completed_action.connect(self._on_completed_card_action)
         # Status bar: open project. The cost of the analysis appears in the
         # AI modal, next to the work status.
         self.status_project = QLabel()
@@ -4827,16 +6090,13 @@ class MainWindow(QMainWindow):
         self._config["language"] = language
         self._save_config_safely()
         self._refresh_language_texts()
-        self.tabs.setTabText(TAB_PROJECT, self.i18n.tr("tab.project.name"))
-        self.tabs.setTabText(TAB_PREVIEW, self.i18n.tr("tab.preview.name"))
-        self.tabs.setTabText(TAB_SYMBOL, self.i18n.tr("tab.symbol.name"))
         self.symbol_tab.retranslate()
         self._retranslate_symbol_block()
         self._retranslate_footprint_palette()
         self._retranslate_fp_properties()
-        self.tabs.setTabText(TAB_MODEL_3D, self.i18n.tr("tab.model3d.name"))
-        self.tabs.setTabText(TAB_KICAD, self.i18n.tr("tab.kicad.name"))
-        self.tabs.setTabText(TAB_EXPORTS, self.i18n.tr("tab.exports.name"))
+        # Every tab title in the new language, with its draft and stale-file
+        # marks and their tooltips composed again (they are composed texts).
+        self._refresh_tab_titles()
         self.i18n.retranslate_widgets(self)
         # After the generic pass: the open prompt notice is composed text
         # (review V5-5), rewritten whole in the new language.
@@ -4872,6 +6132,13 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(self.i18n.text("Pronto"))
         self.ai_account.refresh()
         self.menu_file.setTitle(self.i18n.tr("app.file"))
+        self.menu_edit.setTitle(self.i18n.text("Modifica"))
+        # The undo/redo entries name the step in the new language too.
+        self._refresh_edit_menu()
+        self.action_parameter_history.setText(self.i18n.text("Storia dei parametri…"))
+        self.action_parameter_history.setToolTip(self.i18n.text(
+            "Le ultime modifiche dei parametri del progetto (passo, interasse, corpo…), con l'ora e il valore "
+            "prima e dopo; ognuna si può ripristinare."))
         self.menu_config.setTitle(self.i18n.tr("app.configuration"))
         self.menu_tools.setTitle(self.i18n.tr("app.tools"))
         self.menu_help.setTitle(self.i18n.tr("app.help"))
@@ -4926,8 +6193,21 @@ class MainWindow(QMainWindow):
         # generic pass (i18n_skip).
         self._refresh_pcb_thickness_row()
         self._refresh_workflow_tooltips()
+        # Envelope line and magenta notice of the 3D tab: composed texts.
+        self._refresh_3d_scene_info()
+        # The measure's label drawn in the 3D scene carries a translated
+        # «stimato» (review 2026-11-21, D4-4): the viewer composes it again,
+        # keeping the points. Here, not in `_refresh_3d_scene_info`, which
+        # every scene change runs: a scene change redraws the measure itself.
+        refresh_label = self._viewer_tool("refresh_measure_label")
+        if refresh_label is not None:
+            refresh_label()
+        # The «IPC-7351» group: level entries and status are composed texts.
+        self._refresh_ipc_panel()
         # The check of the KiCad tab: verdict and rows are composed, not keys.
         self.kicad_check_panel.retranslate()
+        # The STEP currency row's detail is the gate's translated reason.
+        self._sync_step_currency_row()
         self._show_kicad_check_idle()
         # Full-paths toggle of the KiCad tab: state-dependent text, i18n_skip.
         self.file_paths_toggle.setText(
@@ -4937,8 +6217,15 @@ class MainWindow(QMainWindow):
         # A held finished card: its cost lines are composed, not keys.
         self._refresh_held_card_cost()
         self._show_held_card_estimated_pads()
+        self._show_report_card_notes()
         # The install report of step 3 is composed from the last result.
         self._refresh_install_report()
+        # The verification report's line (a saved path, a stop) is composed too.
+        self._refresh_report_status_line()
+        # So is the refusal under «Footprint di riferimento KiCad» (GA-5).
+        self._refresh_library_reference_error()
+        # The fabrication profiles' labels and reasons come from the catalog.
+        self._fill_fab_profile_combo()
         self._draw_preview()
 
     def _retranslate_component_types(self) -> None:
@@ -4979,7 +6266,7 @@ class MainWindow(QMainWindow):
             self.tabs.setTabEnabled(index, enabled)
 
     def _refresh_preview_tabs(self, footprint_available: bool) -> None:
-        """@brief Open «Footprint preview» and «3D model» when there is something to show.
+        """@brief Open the «Footprint» and «Modello STEP» tabs when there is something to show.
 
         @param footprint_available True when the current project folder holds
             its generated footprint.
@@ -5866,17 +7153,22 @@ class MainWindow(QMainWindow):
         self.preview_header_dimensions.setVisible(
             self.combo_mounting.currentData() in {"headers", "headers_square"})
 
-    @staticmethod
-    def _valid_pad_overrides(raw) -> dict:
+    def _valid_pad_overrides(self, raw) -> dict:
         """@brief Keep the well-formed host pad overrides of a saved mapping.
 
-        @param raw {pad number: {"shape", "size"}} as read from a file.
+        @param raw {pad number: {"shape", "size", optional "overrides"}} as
+            read from a file.
         @return Overrides with a known shape ("circle", "rect") and a finite
             size of 0.1-10 mm, keyed by the pad number as text; the others
-            are dropped.
+            are dropped. An entry kept also keeps its valid KiCad local
+            overrides (`pin_header.validated_pad_override_entry`, merged as
+            its "overrides" key); refused local overrides are dropped from
+            the entry and the reason is logged.
         @note One validator for the project file and the footprint recovery
-            file (`_footprint_state_from_json`).
+            file (`_footprint_state_from_json`): what one saves, the other
+            reads back the same.
         """
+        from ..generators.pin_header import validated_pad_override_entry
         overrides = {}
         if not isinstance(raw, dict):
             return overrides
@@ -5888,7 +7180,10 @@ class MainWindow(QMainWindow):
             except (TypeError, ValueError):
                 continue
             if math.isfinite(size) and 0.1 <= size <= 10.0:
-                overrides[str(number)] = {"shape": override["shape"], "size": size}
+                extra, reason = validated_pad_override_entry(override, number)
+                if reason:
+                    self._append_log(reason)
+                overrides[str(number)] = {"shape": override["shape"], "size": size, **extra}
         return overrides
 
     def _restore_mounting_state(self, state) -> None:
@@ -6252,6 +7547,18 @@ class MainWindow(QMainWindow):
             self._refresh_regen_3d_availability()
             self._refresh_kicad_remedies()
             self._refresh_project_status()
+            # Inside the memo: the alignment blocks the gate just read are
+            # reused, not evaluated a second time.
+            self._refresh_tab_titles()
+            # The check on screen says when the STEP is not the current
+            # data's one (defect (a) of 2026-11-20), with the same memo.
+            # The gate above was computed on the outcome WITHOUT the change:
+            # when the row comes or goes it is computed again, as after every
+            # `replace_checks` (review G1 of 2026-11-20, finding 5). The gate
+            # refresh writes commands only and never reaches back here.
+            if self._sync_step_currency_row():
+                self._show_kicad_check_idle()
+                self._refresh_kicad_command_gate()
         finally:
             if outermost:
                 self._output_refresh_memo = None
@@ -6282,6 +7589,10 @@ class MainWindow(QMainWindow):
         try:
             self._refresh_status_bar(bool(self._component_name()))
             overlay = getattr(self, "analysis_overlay", None)
+            if self._report_owns_card():
+                # The verification report makes no model call: its card shows
+                # no AI cost, running or finished (review of 2026-11-27, M3).
+                return
             if overlay is not None and overlay.isVisible() and overlay.is_holding_completed():
                 # A held finished card that shows the analysis cost follows a
                 # late write (a call queued while the file was busy) with its
@@ -6405,7 +7716,7 @@ class MainWindow(QMainWindow):
             self.label_kicad_step.setToolTip(str(step) if step_available else "")
             self.label_kicad_symbol.setText(
                 symbol.name if symbol_available
-                else self.i18n.text("Manca: premi «Applica» nella scheda «Simbolo elettrico»"))
+                else self.i18n.text("Manca: premi «Applica» nella scheda «Simbolo»"))
             self.label_kicad_symbol.setToolTip(
                 str(symbol) if symbol is not None else self.i18n.text(
                     "Imposta il nome del componente per preparare il simbolo."))
@@ -6519,6 +7830,159 @@ class MainWindow(QMainWindow):
         tabs.setTabEnabled(index, complete)
         tabs.setTabToolTip(index, "" if complete else self.i18n.text(
             "Disponibile quando il progetto ha un footprint generato."))
+
+    #: Codes of the alignment blocks that mean «the file on disk is out of
+    #: date with respect to the current parameters», by the tab that shows
+    #: the file. `footprint_invalid` is left out on purpose: it says the
+    #: parameters cannot be generated at all, not that a file is behind.
+    TAB_STALE_CODES = {
+        TAB_PREVIEW: ("footprint_pending_write", "footprint_pads", "footprint_outline"),
+        TAB_SYMBOL: ("symbol_pads", "symbol_text"),
+        TAB_MODEL_3D: ("step_pads", "step_body", "step_unbuildable"),
+    }
+
+    def _tab_stale_reasons(self) -> dict:
+        """@brief Why the file of each tab is out of date now, read from the existing alignment blocks.
+
+        @return {tab position: translated reason} for the footprint, symbol
+            and STEP tabs whose block stands with one of `TAB_STALE_CODES`;
+            {} without a project name or while work is running.
+        @note No staleness is computed here: the blocks are the ones the
+            KiCad gate reads (`_footprint_pending_block`,
+            `_footprint_alignment_block`, `_symbol_alignment_block`,
+            `_step_alignment_block`), each with the remedy its text names.
+            Unlike the gate, which stops at the first block, every tab is
+            asked about its own file.
+        @note While work is running the files may be half written and the
+            gate does not judge them (`_kicad_block_now`: «busy»); neither
+            do the tabs, which are marked again when the work ends.
+        """
+        if not self._component_name() or self._kicad_work_busy():
+            return {}
+        blocks = {
+            TAB_PREVIEW: (self._memo_alignment_block("footprint_pending")
+                          or self._memo_alignment_block("footprint")),
+            TAB_SYMBOL: self._memo_alignment_block("symbol"),
+            TAB_MODEL_3D: self._memo_alignment_block("step"),
+        }
+        return {tab: block[1] for tab, block in blocks.items()
+                if block and block[0] in self.TAB_STALE_CODES[tab]}
+
+    def _tab_draft_reasons(self) -> dict:
+        """@brief Which tabs hold a draft not applied yet, with the sentence that says what to do.
+
+        @return {tab position: translated sentence} for the footprint tab
+            (`has_pending_footprint_edits`) and the symbol tab
+            (`SymbolTab.has_pending_edits`). The STEP tab has no draft.
+        @note The sentence names an action that is ENABLED in that state (the
+            principle of `KICAD_BLOCK_REMEDIES`; review 2026-11-18, finding
+            3). The symbol editor enables «Applica» only for a valid draft
+            (`SymbolTab.can_apply`), «Annulla» for any draft: an invalid one
+            is told to correct the error the tab shows, or to cancel. The
+            footprint's «Applica» is enabled for every pending draft
+            (`_refresh_footprint_undo_buttons`), so it has the one sentence.
+        """
+        reasons = {}
+        if self.has_pending_footprint_edits():
+            reasons[TAB_PREVIEW] = self.i18n.text(
+                "Modifiche al footprint non applicate: non sono ancora nei file del componente. "
+                "Premi «Applica» in questa scheda per salvarle, oppure «Annulla» per scartarle.")
+        symbol_tab = getattr(self, "symbol_tab", None)
+        pending = symbol_tab is not None and symbol_tab.has_pending_edits()
+        can_apply = bool(pending and symbol_tab.can_apply())
+        #: Symbol draft state last shown in the tab title (`_on_symbol_draft_signal`).
+        self._symbol_draft_was_pending = bool(pending)
+        #: Whether the symbol draft could be applied when the tooltip was
+        #: last written (`_on_symbol_apply_state_signal`).
+        self._symbol_apply_was_enabled = can_apply
+        if pending and can_apply:
+            reasons[TAB_SYMBOL] = self.i18n.text(
+                "Modifiche al simbolo non applicate: non sono ancora nei file del componente. "
+                "Premi «Applica» in questa scheda per salvarle, oppure «Annulla» per scartarle.")
+        elif pending:
+            reasons[TAB_SYMBOL] = self.i18n.text(
+                "Modifiche al simbolo non applicate: non sono ancora nei file del componente, e "
+                "così non si possono applicare. Correggi l'errore indicato in questa scheda, "
+                "oppure premi «Annulla» per scartarle.")
+        return reasons
+
+    def _refresh_tab_titles(self, reread_files: bool = True) -> None:
+        """@brief Write every tab title from the current states: name, draft mark, stale-file mark, tooltip.
+
+        @param reread_files True reads the stale-file states again
+            (`_tab_stale_reasons`); False keeps the ones of the last read and
+            only follows the drafts (see the note on the symbol editor).
+        @note The ONE place that writes the tab titles: start-up names, a
+            language change, and every change of a draft or of a file state
+            come here, so a mark is never lost to a retranslation. Callers:
+            `_refresh_output_actions` (the hub of every file and footprint
+            draft change), `_on_language_changed`, `_on_symbol_draft_signal`,
+            `_on_symbol_apply_state_signal`.
+        @note `TAB_DRAFT_MARK` on the footprint and symbol tabs while their
+            draft is pending; `TAB_STALE_MARK` on the footprint, symbol and
+            STEP tabs while their file is out of date. Both are characters
+            in the title, readable without colour, and the tab tooltip says
+            in full what the mark means and what to do. The KiCad tab's own
+            tooltip (`_refresh_kicad_tab`) is not touched.
+        @note The symbol editor reports a draft change from inside its own
+            refresh (`SymbolTab._changed`), also in the middle of an apply:
+            reading the symbol alignment there would render the applied
+            symbol re-entrantly, so that caller passes `reread_files=False`.
+        """
+        tabs = getattr(self, "tabs", None)
+        if tabs is None or tabs.count() < len(TAB_TITLE_KEYS):
+            return
+        if reread_files:
+            #: Stale-file reasons of the last read, by tab position.
+            self._tab_stale_shown = self._tab_stale_reasons()
+        stale = getattr(self, "_tab_stale_shown", {})
+        drafts = self._tab_draft_reasons()
+        for index, key in TAB_TITLE_KEYS.items():
+            title = (self.i18n.tr(key) + (TAB_DRAFT_MARK if index in drafts else "")
+                     + (TAB_STALE_MARK if index in stale else ""))
+            if tabs.tabText(index) != title:
+                tabs.setTabText(index, title)
+            if index in self.TAB_STALE_CODES:
+                # Draft first: applying or discarding it comes before any file remedy.
+                tooltip = "\n\n".join(text for text in (drafts.get(index), stale.get(index)) if text)
+                if tabs.tabToolTip(index) != tooltip:
+                    tabs.setTabToolTip(index, tooltip)
+
+    def _on_symbol_draft_signal(self, pending: bool) -> None:
+        """@brief Follow the symbol draft in the tab title when it starts or stops being pending (Qt slot).
+
+        @param pending Payload of `SymbolTab.draft_pending_changed`: the new
+            «the draft differs from the applied rows» flag.
+        @note The editor emits the signal only when the flag flips, so a drag
+            or a run of edits on a pending draft never comes here. The title
+            is rewritten only when it does not show that state already
+            (`_on_symbol_apply_state_signal` may have written it in the same
+            refresh of the editor).
+        @note Never raises: an exception leaving a slot aborts the application.
+        """
+        try:
+            if bool(pending) != getattr(self, "_symbol_draft_was_pending", False):
+                self._refresh_tab_titles(reread_files=False)
+        except Exception as exc:  # noqa: BLE001 - a title mark is informational, never fatal
+            self._append_log(tx("Titoli delle schede non aggiornati: {exc}", exc=exc))
+
+    def _on_symbol_apply_state_signal(self, _export_enabled: bool) -> None:
+        """@brief Keep the symbol tab's tooltip true when «Applica» goes on or off under a pending draft (Qt slot).
+
+        @param _export_enabled Payload of `SymbolTab.export_enabled_changed`, unused.
+        @note The tooltip names «Applica» only while the editor enables it
+            (`_tab_draft_reasons`). A pending draft can turn invalid, or valid
+            again, without the «pending» flag flipping, and no signal says
+            that alone: this one is emitted by every refresh of the editor
+            (`_changed`), drags included, so the slot costs one comparison of
+            two booleans unless `SymbolTab.can_apply` changed.
+        @note Never raises: an exception leaving a slot aborts the application.
+        """
+        try:
+            if bool(self.symbol_tab.can_apply()) != getattr(self, "_symbol_apply_was_enabled", False):
+                self._refresh_tab_titles(reread_files=False)
+        except Exception as exc:  # noqa: BLE001 - a tooltip is informational, never fatal
+            self._append_log(tx("Titoli delle schede non aggiornati: {exc}", exc=exc))
 
     def _on_name_changed(self, text: str) -> None:
         """@brief The name is the folder: from here on the open project is that folder.
@@ -8936,12 +10400,28 @@ class MainWindow(QMainWindow):
                          photo_overlay_png=report.overlay_png,
                          photo_png=report.photo_png or base.photo_png,
                          notes=f"{notes} {suffix}".strip())
-        self._on_extracted(params)
+        # A base rebuilt from the fields (no extraction in this session)
+        # states nothing about the documents: while it is applied the
+        # document and pad facts of the project are kept
+        # (`_review_extraction_questions`). Scoped to THIS apply, not to the
+        # lasting `_relaunch_base_synthesized` flag, so a later partial
+        # re-read still settles its own questions (defect (b) of 2026-11-20).
+        self._applying_synthesized_relaunch = bool(self._relaunch_base_synthesized)
+        try:
+            self._on_extracted(params)
+        finally:
+            self._applying_synthesized_relaunch = False
 
     #: Italian source of the finished card's line about estimated pads
-    #: (review 2026-11-15, A5), under the footprint step.
+    #: (review 2026-11-15, A5), under the footprint step. Where to check them
+    #: is the card's «Apri il controllo» button, no longer «(scheda KiCad,
+    #: passo 1)» in the text (user, 2026-11-27).
     ESTIMATED_PADS_CARD_TEXT = ("{count} pad con valori stimati, non letti dal disegno: "
-                                "confrontali con il disegno prima dell'uso (scheda KiCad, passo 1).")
+                                "confrontali con il disegno prima dell'uso.")
+    #: The finished card's action that leads to that check (key, label, explanation).
+    ESTIMATED_PADS_CARD_ACTION = ("open_kicad_check", "Apri il controllo del componente",
+                                  "Chiude questa finestra e apre il controllo del componente nella scheda "
+                                  "KiCad (passo 1), dove i pad stimati sono elencati.")
 
     def _hold_completed_overlay(self, message: str, analysis_cost: bool = False,
                                 partial: bool = False, footprint_written: bool = False) -> None:
@@ -9018,7 +10498,13 @@ class MainWindow(QMainWindow):
         step = (getattr(self, "_generation_step_of", None) or {}).get("footprint")
         if step is None:
             return
-        overlay.set_step_result(step, self.i18n.text(self.ESTIMATED_PADS_CARD_TEXT).format(count=count))
+        # A check the user has to make: amber, with the button that leads to
+        # it -- only when the KiCad tab can open: a button that just closed the
+        # card would promise a check it cannot show (review of 2026-11-27, S1).
+        overlay.set_step_result(step, self.i18n.text(self.ESTIMATED_PADS_CARD_TEXT).format(count=count),
+                                warning=True)
+        overlay.set_completed_actions([self.ESTIMATED_PADS_CARD_ACTION] if self.tabs.isTabEnabled(TAB_KICAD)
+                                      else [])
 
     def _analysis_cost_for_card(self):
         """@brief Total and per-model lines of the current analysis, for the finished card.
@@ -9280,6 +10766,11 @@ class MainWindow(QMainWindow):
             afterwards, and in that case nobody is ordered anything.
         """
         if self._abort_pending:
+            return
+        if getattr(self, "_report_on_card", False) and self._report_owns_card() and self._report_running():
+            # The verification report: stopped at once, as by the KiCad tab's
+            # «Interrompi il rapporto» (free; nothing is written unless the writing had already started).
+            self._stop_report_from_card()
             return
         operation = self._abortable_operation()
         if operation is None:
@@ -10256,7 +11747,10 @@ class MainWindow(QMainWindow):
             solid nothing turns black, and generation stays the user's choice.
         """
         had_solid = self._last_mesh_path is not None
-        self._set_photo_components(components)
+        # The uid-bearing copies (excluded AI-only rows included): the saved
+        # choices must name the same identities as the table, and the
+        # caller's list stays untouched.
+        components = self._set_photo_components(components)
         if left_out is not None:
             self._photo_excluded_rows = [deepcopy(c) for c in left_out]
             if self._photo_excluded_rows:
@@ -10342,6 +11836,17 @@ class MainWindow(QMainWindow):
             self._regen_3d_automatic = False
 
     def _invalidate_generated_mesh(self) -> None:
+        """@brief The data a model is built from changed: drop the solid on screen and say so.
+
+        @note The common sink of every parameter change: the listener of the
+            parameter states (`__init__`: every `BoundedValue` field and the
+            colour and populated-pins texts) and each handler that edits
+            sides, PCB thickness, 3D options, photo bodies or an analysis
+            result call it. The same change can put a file on disk behind the
+            parameters, so the coalesced output refresh is asked for here
+            (`_schedule_parameter_refresh`): the tab marks and the KiCad gate
+            follow the edit, not the next tab switch.
+        """
         # Running CAD workers still describe the previous input revision.
         self._model_revision += 1
         self._last_mesh_path = None
@@ -10349,8 +11854,10 @@ class MainWindow(QMainWindow):
         # The solid that was about to be accepted no longer matches the data.
         self._set_accept_models_ready(False)
         self.preview_3d.clear_preview()
+        self._refresh_3d_scene_info()
         self._set_3d_status(
             self.i18n.text("Dati modificati. Modello STEP da rigenerare."), STATUS_INFO)
+        self._schedule_parameter_refresh()
 
     def _cad_result_is_current(self) -> bool:
         worker = self.sender()
@@ -10426,6 +11933,11 @@ class MainWindow(QMainWindow):
             package = {**asdict(self.package_geometry), "name": self._component_name()}
             if applied["package_pins"] is not None:
                 package["pins"] = [asdict(pin) for pin in applied["package_pins"]]
+            if "package_exposed_pads" in applied:
+                # The APPLIED treatments (item 11): `asdict` above read the
+                # draft package's, which may name a pad only the draft has.
+                exposed = applied["package_exposed_pads"]
+                package["exposed_pads"] = None if not exposed else [asdict(item) for item in exposed]
             if applied.get("package_body") is not None:
                 package["body_length_mm"], package["body_width_mm"] = applied["package_body"]
         state = {
@@ -10512,6 +12024,26 @@ class MainWindow(QMainWindow):
             state["contact_function_witness"] = self._contact_function_witness
         if getattr(self, "_kicad_installs", None):
             state["kicad_installs"] = deepcopy(self._kicad_installs)
+        # Only when declared: a project without the key compares with nothing.
+        if getattr(self, "_library_reference", None):
+            state[self.LIBRARY_REFERENCE_KEY] = self._library_reference
+        # Only when another profile than the default is chosen: a project
+        # without the key uses the default (`fab_profiles.PROJECT_KEY`).
+        from ..core import fab_profiles
+        fab_profile = getattr(self, "_fab_profile_name", None)
+        if fab_profile and fab_profile != fab_profiles.DEFAULT_PROFILE_NAME:
+            state[fab_profiles.PROJECT_KEY] = fab_profile
+        elif getattr(self, "_fab_profile_unusable", None) is not None:
+            # A stored profile this version cannot use goes back as it was
+            # read until the user picks another one (review 2026-11-19 round 4, L9).
+            state[fab_profiles.PROJECT_KEY] = deepcopy(self._fab_profile_unusable)
+        # The IPC-7351 density level (item 25), only when another than the
+        # default «B» is chosen, or a stored value this version cannot use.
+        from .ipc_land_dialog import PROJECT_KEY as IPC_LEVEL_KEY
+        if getattr(self, "_ipc_density_level", None):
+            state[IPC_LEVEL_KEY] = self._ipc_density_level
+        elif getattr(self, "_ipc_level_unusable", None) is not None:
+            state[IPC_LEVEL_KEY] = deepcopy(self._ipc_level_unusable)
         if getattr(self, "_document_sides", None):
             state["document_sides"] = deepcopy(self._document_sides)
         if getattr(self, "_step_deferral", None):
@@ -10568,6 +12100,13 @@ class MainWindow(QMainWindow):
             state["step_source_pads"] = [
                 [r[0], r[1], r[2], r[3], r[4], r[5], r[6], list(r[7]), list(r[8])]
                 for r in self._step_source_pads]
+            # The numbering of the STEP on disk's terminals for the
+            # cross-probe (review of the M12 fixes, finding 1): the keys of a
+            # scene not shown yet describe that file already.
+            keys = self.__dict__.get("_step_probe_keys_pending", _NO_MEMO)
+            keys = self._step_probe_keys if keys is _NO_MEMO else keys
+            if keys is not None:
+                state["step_probe_keys"] = [[number, list(identity)] for number, identity in keys]
         return state
 
     #: The program's own folder of each weight-file field (`MODEL_FILE_WIDGETS`).
@@ -10681,6 +12220,22 @@ class MainWindow(QMainWindow):
                 "geometria che KiCad richiede ed era già scritta come rettangolo; caricati come "
                 "rettangoli.", pads=", ".join(legacy_pads)))
         if package_geometry is not None:
+            # An exposed-pad treatment saved before treatments named their
+            # lands applies to the LARGEST lands of its number only (review
+            # 2026-11-21, F6-2, `core.exposed_pad.legacy_land_ordinals`): a
+            # smaller land of the same number that it covered before is a
+            # plain pad now. Said once per load, with where to check it.
+            from ..core.exposed_pad import legacy_lands_left_out
+            for treatment in package_geometry.exposed_pads or ():
+                left_out = legacy_lands_left_out(package_geometry.pins, treatment)
+                if left_out:
+                    self._append_log(tx(
+                        "Pad esposto {number}: il trattamento salvato da una versione precedente non "
+                        "indicava le parti e ora vale solo per le parti più grandi; le parti {lands} "
+                        "restano pad normali. Controlla la scelta con clic destro sul pad, «Pad esposto…».",
+                        number=treatment.number,
+                        lands=", ".join(str(ordinal + 1) for ordinal in left_out)))
+        if package_geometry is not None:
             # The folder is the project's identity, including after a rename.
             package_geometry.name = self._component_name()
         # «Solo nome principale» is an app preference, re-applied on every
@@ -10783,6 +12338,9 @@ class MainWindow(QMainWindow):
                                 count=converted))
         self.pinout = [dict(entry) for entry in _project_list(state, "pinout", skipped)
                        if isinstance(entry, dict)]
+        # The pads the stored pinout was last drawn for (review of H5,
+        # finding 1): trusted only when its digest names these very rows.
+        self._pinout_drawn_pads = self._saved_pinout_drawing(state.get(self.PINOUT_DRAWING_KEY))
         # Provenance of the names (item 2). A project saved before the record
         # has none: its names cannot be told apart and count as an analysis's.
         saved_answers = state.get("geometry_doubt_answers")
@@ -10816,6 +12374,20 @@ class MainWindow(QMainWindow):
         self._contact_function_witness = self._valid_contact_witness(
             state.get("contact_function_witness"))
         self._kicad_installs = self._valid_kicad_installs(state.get("kicad_installs"))
+        # The declared library reference (item 24): a malformed one (hand-
+        # edited file) is dropped with a log line, never an error at opening.
+        saved_reference = state.get(self.LIBRARY_REFERENCE_KEY)
+        self._library_reference = self._valid_library_reference(saved_reference)
+        if saved_reference is not None and self._library_reference is None:
+            self._append_log(tx("Footprint di riferimento KiCad salvato non valido ({value}): ignorato.",
+                                value=repr(saved_reference)))
+        self._show_library_reference()
+        # The fabrication profile (item 23): unknown or not selectable ->
+        # the default, said in the log.
+        self._load_fab_profile(state)
+        self._load_ipc_density_level(state)
+        # The last report's line belonged to the project shown before.
+        self._set_report_status(None)
         saved_deferral = state.get("step_deferral")
         # Every key checked for its type (review 2026-11-16, R1-5): a hand-
         # edited or damaged file with «fields»: 5 raised TypeError here, at
@@ -10957,6 +12529,12 @@ class MainWindow(QMainWindow):
         self._symbol_save_skip = None
         # Which pads the STEP on disk was built over (H1); absent = unknown.
         self._step_source_pads = _valid_pad_records(state.get("step_source_pads"))
+        # Saved with those records (review of the M12 fixes, finding 1); they
+        # describe the same STEP, so without the records they mean nothing.
+        self._step_probe_keys = (_valid_probe_keys(state.get("step_probe_keys"))
+                                 if self._step_source_pads is not None else None)
+        self.__dict__.pop("_step_probe_keys_pending", None)
+        self.__dict__.pop("_step_probe_pending_mesh", None)
         saved_body = state.get("step_source_body")
         self._step_source_body = deepcopy(saved_body) if isinstance(saved_body, dict) else None
         self._step_source_file = _valid_step_file_identity(state.get("step_source_file"))
@@ -11034,10 +12612,35 @@ class MainWindow(QMainWindow):
         # The install report of step 3 belongs to the closing project (P3).
         self._last_install_report = None
         self._refresh_install_report()
+        # A verification report or a library search of the closing project
+        # is stopped and its late outcome ignored (review 2026-11-19, L8):
+        # it would land in the next project's status line and dialogs.
+        self._abandon_project_workers()
+        # A finished card still waiting for «Chiudi» (a generation, a report)
+        # describes the closing project: left over the next one, its «Apri il
+        # controllo» opened the NEXT project's check and a language change
+        # put the old estimated pads back on it (review of 2026-11-27, I1).
+        # Taken away without «Chiudi»'s follow-ups, which belong to the
+        # closing project too.
+        overlay = getattr(self, "analysis_overlay", None)
+        if overlay is not None and overlay.is_holding_completed():
+            self._held_card_estimated_pads = 0
+            self._held_card_shows_cost = False
+            overlay.set_completed_actions(())
+            overlay.stop()
+        # The pads the symbol editor's rows were numbered for describe THIS
+        # project's pads: reopening the same project keeps them (a pending
+        # draft follows its renumbered pads, M3), another project forgets
+        # them -- a structural match between two projects' pads is a
+        # coincidence, never a renumbering.
+        if self._project_dir_or_none() != self._library_root() / name:
+            self._symbol_tab_pads = None
         self._fp_clipboard.clear()
         symbol_tab = getattr(self, "symbol_tab", None)
         if symbol_tab is not None and hasattr(symbol_tab, "clear_clipboard"):
             symbol_tab.clear_clipboard()
+        # A cross-probe (item 17) names the closing project's pins and pads.
+        self._clear_cross_probe()
         # The 3D image of «Apri in KiCad» shows the closing project's part:
         # closed, and a render still running is made stale (review 2026-11-13).
         render_window = getattr(self, "_render_window", None)
@@ -11057,11 +12660,17 @@ class MainWindow(QMainWindow):
         try:
             self._reset_project_runtime_state()
             self.field_name.setText(name)
+            # Before the first scene of this project: hidden and translucent
+            # parts belong to the model of the project just closed.
+            self._claim_3d_scene_owner()
             self._apply_project_state(state)
             self._restore_saved_mesh()
             self._restore_saved_photo()
         finally:
             self._restoring_project = False
+            # The parameter history (item 20) lists what changes in THIS
+            # project from here on, not how it was read in.
+            self._rebase_parameter_history()
         self._announce_pending_step_regen()
         self._take_project_lock()
         # The component type selection and the prompt are restored by separate
@@ -11177,6 +12786,22 @@ class MainWindow(QMainWindow):
             again from its fields.
         """
         self._extraction_started_stamp = None
+        # The placements an undo could take back belong to the closed
+        # project's applies (review of H3, finding 7); the footprint undo
+        # history goes with the package too (`_sync_footprint_draft_package`).
+        self._symbol_placement_history = []
+        self._dropped_pin_rows = {}
+        # How far the editor's drawing is evidence concerned the closed
+        # project's last analysis or undo (review of 2026-11-21, GB5): kept,
+        # it reached the next project's first symbol load (a load that did
+        # not draw, a held-back draft or unreadable pads, does not consume
+        # it), which then read its drawing by copper only, or not at all.
+        self._symbol_drawing_reset = None
+        # Names typed in «Pinout» for pads only the closed project's footprint
+        # draft had (review of 2026-11-21, GB2) are that project's, as are the
+        # names typed in a table whose pads changed while it was open (R1-F9).
+        self._draft_pin_rows_pending = {}
+        self._pinout_rows_interrupted = {}
         # The analysis time belongs to the closed project (review 2026-11-14, 2).
         self._analysis_work_seconds = None
         self._analysis_time_partial = False
@@ -11184,6 +12809,11 @@ class MainWindow(QMainWindow):
         # The «Controlli» list of the closed project must not survive a
         # redraw that fails before reaching it.
         self._fp_checks_pending = None
+        # The footprint the cross-probe and the pin/pad table read is the
+        # closed project's (review R1, M2): forgotten, so the next reader
+        # draws the open project's (`_probe_footprint_drawn`).
+        self._fp_probe_footprint = None
+        self._fp_probe_drawn_for = None
         # The next project's first findings are a new passage: «Controlli» opens.
         self._fp_checks_had_findings = False
         timer = getattr(self, "_fp_checks_timer", None)
@@ -11449,7 +13079,7 @@ class MainWindow(QMainWindow):
             return False
         from .project_state import write_project_config
         try:
-            write_project_config(folder, json.loads(text))
+            write_project_config(folder, self._project_file_state(text))
         except (OSError, TypeError, ValueError) as exc:
             self._append_log(tx("Impostazioni del progetto non salvate: {exc}", exc=exc))
             return False
@@ -11490,7 +13120,7 @@ class MainWindow(QMainWindow):
             text = self.i18n.text("Il simbolo e il footprint contengono modifiche non applicate.")
             question = self.i18n.text("Applicarle tutte, scartarle tutte oppure restare?")
         else:
-            title = self.i18n.text("Simbolo elettrico")
+            title = self.i18n.text("Simbolo")
             text = self.i18n.text("Il simbolo contiene modifiche non applicate.")
             question = self.i18n.text("Applicarle, scartarle oppure restare sul simbolo?")
         box = QMessageBox(self)
@@ -11773,7 +13403,7 @@ class MainWindow(QMainWindow):
             return
         from .project_state import write_project_config
         try:
-            write_project_config(folder, json.loads(text))
+            write_project_config(folder, self._project_file_state(text))
             self._last_saved_project_state = text
         except (OSError, TypeError, ValueError) as exc:
             self._append_log(tx("Impostazioni del progetto non salvate: {exc}", exc=exc))
@@ -11800,7 +13430,7 @@ class MainWindow(QMainWindow):
             return False
         from .project_state import write_project_config
         try:
-            write_project_config(folder, json.loads(text))
+            write_project_config(folder, self._project_file_state(text))
         except (OSError, TypeError, ValueError) as exc:
             self._append_log(tx("Impostazioni del progetto non salvate: {exc}", exc=exc))
             return False
@@ -11833,6 +13463,46 @@ class MainWindow(QMainWindow):
             wrong place.
         """
         if not (self._background_work_running() or self._automatic_generation_active):
+            return False
+        QMessageBox.information(
+            self, self.i18n.text("Progetto"),
+            self.i18n.text("Aspetta la fine del lavoro in corso prima di cambiare progetto."))
+        return True
+
+    def _project_folder_workers_running(self) -> bool:
+        """@brief True while a worker bound to the project FOLDER runs: the verification report or a library search.
+
+        @note Review of 2026-11-21, GA-1. Opening another project abandons
+            them (`_abandon_project_workers`, their outcomes are dropped by
+            their folder token), but a RENAME moves the folder under them:
+            the report wrote into the old path and failed, its outcome was
+            dropped and the line «Rapporto di verifica in preparazione…»
+            stayed. A rename waits for them instead (`_project_rename_blocked`):
+            the report can be stopped with «Interrompi il rapporto», a search
+            ends by itself in a few seconds.
+        @note Re-review of 2026-11-21, R1-F8: the component check of step 1
+            (`kicad_check_panel`) copies and reads the project's files with
+            kicad-cli as well; a rename under it made it judge a folder that
+            no longer exists. It counts as a folder-bound worker too (it ends
+            by itself, or with its own «Interrompi»).
+        """
+        if self._report_running() or getattr(self, "_suggestions_worker", None) is not None:
+            return True
+        panel = getattr(self, "kicad_check_panel", None)
+        try:
+            return bool(panel is not None and panel.is_running())
+        except RuntimeError:
+            return False  # the panel's C++ object is gone (window closing)
+
+    def _project_rename_blocked(self) -> bool:
+        """@brief True, with the usual warning, when a running job prevents renaming the project.
+
+        @return `_project_change_blocked`, or True (same message) while a
+            folder-bound worker runs (`_project_folder_workers_running`).
+        """
+        if self._project_change_blocked():
+            return True
+        if not self._project_folder_workers_running():
             return False
         QMessageBox.information(
             self, self.i18n.text("Progetto"),
@@ -12049,7 +13719,7 @@ class MainWindow(QMainWindow):
             project changes name; the name an analysis proposes is logged,
             never applied by itself.
         """
-        if self._project_change_blocked():
+        if self._project_rename_blocked():
             return
         current = self._component_name()
         if not current:
@@ -12070,8 +13740,16 @@ class MainWindow(QMainWindow):
         @return The project name afterwards (the old one when nothing changed).
         @note The name is checked again here (`name_problem`): the name of
             another project would merge two projects (audit 25/09).
+        @note Refused while the verification report or a library search
+            runs (`_project_folder_workers_running`, review of 2026-11-21,
+            GA-1): they read and write the folder that would move.
         """
         current = self._component_name()
+        if self._project_folder_workers_running():
+            self._append_log(tx("Rinomina non applicata: {problem}", problem=self.i18n.text(
+                "Aspetta la fine del lavoro in corso prima di cambiare progetto.")))
+            self._project_rename_blocked()
+            return current
         from .project_dialogs import name_problem
         problem = name_problem(self._library_root(), new_name, current)
         if problem:
@@ -12092,6 +13770,9 @@ class MainWindow(QMainWindow):
             new_folder = self._project_dir_or_none()
             if new_folder is not None:
                 self._rebind_project_lock(old_folder, new_folder)
+            # The viewer's owner token is the folder: it follows the rename,
+            # so a later project created under the old name is another owner.
+            self._claim_3d_scene_owner()
             # Only now the diary resolves under the new name: a line written
             # before this point would recreate the old folder (A2 above).
             self._remove_stale_previews(self._project_dir(), current)
@@ -12102,15 +13783,50 @@ class MainWindow(QMainWindow):
             self._rebind_symbol_after_rename()
             self._last_mesh_path = None
             self._restore_saved_mesh()
-            self._append_log(tx("Progetto rinominato: {old_name} diventa {new_name}.",
-                                old_name=current, new_name=applied))
+            # ONE line says the rename, with the moved documents when there
+            # are any (review of D4, 2026-11-22: two near-identical lines).
+            # Both callers act on the user's request («Rinomina progetto…»
+            # and the confirmed «Correggi»): never called automatic.
             if moved_documents:
-                self._on_ai_progress(tx(
-                    "Rinomina automatica: il progetto {old_name} diventa {new_name}; "
+                self._append_log(tx(
+                    "Progetto rinominato: {old_name} diventa {new_name}; "
                     "{n_files} documenti spostati nella nuova cartella.",
                     old_name=current, new_name=applied, n_files=moved_documents))
+            else:
+                self._append_log(tx("Progetto rinominato: {old_name} diventa {new_name}.",
+                                    old_name=current, new_name=applied))
+            # The moved STEP could not be given the new name inside: said
+            # with the reason and the command that rewrites it.
+            step_warnings, self._rename_step_warnings = \
+                list(getattr(self, "_rename_step_warnings", None) or ()), []
+            keeps_old_name = bool(getattr(self, "_rename_step_keeps_old_name", False))
+            self._rename_step_keeps_old_name = False
+            for reason in step_warnings:
+                self._append_log(str(reason))
+            # Only when the file really may still say the old name: a STEP
+            # relabelled with a neutral root name (`root_neutral`) carries
+            # names derived from the NEW one, and regenerating would write
+            # the same; its own warning already says what happened.
+            if keeps_old_name:
+                if self._regen_3d_command_enabled():
+                    self._append_log(tx(
+                        "Il modello STEP rinominato può riportare ancora il nome {old_name} al suo "
+                        "interno: usa «Rigenera modello STEP con queste annotazioni» nella scheda "
+                        "«Modello STEP» per riscriverlo con il nome {new_name}.",
+                        old_name=current, new_name=applied))
+                else:
+                    # The command is off (no documented body dimensions, or
+                    # a generation running): naming it would send the user
+                    # to a disabled button; its tooltip gives the reason.
+                    self._append_log(tx(
+                        "Il modello STEP rinominato può riportare ancora il nome {old_name} al suo "
+                        "interno: prenderà il nome {new_name} quando il modello STEP sarà generato "
+                        "di nuovo.", old_name=current, new_name=applied))
             if self.tabs.currentIndex() == TAB_MODEL_3D:
                 self._enter_3d_tab()
+            # The relabelled STEP's identity record (GA-2) and the new name
+            # reach the project file now, not at the next periodic save.
+            self._save_project_config()
         return applied
 
     def _rebind_symbol_after_rename(self) -> None:
@@ -12221,6 +13937,23 @@ class MainWindow(QMainWindow):
         # The symbol is rolled back like the footprint: bytes, then name.
         original_symbol: bytes | None = None
         symbol_path: Path | None = None
+        # The STEP is relabelled inside (`label_step_file`) and rolled back
+        # the same way; its warnings are logged by the caller (see the end).
+        original_step: bytes | None = None
+        step_path: Path | None = None
+        step_warnings: list[str] = []
+        self._rename_step_warnings = []
+        # Whether the moved STEP may still carry the OLD name inside: it was
+        # not relabelled (unreadable, or `label_step_file` left it as it
+        # was). False when it was relabelled, also with the neutral root
+        # name (`root_neutral`), which derives from the NEW name.
+        step_keeps_old_name = False
+        self._rename_step_keeps_old_name = False
+        # The identity record (`_step_source_file`) of the relabelled STEP,
+        # set only when the record vouched for the file BEFORE the relabel
+        # (review of 2026-11-21, GA-2); adopted once the rename succeeded, so
+        # a rollback, which puts the old bytes back, needs nothing undone.
+        relabelled_identity: dict | None = None
         staged_project_link_rejected = False
 
         def write_bytes_atomically(path: Path, payload: bytes) -> None:
@@ -12240,6 +13973,28 @@ class MainWindow(QMainWindow):
                 except OSError:
                     pass
                 raise
+
+        from ..fsutil import retry_transient
+
+        def move_path(source: Path, target: Path) -> None:
+            """Rename one path, retrying while Windows refuses it for an instant.
+
+            Every move of the rename and of its rollback goes through here.
+            A file just written inside the project (the relabelled STEP, the
+            rewritten footprint and symbol) is opened at once by an antivirus
+            scanner or the search indexer; while that process holds it,
+            Windows refuses to rename the file AND every folder above it
+            (PermissionError, WinError 5). Diagnosed 2026-11-19 on the
+            intermittent rename tests: the final stage -> project move failed
+            with no handle of this process open in the project, and the very
+            same move succeeded a moment later without this process doing
+            anything. One rename either happens or changes nothing, so the
+            application's one bounded retry policy applies
+            (`fsutil.retry_transient`, under a second in total); a refusal
+            that lasts longer (KiCad holding a file) still fails and rolls
+            the rename back.
+            """
+            retry_transient(lambda: source.rename(target))
 
         def move_case_safe(source: Path, target: Path) -> None:
             """Move one path, using an intermediate name for case-only changes."""
@@ -12265,14 +14020,14 @@ class MainWindow(QMainWindow):
                                              new_name=target))
             if source.name.casefold() == target.name.casefold():
                 intermediate = source.with_name(f".{source.name}-rinomina-{uuid.uuid4().hex[:8]}")
-                source.rename(intermediate)
+                move_path(source, intermediate)
                 try:
-                    intermediate.rename(target)
+                    move_path(intermediate, target)
                 except OSError:
-                    intermediate.rename(source)
+                    move_path(intermediate, source)
                     raise
             else:
-                source.rename(target)
+                move_path(source, target)
             moves.append((source, target))
 
         def reject_staged_links() -> None:
@@ -12301,7 +14056,7 @@ class MainWindow(QMainWindow):
 
         try:
             self._close_log_handle()
-            old_project.rename(stage)
+            move_path(old_project, stage)
             moves.append((old_project, stage))
 
             # The initial lstat checks prevent ordinary link traversal. Check
@@ -12384,6 +14139,43 @@ class MainWindow(QMainWindow):
                 for suffix in (".step", ".stp", ".wrl", ".preview.json", ".FCStd"):
                     move_case_safe(new_shapes / f"{old_name}{suffix}",
                                    new_shapes / f"{new_name}{suffix}")
+                    if suffix != ".step":
+                        continue
+                    # The STEP names its component inside (root product and
+                    # header): a moved file would keep saying the old name.
+                    # Relabelled right after its own move, so every later
+                    # failure finds the bytes to put back.
+                    renamed_step = new_shapes / f"{new_name}{suffix}"
+                    if not renamed_step.is_file():
+                        continue
+                    try:
+                        step_bytes = renamed_step.read_bytes()
+                    except OSError as exc:
+                        # Without the original bytes there is no rollback:
+                        # the file is left as moved, and said so.
+                        step_warnings.append(str(exc))
+                        step_keeps_old_name = True
+                        continue
+                    from ..cad3d.step_generator import label_step_file
+                    import hashlib
+                    recorded = getattr(self, "_step_source_file", None)
+                    vouched = recorded is not None and recorded == {
+                        "size": len(step_bytes), "sha256": hashlib.sha256(step_bytes).hexdigest()}
+                    outcome = label_step_file(renamed_step)
+                    step_warnings.extend(outcome.warnings)
+                    # A warning without `root_neutral` means nothing was
+                    # changed (`StepLabelOutcome`): the old name stays inside.
+                    if outcome.warnings and not outcome.root_neutral:
+                        step_keeps_old_name = True
+                    if outcome.changed:
+                        original_step, step_path = step_bytes, renamed_step
+                        if vouched:
+                            # The relabel changed only the names inside
+                            # (root product and header): the same model,
+                            # whose records still hold. Without this the
+                            # gate and the cross-probe read the relabelled
+                            # file as another STEP (`_step_file_matches_record`).
+                            relabelled_identity = _step_file_identity(renamed_step)
             if os.path.lexists(new_project):
                 if linked_or_reparse(new_project):
                     raise FileExistsError(tx(
@@ -12395,40 +14187,117 @@ class MainWindow(QMainWindow):
                     same_directory = False
                 if not same_directory:
                     raise FileExistsError(f"Destination project appeared during rename: {new_project}")
-            stage.rename(new_project)
+            # The move most exposed to a scanner: it follows the rewrites of
+            # footprint, symbol and STEP inside the stage (`move_path`).
+            move_path(stage, new_project)
         except (OSError, UnicodeError) as exc:
-            # Restore the footprint before reversing its filename and folders.
-            if original_footprint is not None and footprint_path is not None:
+            # Nothing is logged until every move is reversed: a persisted log
+            # line resolves the diary under the OLD name and would recreate
+            # `<root>/<old_name>/` before the staged folder is renamed back
+            # onto it, stranding the whole project in the hidden stage folder
+            # (the same rule as after a successful rename, see the end). The
+            # paths that could not be restored are collected and followed
+            # through the later reversals, so each line names where the file
+            # really is once the rollback is over. Each entry is [path,
+            # sentence]: the sentence says WHAT went wrong at that path (a
+            # move not reversed, or content that still names the new name).
+            stranded: list[list] = []
+
+            def kept_in(path: Path) -> str:
+                """The line of a path whose move could not be reversed."""
+                return tx("ATTENZIONE: ripristino rinomina incompleto; file conservati in {path}.",
+                          path=path)
+
+            def follow(old: Path, new: Path) -> None:
+                """Re-point the collected paths at or under `old` to `new` after a reversal."""
+                for entry in stranded:
+                    try:
+                        relative = entry[0].relative_to(old)
+                    except ValueError:
+                        continue
+                    entry[0] = new / relative
+
+            def restore_content(path: Path | None, original: bytes | None, sentence) -> None:
+                """Put back the bytes one file had before it was rewritten with the new name.
+
+                @param path Where the rewritten file is now (None: never rewritten).
+                @param original Its bytes before the rename (None: never read).
+                @param sentence Callable(path) -> the line that says this file is
+                    back under the old file name (when its move is reversed) but
+                    still names the new name INSIDE, with the command that
+                    rewrites it. A failure is collected, never silenced: the
+                    file name alone would look restored.
+                """
+                if original is None or path is None:
+                    return
                 try:
-                    write_bytes_atomically(footprint_path, original_footprint)
+                    write_bytes_atomically(path, original)
                 except OSError:
-                    pass
-            # Same for the symbol (item 9).
-            if original_symbol is not None and symbol_path is not None:
-                try:
-                    write_bytes_atomically(symbol_path, original_symbol)
-                except OSError:
-                    pass
+                    stranded.append([path, sentence])
+
+            def step_content_line(path: Path) -> str:
+                """The line of a STEP whose relabelling could not be undone.
+
+                Names «Rigenera modello STEP con queste annotazioni» only
+                while that command is enabled (the rule of the successful
+                rename's own STEP warning): otherwise the line says when the
+                file takes the old name back instead of sending the user to a
+                disabled button.
+                """
+                if self._regen_3d_command_enabled():
+                    return tx(
+                        "ATTENZIONE: ripristino rinomina incompleto; il modello STEP {path} riporta "
+                        "ancora il nome {new_name} al suo interno: usa «Rigenera modello STEP con "
+                        "queste annotazioni» nella scheda «Modello STEP» per riscriverlo con il nome "
+                        "{old_name}.", path=path, new_name=new_name, old_name=old_name)
+                return tx(
+                    "ATTENZIONE: ripristino rinomina incompleto; il modello STEP {path} riporta "
+                    "ancora il nome {new_name} al suo interno: riprenderà il nome {old_name} quando "
+                    "il modello STEP sarà generato di nuovo.",
+                    path=path, new_name=new_name, old_name=old_name)
+
+            # Every rewritten file gets its bytes back BEFORE its file name and
+            # folders are reversed: footprint, symbol (item 9) and the
+            # relabelled STEP, with one sentence each about its content.
+            # «Applica ai file» stays enabled in every state
+            # (`_refresh_metadata_apply_state`) and rewrites the footprint and
+            # re-exports the symbol under the current (old) name.
+            restore_content(footprint_path, original_footprint, lambda path: tx(
+                "ATTENZIONE: ripristino rinomina incompleto; il footprint {path} riporta ancora il "
+                "nome {new_name} al suo interno: premi «Applica ai file» per riscriverlo con il "
+                "nome {old_name}.", path=path, new_name=new_name, old_name=old_name))
+            restore_content(symbol_path, original_symbol, lambda path: tx(
+                "ATTENZIONE: ripristino rinomina incompleto; il simbolo {path} riporta ancora il "
+                "nome {new_name} al suo interno: premi «Applica ai file» per riscriverlo con il "
+                "nome {old_name}.", path=path, new_name=new_name, old_name=old_name))
+            restore_content(step_path, original_step, step_content_line)
             for source, target in reversed(moves):
                 current = target
                 if current == new_project and not current.exists():
                     current = stage
                 if current.exists():
                     try:
-                        current.rename(source)
+                        # The reversal meets the same scanner as the move did.
+                        move_path(current, source)
                     except OSError:
-                        self._append_log(tx("ATTENZIONE: ripristino rinomina incompleto; file conservati in {path}.",
-                                            path=current),
-                                         persist=not staged_project_link_rejected)
+                        stranded.append([current, kept_in])
+                    else:
+                        follow(current, source)
+            # Persisted only into a project folder that is back in place: with
+            # the staged folder still there, a diary line would create a
+            # second, diary-only folder under the old name.
+            persist = not staged_project_link_rejected and not os.path.lexists(stage)
+            for path, sentence in stranded:
+                self._append_log(sentence(path), persist=persist)
             self._append_log(tx("Rinomina annullata: {old_name} non rinominabile ({exc}).",
                                 old_name=old_name, exc=exc),
-                             persist=not staged_project_link_rejected)
+                             persist=persist)
             if isinstance(exc, PermissionError):
                 # A file held open: most often the preview in KiCad's editors.
                 self._append_log(self.i18n.text(
                     "Un file del progetto è aperto in un altro programma: chiudi KiCad (anche "
                     "l'anteprima di «Apri in KiCad») e riprova."),
-                    persist=not staged_project_link_rejected)
+                    persist=persist)
             return old_name
 
         if self._project_config_refused is not None and self._project_config_refused == old_project:
@@ -12437,7 +14306,13 @@ class MainWindow(QMainWindow):
         # name field carries the new name: anything logged between the move
         # and that update resolves `_log_file()` under the OLD name and
         # recreates the old folder with only the diary inside (review
-        # 2026-10-27, A2).
+        # 2026-10-27, A2). For the same reason the warnings of the STEP
+        # relabelling are handed to the caller instead of being logged here.
+        self._rename_step_warnings = step_warnings
+        self._rename_step_keeps_old_name = step_keeps_old_name
+        if relabelled_identity is not None:
+            # Saved with the project by the save that follows the rename.
+            self._step_source_file = relabelled_identity
         return new_name
 
     def _remove_stale_previews(self, project: Path, old_name: str) -> None:
@@ -12535,13 +14410,26 @@ class MainWindow(QMainWindow):
             it for its whole apply -- also the height-only path, which never
             reaches `_on_extracted` -- and `_on_extracted`, called inside it,
             leaves the postponed `finished` to the outermost holder.
+        @note Every parameter that changes inside it is listed in «Storia dei
+            parametri» with the source «Analisi» (user decision of
+            2026-11-19, table 9: every value listed, with its source), through
+            `ParameterHistory.attributed`: the one place every analysis apply
+            -- full analysis or partial re-read -- passes, so no field setter
+            has to know who called it. Outside it a change is the user's (a
+            typed value, a dialog, a question asked later from the KiCad tab
+            or «Rigenera modello STEP»). Declared simplification: a value
+            settled by the user's answer to a question asked WHILE the
+            analysis is applied is listed as the analysis's, the reading it
+            chose among.
         """
         if self._applying_extraction:
             yield
             return
+        from .edit_history import SOURCE_ANALYSIS
         self._applying_extraction = True
         try:
-            yield
+            with self._parameter_history_store().attributed(SOURCE_ANALYSIS):
+                yield
         finally:
             self._applying_extraction = False
             if self._extract_finish_pending:
@@ -12613,11 +14501,19 @@ class MainWindow(QMainWindow):
 
         @param geometry The package geometry as the analysis returned it
             (before any swap the user chose).
-        @return A short hash of every field but the name: the same analysis
-            replayed (cache) gives the same key, any changed value another.
+        @return A short hash of every ANALYSED field but the name: the same
+            analysis replayed (cache) gives the same key, any changed value
+            another.
+        @note The local overrides are left out
+            (`package_geometry.analysed_geometry_mapping`): they are the
+            user's declarations, not analysed data, and for a geometry
+            without them the mapping is the `asdict` of the program before
+            they existed -- the key of every existing project's saved answers
+            is unchanged, so no doubt is asked again.
         """
         import hashlib
-        data = asdict(geometry)
+        from ..core.package_geometry import analysed_geometry_mapping
+        data = analysed_geometry_mapping(geometry)
         data.pop("name", None)
         text = json.dumps(data, sort_keys=True, default=str)
         return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
@@ -12936,7 +14832,22 @@ class MainWindow(QMainWindow):
         @note The queue holds one question per key
             (`_valid_extraction_questions`, V2-3): the same key listed twice
             is asked once, also after «Torna indietro» (back) on it.
+        @note Defect (b) of 2026-11-20: an inventory relaunch with no
+            extraction in this session applies a base rebuilt from the fields
+            (`_relaunch_base_params`), which carries no questions, no answers,
+            no `pin_numbers_printed` and no convention pinout. Settled as an
+            analysis, it reset the project's own facts read from its file
+            (`_pin_numbers_printed` False became None, the convention rows
+            were emptied, the side-numbering key, the «keep blocked» choice,
+            the contact witness and the open questions were dropped), so the
+            component check compared the documents in another frame although
+            footprint and symbol had not changed. While such a base is applied
+            (`_applying_synthesized_relaunch`, set by `_on_reconciled`) nothing
+            here changes: the base is no reading, as for the sides
+            (`_apply_extracted_castellated_body`) and the unread pads.
         """
+        if getattr(self, "_applying_synthesized_relaunch", False):
+            return params, False
         questions = self._valid_extraction_questions(getattr(params, "questions", None))
         self._extraction_questions = []
         # A partial re-read outside the pad scope (the body height) carries
@@ -13729,6 +15640,10 @@ class MainWindow(QMainWindow):
         self._last_extracted = updated
         if package is not None:
             self.package_geometry = package
+            # The answer re-derives the analysis's pads: as after a new
+            # analysis, the drawing is evidence by copper only (review of H3,
+            # finding 1).
+            self._symbol_drawing_reset = "copper"
         if question.get("field") in self.SIDE_NUMBERING_FIELDS:
             self._apply_answered_side_numbering(updated)
         elif question.get("field") in ("row_spacing", "contact_style"):
@@ -13749,6 +15664,9 @@ class MainWindow(QMainWindow):
         label = next((o["label"] for o in question["options"] if o["value"] == answer), str(answer))
         self._append_log(tx("Risposta dell'utente: {text} -> {label}",
                             text=question["text"], label=label))
+        # The answer may have re-derived the pads: the places the pins keep go
+        # into the same project save (review of H4, finding 2).
+        self._persist_shown_symbol_placement()
         self._save_project_config()
         if left_open:
             # A question the answer opened stays open (H1): it blocks the
@@ -14656,6 +16574,13 @@ class MainWindow(QMainWindow):
             (`_keep_symbol_layout`); otherwise every pin goes back to the
             automatic layout and the log says so -- mixing kept positions with
             automatic ones put two pins on the same spot.
+        @note On EVERY path (no conflict, «keep», «replace») a pin that is
+            still there keeps its declared attributes (graphic style, hidden
+            flag, text size, supply rail: `SYMBOL_PIN_ATTRIBUTE_KEYS`) and a
+            pin that is gone takes them with it
+            (`_carry_declared_pin_attributes`); a pin hidden only because it
+            was stacked is shown again when its stack does not survive
+            (`symbol.rows_without_orphan_stack_flags`).
         """
         if candidate is None:
             return
@@ -14684,16 +16609,19 @@ class MainWindow(QMainWindow):
         conflicts = {pin: name for pin, name in live.items() if proposed.get(pin, "") != name}
         for pin in vanished:
             self._user_pin_names.pop(pin, None)
+        # The rows before the analysis, WITH their layout keys: every path
+        # below reads the declared per-pin attributes and the stack
+        # provenance from them (`_carry_declared_pin_attributes`).
+        previous = [dict(row) for row in self.pinout or () if isinstance(row, dict)]
         if not conflicts:
-            self.pinout = candidate
+            self.pinout = self._carry_declared_pin_attributes(candidate, previous, pads)
             if vanished:
                 self._append_log(tx("Nomi scritti a mano di pin che il nuovo footprint non ha più, "
                                     "tolti: {pins}.", pins=", ".join(vanished)))
             return
-        previous = [dict(row) for row in self.pinout or () if isinstance(row, dict)]
         choice = self._ask_user_pin_names(conflicts, proposed, vanished)
         if choice == self.USER_PIN_NAMES_REPLACE:
-            self.pinout = candidate
+            self.pinout = self._carry_declared_pin_attributes(candidate, previous, pads)
             self._user_pin_names = {}
             self._append_log(tx("Nomi dei pin scritti a mano sostituiti dalla nuova analisi: "
                                 "{count}.", count=len(conflicts)))
@@ -14709,38 +16637,72 @@ class MainWindow(QMainWindow):
         self.pinout = self._keep_symbol_layout(candidate, previous, pads)
         self._append_log(tx("Nomi dei pin scritti a mano mantenuti: {count}.", count=len(conflicts)))
 
-    #: Row keys that carry the symbol layout (positions, angles, body, wires,
-    #: property positions...): every key the symbol editor writes as `symbol_*`.
+    #: Prefix of every row key the symbol editor writes. Most carry the symbol
+    #: LAYOUT (positions, angles, body, wires, property positions...); the
+    #: declared per-pin attributes share the prefix and are told apart by
+    #: `_is_symbol_layout_key`.
     SYMBOL_LAYOUT_PREFIX = "symbol_"
+
+    @classmethod
+    def _is_symbol_layout_key(cls, key) -> bool:
+        """@brief Whether a pin-row key carries symbol LAYOUT, as opposed to a declared attribute of the pin.
+
+        @param key A key of a pinout row.
+        @return True for a `symbol_*` key that is not one of
+            `generators.symbol.SYMBOL_PIN_ATTRIBUTE_KEYS` (graphic style,
+            hidden flag, size of the pin's texts): those say what the pin is
+            drawn like wherever it stands, so they survive whatever replaces
+            the layout and never make a layout «hand-made».
+        """
+        from ..generators.symbol import SYMBOL_PIN_ATTRIBUTE_KEYS
+        return str(key).startswith(cls.SYMBOL_LAYOUT_PREFIX) and key not in SYMBOL_PIN_ATTRIBUTE_KEYS
+
+    @classmethod
+    def _has_custom_symbol_layout(cls, rows) -> bool:
+        """@brief Whether `rows` carry a layout somebody made, the pin sides aside.
+
+        @param rows Pinout rows (dicts).
+        @return True when a row has a layout key (`_is_symbol_layout_key`)
+            other than `symbol_side`. A row with only declared attributes (a
+            styled pin, a row left by «Ripristina disposizione») is not a
+            layout. Whether the layout is the program's own composition is
+            the caller's question (`symbol_relay.is_composed_layout`).
+        """
+        return any(cls._is_symbol_layout_key(key) and key != "symbol_side"
+                   for row in rows if isinstance(row, dict) for key in row)
 
     def _keep_symbol_layout(self, rows, previous, pads):
         """@brief Carry the user's symbol layout onto new rows only when it is still valid.
 
         @param rows The new rows (names settled), modified in place.
-        @param previous The rows before the analysis (with their layout).
+        @param previous The rows before the analysis (with their layout),
+            never modified.
         @param pads Electrical pad numbers of the new footprint, or None.
-        @return `rows`, with the previous `symbol_*` keys of every pin when the
-            pin set is the same and the layout validates, otherwise with no
-            `symbol_*` key at all (automatic layout, logged when a custom one
-            existed).
+        @return The rows to make current: `rows` with the previous `symbol_*`
+            keys of every pin when the pin set is the same and the layout
+            validates, otherwise with no layout key at all (automatic
+            layout, logged when a custom one existed); a changed row may be a
+            copy (`rows_without_orphan_stack_flags`).
+        @note The declared per-pin attributes (`_is_symbol_layout_key`:
+            graphic style, hidden flag, text size, supply rail) are not
+            layout: in every outcome a pin that is still there keeps the ones
+            it had, and a pin that is gone takes them with it
+            (`_carry_declared_pin_attributes`, the same rule as the other
+            paths of `_settle_pinout_rows`).
+        @note A kept layout keeps its stacks; when the layout is dropped, a
+            pin hidden only because it was stacked is shown again
+            (`symbol.rows_without_orphan_stack_flags`, read against
+            `previous`, which still carries the stack provenance).
         """
         prefix = self.SYMBOL_LAYOUT_PREFIX
-
-        def strip(target):
-            for row in target:
-                for key in [key for key in row if key.startswith(prefix)]:
-                    del row[key]
-            return target
-
         old = {_pin_key(row.get("pin")): row for row in previous}
         # A layout the program composed is derived from the declared pin
         # functions: a new analysis recomposes it, never carries it over
         # (generality audit 2026-11-05, MEDIUM-3: stale contacts in silence).
         from ..generators.symbol_relay import is_composed_layout
-        custom = (any(key.startswith(prefix) and key != "symbol_side" for row in previous for key in row)
-                  and not is_composed_layout(previous))
+        custom = self._has_custom_symbol_layout(previous) and not is_composed_layout(previous)
         if not custom:
-            return strip(rows)
+            return self._carry_declared_pin_attributes(rows, previous, pads)
         target = set(pads) if pads is not None else {_pin_key(row.get("pin")) for row in rows}
         if target == set(old):
             # The analysis lists only the pins it names: the others get a row
@@ -14757,16 +16719,93 @@ class MainWindow(QMainWindow):
                 row.update({key: deepcopy(value) for key, value in old[_pin_key(row.get("pin"))].items()
                             if key.startswith(prefix)})
             try:
-                from ..generators.symbol import layout_symbol, symbol_inputs
+                from ..generators.symbol import (layout_symbol, rows_without_orphan_stack_flags,
+                                                 symbol_inputs, symbol_pin_names_hidden)
                 pins, body = symbol_inputs(rows)
                 if pins:
-                    layout_symbol(pins, body)
-                return rows
+                    # Validated as the file will be written: hidden names
+                    # take no room in the body (`layout_symbol`).
+                    layout_symbol(pins, body, names_hidden=symbol_pin_names_hidden(rows))
+                # The whole layout is kept, stacks included: the settling
+                # only restores a stack provenance, never shows a stacked pin.
+                return rows_without_orphan_stack_flags(previous, rows)
             except (ValueError, TypeError, KeyError):
                 pass
         self._append_log(tx("Disposizione del simbolo scelta a mano non più valida per i pin della "
                             "nuova analisi: torna quella automatica."))
-        return strip(rows)
+        return self._carry_declared_pin_attributes(rows, previous, pads)
+
+    def _carry_declared_pin_attributes(self, rows, previous, pads) -> list:
+        """@brief New rows with the automatic layout and the declared attributes of the surviving pins.
+
+        @param rows The new rows (names settled), modified in place: every
+            `symbol_*` key is removed and the previous declared attributes of
+            the row's pin are added.
+        @param previous The rows before the analysis, WITH their layout keys
+            (never modified): the declared attributes and the stack
+            provenance (`symbol.PIN_STACK_HIDDEN_KEY`) are read from them.
+        @param pads Electrical pad numbers of the new footprint, or None when
+            they are unknown.
+        @return The rows to make current: `rows`, plus a row without a name
+            for every surviving pad the analysis does not name whose previous
+            row carried a declared attribute (the row the symbol editor would
+            add, so the attributes have somewhere to stay), passed through
+            `symbol.rows_without_orphan_stack_flags`.
+        @note A pin SURVIVES when its number (`_pin_key`) is a row of the new
+            pinout or a pad of the new footprint: it keeps its graphic style,
+            hidden flag, text size and supply rail
+            (`symbol.SYMBOL_PIN_ATTRIBUTE_KEYS`), which say what the pin is
+            drawn like wherever it stands. A pin that is gone takes them with
+            it: no row is made for it.
+        @note The layout is dropped here, so no pin shares a connection point
+            any more: a pin whose hidden flag existed only because it was
+            stacked is shown again, a pin the user hid on purpose stays
+            hidden. `previous` must still carry the provenance key, or it
+            could not be told apart (the docstring of
+            `rows_without_orphan_stack_flags`).
+        @note The declared data of the WHOLE symbol
+            (`symbol.SYMBOL_SHARED_DECLARED_KEYS`: the user's «Campi») follow
+            the symbol, not the pin numbers (`symbol.carry_symbol_level_keys`):
+            an analysis that renumbers every pad (1..4 -> A1..A4) keeps them.
+            When no new row would be left to carry them, the new footprint's
+            pads get a row without a name each (the rows the symbol editor
+            would add anyway).
+        @note The ONE carry-over of the three paths of `_settle_pinout_rows`
+            (no conflict, «keep» with an invalid or no custom layout,
+            «replace»).
+        """
+        from ..generators.symbol import (SYMBOL_SHARED_DECLARED_KEYS, carry_symbol_level_keys,
+                                         rows_without_orphan_stack_flags)
+        prefix = self.SYMBOL_LAYOUT_PREFIX
+        old = {_pin_key(row.get("pin")): row for row in previous if isinstance(row, dict)}
+
+        def attributes(pin) -> dict:
+            """The declared PER-PIN attribute keys the previous row of `pin` carried ({} for a new pin).
+
+            The symbol-level keys are left to `carry_symbol_level_keys`:
+            carried per pin, they would survive only on the pins whose number
+            survives, and a renumbered pinout would lose them.
+            """
+            return {key: deepcopy(value) for key, value in old.get(pin, {}).items()
+                    if str(key).startswith(prefix) and not self._is_symbol_layout_key(key)
+                    and key not in SYMBOL_SHARED_DECLARED_KEYS}
+
+        for row in rows:
+            for key in [key for key in row if str(key).startswith(prefix)]:
+                del row[key]
+            row.update(attributes(_pin_key(row.get("pin"))))
+        present = {_pin_key(row.get("pin")) for row in rows}
+        unnamed = [pin for pin in (set(pads) if pads is not None else ()) if pin not in present
+                   and attributes(pin)]
+        rows.extend({"pin": pin, "name": "", **attributes(pin)}
+                    for pin in sorted(unnamed, key=lambda pin: pin_sort_key({"pin": pin})))
+        if not rows and pads and any(key in row for row in old.values()
+                                     for key in SYMBOL_SHARED_DECLARED_KEYS):
+            # An analysis that names no pin leaves no row to carry the
+            # symbol's own fields: one unnamed row per pad keeps them.
+            rows.extend({"pin": pin, "name": ""}
+                        for pin in sorted(set(pads), key=lambda pin: pin_sort_key({"pin": pin})))
+        return carry_symbol_level_keys(previous, rows_without_orphan_stack_flags(previous, rows))
 
     @_waits_for_user
     def _ask_user_pin_names(self, conflicts: dict, proposed: dict, vanished=()) -> str:
@@ -14942,6 +16981,10 @@ class MainWindow(QMainWindow):
         self.field_tags.setText(params.tags or "")
 
         self.package_geometry = validated_package_geometry
+        # A new analysis may give the numbers of the drawn pins to other pads:
+        # at the next symbol load only the pins whose pads are the same copper
+        # keep a point from the editor's drawing (review of H3, finding 1).
+        self._symbol_drawing_reset = "copper"
         if params.package_geometry:
             try:
                 if self.package_geometry is None:
@@ -15097,7 +17140,21 @@ class MainWindow(QMainWindow):
                                     "ripeti l'analisi, poi genera."))
             # Persist the exact extraction before generation can be blocked:
             # the user must be able to correct its geometry and resume without
-            # losing pin numbering or the values just reviewed.
+            # losing pin numbering or the values just reviewed. The places the
+            # pins kept from the editor's drawing go with it (review of H4,
+            # finding 2): no generation may follow to store them.
+            # Review of H5 (finding 4): with today's settling this stores
+            # nothing in practice. `_settle_pinout_rows` keeps a fixed body
+            # only for the «keep» answer AND a footprint whose pads are
+            # exactly the stored pins (`_keep_symbol_layout`); otherwise the
+            # rows go back to the automatic layout, which re-flows. With no
+            # pad added, it places a pin only when the editor's drawing (by
+            # copper, a field pad by number) shows pins elsewhere than the
+            # stored rows' own layout. A safety net for a settling that keeps
+            # the body across added pads; the answered question below
+            # (`_resolve_one_footprint_question`) keeps the pinout and stores
+            # real placements.
+            self._persist_shown_symbol_placement()
             self._save_project_config()
             self._on_ai_progress(tx("Estrazione completata. Confidenza: {confidence}. {value}{fillet_note}",
                                     confidence=params.confidence,
@@ -15908,6 +17965,9 @@ class MainWindow(QMainWindow):
             return
         self._draw_preview()
         self._sync_contact_style_bar()
+        # A side added, removed or switched changes the pads the files are
+        # compared with, without passing through `_invalidate_generated_mesh`.
+        self._schedule_parameter_refresh()
 
     @contextmanager
     def _sides_batch(self):
@@ -16625,6 +18685,29 @@ class MainWindow(QMainWindow):
         self.kicad_check_panel.rerun_button.clicked.connect(self._verify_component)
         self.btn_verify_component = self.kicad_check_panel.rerun_button
         check_layout.addWidget(self.kicad_check_panel)
+        # The exportable verification report (item 21) belongs to the
+        # check's outcome: it records those rows, so it sits under them and
+        # is offered only once a check of the current files has ended.
+        report_row = QHBoxLayout()
+        report_row.setContentsMargins(0, 0, 0, 0)
+        #: Outcome of the last report (saved, stopped, in progress); composed
+        #: text, rewritten on a language change (`_refresh_report_status_line`).
+        self.label_report_status = QLabel()
+        self.label_report_status.setProperty("i18n_skip", True)
+        self.label_report_status.setWordWrap(True)
+        self.label_report_status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.label_report_status.setStyleSheet(f"color: {SUBTEXT};")
+        self.label_report_status.hide()
+        report_row.addWidget(self.label_report_status, 1)
+        self.btn_verification_report = self._step_button(
+            "docs-open.svg", self.REPORT_IDLE_LABEL, self.REPORT_IDLE_LABEL, self.REPORT_IDLE_DETAIL)
+        self.btn_verification_report.clicked.connect(self._export_verification_report)
+        report_row.addWidget(self.btn_verification_report, 0, Qt.AlignmentFlag.AlignTop)
+        check_layout.addLayout(report_row)
+        #: The report worker in flight, None when idle (`_export_verification_report`).
+        self._report_worker = None
+        #: (Italian source, values) of the status line, None to hide it.
+        self._report_status_source = None
         outer.addWidget(check_group)
 
         # ── 2 · look in KiCad (optional) ──
@@ -16731,7 +18814,7 @@ class MainWindow(QMainWindow):
         self.label_kicad_step.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse)
         self.label_kicad_step.setWordWrap(True)
-        self.label_kicad_symbol = QLabel("Manca: premi «Applica» nella scheda «Simbolo elettrico»")
+        self.label_kicad_symbol = QLabel("Manca: premi «Applica» nella scheda «Simbolo»")
         self.label_kicad_symbol.setProperty("i18n_skip", True)
         self.label_kicad_symbol.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -16759,7 +18842,7 @@ class MainWindow(QMainWindow):
         self.btn_update_symbol_file.clicked.connect(self._update_symbol_file)
         self.btn_update_symbol_file.setEnabled(False)
         symbol_row_layout.addWidget(self.btn_update_symbol_file)
-        artifacts_form.addRow("Simbolo elettrico:", symbol_row)
+        artifacts_form.addRow("Simbolo:", symbol_row)
         step_row = QWidget()
         step_row_layout = QHBoxLayout(step_row)
         step_row_layout.setContentsMargins(0, 0, 0, 0)
@@ -16985,6 +19068,47 @@ class MainWindow(QMainWindow):
             "Controlli sulle convenzioni delle librerie KiCad (KLC): ⛔ errore, ⚠ avviso. "
             "Clic su una riga per leggere il testo completo e che cosa correggere e dove.")
         form.addRow(self.label_klc, self._metadata_field_row(self.klc_list, "klc", top=True))
+        # The KiCad library footprint the user DECLARES this component should
+        # match (item 24): the check compares the footprint with it. Optional
+        # and project-wide, saved at once (it is not written in any file, so
+        # «Applica ai file» does not concern it); suggestions from the part
+        # number are offered by «Scegli…», never filled in by themselves.
+        self.field_library_reference = QLineEdit()
+        self.field_library_reference.setPlaceholderText("Libreria:Nome (facoltativo)")
+        self.field_library_reference.setClearButtonEnabled(True)
+        self.field_library_reference.setToolTip(
+            "Footprint di una libreria KiCad con cui confrontare quello generato, scritto come "
+            "«Libreria:Nome»: il controllo del componente (passo 1) elenca le differenze, senza mai bloccare. "
+            "Vuoto: nessun confronto.")
+        self.field_library_reference.editingFinished.connect(self._commit_library_reference)
+        # The built-in clear button empties the field without an editingFinished.
+        self.field_library_reference.textChanged.connect(
+            lambda text: self._commit_library_reference() if not text.strip() else None)
+        self.btn_choose_library_reference = QPushButton("Scegli…")
+        self.btn_choose_library_reference.setAutoDefault(False)
+        self.btn_choose_library_reference.setToolTip(
+            "Propone i footprint delle librerie KiCad il cui nome contiene la sigla del componente: "
+            "scegli tu quello giusto.")
+        self.btn_choose_library_reference.clicked.connect(self._choose_library_reference)
+        reference_box = QWidget()
+        reference_layout = QVBoxLayout(reference_box)
+        reference_layout.setContentsMargins(0, 0, 0, 0)
+        reference_layout.setSpacing(2)
+        reference_line = QHBoxLayout()
+        reference_line.setContentsMargins(0, 0, 0, 0)
+        reference_line.addWidget(self.field_library_reference, 1)
+        reference_line.addWidget(self.btn_choose_library_reference)
+        reference_layout.addLayout(reference_line)
+        #: Why the typed reference was not taken (composed, shown only then).
+        self.label_library_reference_error = QLabel()
+        self.label_library_reference_error.setProperty("i18n_skip", True)
+        self.label_library_reference_error.setWordWrap(True)
+        self.label_library_reference_error.setStyleSheet(f"color: {RED};")
+        self.label_library_reference_error.hide()
+        reference_layout.addWidget(self.label_library_reference_error)
+        form.addRow("Footprint di riferimento KiCad:", reference_box)
+        #: The declared «Libreria:Nome», None for none (project key `library_reference`).
+        self._library_reference = None
         QWidget.setTabOrder(self.field_reference, self.field_meta_description)
         QWidget.setTabOrder(self.field_meta_description, self.field_meta_keywords)
         QWidget.setTabOrder(self.field_meta_keywords, self.field_datasheet)
@@ -18093,13 +20217,19 @@ class MainWindow(QMainWindow):
             # 2026-11-15, A1).
             return self.i18n.text(
                 "Installazione bloccata: i metadati non sono ancora nel file del simbolo, che ha "
-                "modifiche non applicate. Premi «Applica» nella scheda «Simbolo elettrico»: il file "
+                "modifiche non applicate. Premi «Applica» nella scheda «Simbolo»: il file "
                 "del simbolo viene riscritto con i metadati.")
         record = getattr(self, "_symbol_save_skip", None)
         if record is None:
             return ""
         kind, message = record
         if kind == self.SYMBOL_SKIP_ERROR:
+            # The error is a whole sentence with its own final period and the
+            # template puts one after it: one goes, or the reason reads «..»
+            # (review of H8, side note).
+            message = str(message).rstrip()
+            if message.endswith(".") and not message.endswith(".."):
+                message = message[:-1]
             return self.i18n.text(
                 "Installazione bloccata: i metadati non sono ancora nel file del simbolo, che non è "
                 "stato riscritto: {error}. Correggi il problema, poi premi di nuovo «Applica ai "
@@ -18784,7 +20914,8 @@ class MainWindow(QMainWindow):
         numbers = set(re.findall(r'\(number\s+"([^"]*)"', text))
         if not numbers:
             return None
-        pads = {record[0] for record in written if record[1] != "np_thru_hole" and record[0].strip()}
+        # The one pin = pad rule (review R2 of 2026-11-19, L5).
+        pads = set(self._electrical_record_numbers(written))
         if numbers != pads:
             return ("symbol_pads", self.i18n.text(
                 "Simbolo non aggiornato: il file .kicad_sym ha {pins} pin, il footprint su disco "
@@ -18869,9 +21000,53 @@ class MainWindow(QMainWindow):
         @return The pending footprint write first (`_footprint_pending_block`),
             then the footprint block (regenerating the footprint is the
             first step), then the symbol one (review pass 2, M1), then the STEP one.
+        @note Always evaluated (`_alignment_block_now`): the gate never reads
+            a remembered block, inside a refresh or outside one.
         """
-        return (self._footprint_pending_block() or self._footprint_alignment_block()
-                or self._symbol_alignment_block() or self._step_alignment_block())
+        for which in self.ALIGNMENT_BLOCKS:
+            block = self._alignment_block_now(which)
+            if block:
+                return block
+        return None
+
+    #: The alignment blocks in the order the gate asks them, by the name
+    #: `_alignment_block_now` takes: «which file is behind the parameters».
+    ALIGNMENT_BLOCKS = ("footprint_pending", "footprint", "symbol", "step")
+
+    def _alignment_block_now(self, which: str):
+        """@brief One alignment block, evaluated now.
+
+        @param which One of `ALIGNMENT_BLOCKS`.
+        @return The (code, reason) or None of `_footprint_pending_block`,
+            `_footprint_alignment_block`, `_symbol_alignment_block` or
+            `_step_alignment_block`.
+        @note The value is LEFT in the memo of a running output refresh for
+            the tab titles (`_memo_alignment_block`), never read from it: the
+            KiCad gate must not answer from a remembered value (review
+            2026-11-18, finding 4).
+        """
+        compute = {"footprint_pending": self._footprint_pending_block,
+                   "footprint": self._footprint_alignment_block,
+                   "symbol": self._symbol_alignment_block,
+                   "step": self._step_alignment_block}[which]
+        block = compute()
+        memo = getattr(self, "_output_refresh_memo", None)
+        if memo is not None:
+            memo["alignment_block:" + which] = block
+        return block
+
+    def _memo_alignment_block(self, which: str):
+        """@brief One alignment block for the tab titles: the one the gate just evaluated in this refresh.
+
+        @param which One of `ALIGNMENT_BLOCKS`.
+        @return As `_alignment_block_now`.
+        @note Only `_tab_stale_reasons` reads it. Inside an output refresh the
+            gate has evaluated its blocks up to the first that stands
+            (`_kicad_files_alignment_block`) and left them in the memo: they
+            are reused, the others are evaluated here, so neither pays for
+            the other. Outside a refresh every call evaluates the block again.
+        """
+        return self._refresh_memo("alignment_block:" + which, lambda: self._alignment_block_now(which))
 
     def _footprint_pending_block(self):
         """@brief (code, reason) while an APPLIED footprint edit is not in the .kicad_mod yet.
@@ -18942,6 +21117,12 @@ class MainWindow(QMainWindow):
     def _kicad_block_now(self):
         """The gate of `_kicad_block`, always evaluated (no per-refresh memo).
 
+        @note «Always» includes the alignment blocks: they are evaluated
+            through `_alignment_block_now`, which writes the memo of a running
+            refresh for the tab titles and never reads it. A caller that must
+            not see a remembered verdict (the automatic check, «Mostra in
+            KiCad») calls this; `_kicad_block` is the memoised reading of the
+            refresh hub, whose memo dies with the refresh.
         @note The former `ignore_busy` parameter is gone (review 2026-11-15,
             dead code): «Mostra in KiCad» ran from a modal check dialog that
             counted as work; the check is a panel now and applies the whole
@@ -18956,7 +21137,7 @@ class MainWindow(QMainWindow):
             # user did not confirm, so it is neither previewed nor installed.
             return ("pads_kept_blocked", self.i18n.text(
                 "Footprint bloccato: le posizioni dei pad sono state lasciate bloccate per scelta "
-                "dell'utente. Inseriscile a mano nell'anteprima del footprint (o in «Piazzole del "
+                "dell'utente. Inseriscile a mano nella scheda «Footprint» (o in «Piazzole del "
                 "componente THT») e applica, oppure usa «Dimentica le risposte» e ripeti "
                 "l'analisi."))
         question = self._stored_pad_layout_question()
@@ -18994,17 +21175,30 @@ class MainWindow(QMainWindow):
         """
         if self._kicad_work_busy():
             # Like every command that writes the files (review pass 4, a).
-            QMessageBox.information(self, self.i18n.text("Simbolo elettrico"),
+            QMessageBox.information(self, self.i18n.text("Simbolo"),
                                     self.i18n.text("Attendi la fine del lavoro in corso."))
             return
         if self.symbol_tab.has_pending_edits():
-            QMessageBox.information(self, self.i18n.text("Simbolo elettrico"), self.i18n.text(
+            QMessageBox.information(self, self.i18n.text("Simbolo"), self.i18n.text(
                 "Il file del simbolo non può essere aggiornato: il simbolo ha modifiche non "
                 "applicate. Applicale o annullale nella scheda Simbolo."))
             return
+        # A record left by an earlier save must not be read as this one's reason.
+        self._note_symbol_save(None)
         written = self._save_applied_electrical_symbol()
         if written is not None:
             self._append_log(tx("File del simbolo aggiornato: {path}", path=written))
+        else:
+            # The refusal is said HERE too, in a message seen from the KiCad
+            # tab: written only into the Symbol tab's status it went unseen
+            # and the command looked inert (D1 of 2026-11-20). The reason
+            # names its own remedy (`SymbolError` texts, the pad mismatch).
+            record = getattr(self, "_symbol_save_skip", None)
+            reason = record[1] if record and record[1] else ""
+            text = (self.i18n.text("Il file del simbolo non è stato aggiornato: {error}").format(error=reason)
+                    if reason else self.i18n.text("Il file del simbolo non è stato aggiornato."))
+            self._append_log(text)
+            QMessageBox.warning(self, self.i18n.text("Simbolo"), text)
         self._refresh_output_actions()
 
     def _remove_obsolete_model(self) -> None:
@@ -19056,6 +21250,9 @@ class MainWindow(QMainWindow):
         else:
             # The STEP is really gone: nothing on disk can be stale any more.
             self._step_source_pads = None
+            self._step_probe_keys = None
+            self.__dict__.pop("_step_probe_keys_pending", None)
+            self.__dict__.pop("_step_probe_pending_mesh", None)
             self._step_source_body = None
             self._step_source_file = None
         if removed:
@@ -19133,6 +21330,8 @@ class MainWindow(QMainWindow):
             self._set_output_action_state(
                 action, not reason, reason or self.OUTPUT_ACTION_TOOLTIPS.get(attr, ""))
         self._refresh_install_advice(block, metadata_reason or "")
+        # The report records the check on screen: it follows the same refreshes.
+        self._refresh_verification_report_action()
 
     def _refresh_kicad_command_gate(self) -> None:
         """@brief Recompute only the KiCad commands (the «Strumenti» menu is about to open).
@@ -19153,13 +21352,61 @@ class MainWindow(QMainWindow):
             so the worker's own finished handlers (which clear
             `_automatic_generation_active`) have run and `isRunning()` is
             false by then.
+        @note The STEP body panel is refreshed the same way (review R3, L3):
+            its «in aggiornamento» (updating) text holds only while a worker
+            runs (`_step_scene_on_its_way`), so a worker that ends without a
+            new scene (a failed regeneration) leaves the plain empty text.
         """
         worker.finished.connect(self._schedule_output_refresh)
+        worker.finished.connect(self._refresh_3d_part_panel_soon)
         self._refresh_output_actions()
 
-    def _schedule_output_refresh(self) -> None:
-        """@brief Refresh the output commands on the next event-loop turn (Qt slot)."""
-        QTimer.singleShot(0, self._refresh_output_actions)
+    def _schedule_output_refresh(self, delay_ms: int = 0) -> None:
+        """@brief Refresh the output commands soon, ONCE for every request still waiting (Qt slot).
+
+        @param delay_ms Wait before the refresh, ms. 0 (a worker ended) is the
+            next event-loop turn; a parameter edit passes the debounce of an
+            edit burst (`_schedule_parameter_refresh`).
+        @note Coalesced: one single-shot timer serves every caller, so N
+            requests give one `_refresh_output_actions`. A request restarts
+            the wait (the refresh comes `delay_ms` after the LAST one), except
+            that a longer wait never postpones a sooner refresh already due.
+        """
+        timer = getattr(self, "_output_refresh_timer", None)
+        if timer is None:
+            #: Single-shot timer of the coalesced output refresh.
+            timer = self._output_refresh_timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._run_scheduled_output_refresh)
+        if timer.isActive() and timer.interval() < delay_ms:
+            return
+        timer.start(max(0, int(delay_ms)))
+
+    def _run_scheduled_output_refresh(self) -> None:
+        """@brief The refresh `_schedule_output_refresh` asked for (Qt slot); nothing on a closed window."""
+        if not getattr(self, "_window_closed", False):
+            self._refresh_output_actions()
+
+    def _schedule_parameter_refresh(self) -> None:
+        """@brief A parameter the files are compared with changed: refresh gate and tab marks after the burst.
+
+        @note Review 2026-11-18, finding 1: the alignment blocks
+            (`_footprint_alignment_block`, `_step_alignment_block`) read the
+            parameter states, but a change of a state reached only
+            `_invalidate_generated_mesh`; the «⚠» of the tab titles, the KiCad
+            gate's buttons and the status bar kept the old verdict until
+            something else called the hub (in practice a tab switch), while
+            the 3D status line already said the model was to be regenerated.
+            `_invalidate_generated_mesh` is the one place every such change
+            goes through, and it calls this.
+        @note Debounced with the delay of the footprint checks
+            (`_FP_CHECKS_DELAY_MS`, the same reason: a held spin arrow or a
+            typed number is a burst of steps): each step costs a timer
+            restart, the hub runs once when the burst ends. The gate itself
+            never waits for it: every command re-reads the block when it runs
+            (`_refuse_kicad_command`).
+        """
+        self._schedule_output_refresh(self._FP_CHECKS_DELAY_MS)
 
     def _refuse_kicad_command(self) -> bool:
         """@brief Defence in depth: refuse a preview or installation the gate would block.
@@ -19246,7 +21493,7 @@ class MainWindow(QMainWindow):
             # (`_save_applied_electrical_symbol`, `_on_generated`).
             self._append_log(self.i18n.text(
                 "Metadati applicati: footprint in rigenerazione. Il simbolo non viene riscritto: la "
-                "scheda «Simbolo elettrico» ha modifiche non applicate; premi «Applica» lì per "
+                "scheda «Simbolo» ha modifiche non applicate; premi «Applica» lì per "
                 "scriverci i metadati."))
         else:
             self._append_log(self.i18n.text(
@@ -20156,9 +22403,69 @@ class MainWindow(QMainWindow):
         panel = getattr(self, "kicad_check_panel", None)
         if panel is not None and not panel.aborted:
             self._note_kicad_run_failure(panel.results)
+        # Before the gate reads the verdict: a STEP the current data would
+        # not build is a row of the outcome (defect (a) of 2026-11-20).
+        self._sync_step_currency_row()
         self._show_kicad_check_idle()
         self._refresh_kicad_command_gate()
         self._schedule_kicad_check()
+
+    #: `Check.code` of the row the window adds to the component check when
+    #: the STEP on disk was not built from the current data
+    #: (`_step_alignment_block`). The service checks the FILE (integrity, KiCad
+    #: import); only the window knows what the model was built from.
+    STEP_CURRENCY_CHECK_CODE = "step_current_data"
+
+    def _step_currency_checks(self) -> list:
+        """@brief The check row saying the STEP on disk is not the one of the current data, or [].
+
+        @return [] when `_step_alignment_block` finds nothing (records match,
+            no STEP, no record); else one WARN `component_check.Check` of
+            importance «before production» whose detail is the block's own
+            reason, which names the remedy (regenerate the model, or the two
+            ways out of a model that cannot be built).
+        @note Defect (a) of 2026-11-20: after «Rilancio inventario» the check
+            read a STEP built from the previous body as «Integrità STEP» and
+            «Importazione 3D in KiCad» OK, with no row saying the model was
+            not the current one, although its own contract says the check
+            reports a stale STEP. Structural: the same record comparison the
+            KiCad gate uses, never a text.
+        @note Through `_memo_alignment_block`: inside an output refresh the
+            gate's own evaluation is reused.
+        """
+        from ..services.component_check import IMPORTANCE_BEFORE_PRODUCTION, Check
+        # The service's `tx` keeps the recipe, so the panel re-renders the
+        # title in another language (`component_check.localized`).
+        from ..services.component_check import tx as check_tx
+        block = self._memo_alignment_block("step")
+        if block is None:
+            return []
+        _code, reason = block
+        return [Check("WARN", check_tx("Modello STEP non aggiornato"), reason, category="technical",
+                      importance=IMPORTANCE_BEFORE_PRODUCTION, code=self.STEP_CURRENCY_CHECK_CODE)]
+
+    def _sync_step_currency_row(self) -> bool:
+        """@brief Put the `_step_currency_checks` row in the finished check on screen, or take it out.
+
+        @return True when the outcome on screen changed (the row came, went
+            or got another detail): a caller that computed the KiCad gate
+            before must compute it again (`_refresh_output_actions`).
+        @note Only on a finished outcome (`replace_checks` ignores a running
+            or empty panel) and only when the row changes, so the many output
+            refreshes cost one record comparison. Called when a run ends, on
+            every output refresh (a STEP that becomes stale or current with
+            the outcome on screen) and after a language change (the detail is
+            the block's translated text).
+        """
+        panel = getattr(self, "kicad_check_panel", None)
+        if panel is None or panel.is_running() or panel.verdict_key is None:
+            return False
+        wanted = self._step_currency_checks()
+        shown = [result for result in panel.results if result.code == self.STEP_CURRENCY_CHECK_CODE]
+        if shown == wanted:
+            return False
+        panel.replace_checks(self.STEP_CURRENCY_CHECK_CODE, wanted)
+        return True
 
     def _kicad_check_action_guard(self) -> str:
         """@brief Why the check's rows must not act now ('' when they may).
@@ -20232,6 +22539,889 @@ class MainWindow(QMainWindow):
             self.tabs.setCurrentIndex(TAB_KICAD)
         self._start_kicad_check(keep_status=keep_status)
         return True
+
+    # ── Verification report (item 21) ───────────────────────────────────────
+
+    #: Italian sources of the report command: idle and running label, the
+    #: explanation, the reasons it is disabled.
+    REPORT_IDLE_LABEL = "Rapporto di verifica…"
+    REPORT_STOP_LABEL = "Interrompi il rapporto"
+    REPORT_IDLE_DETAIL = ("Salva il rapporto di verifica del componente (JSON, HTML e PDF): controlli, pad, "
+                          "corpo, documenti, modelli AI e immagini di simbolo e footprint.")
+    #: True also when the stop comes during the writing: the files are then
+    #: written as one set and the outcome says «salvato» (review of
+    #: 2026-11-27, I3/K5: «nessun file viene scritto» promised more).
+    REPORT_STOP_DETAIL = ("Interrompe la preparazione del rapporto di verifica, senza domande: se la scrittura "
+                          "dei file non è ancora iniziata, nessun file viene scritto.")
+    REPORT_WAIT_CHECK = "Attendi la fine del controllo del componente."
+    #: The phases the card lists while a report is made (user, 2026-11-27:
+    #: «una modale che visualizzi un loader»): Italian sources, derived from
+    #: `REPORT_PHASES`, the one table the worker announces its phases from.
+    REPORT_STEPS = tuple(label for _key, label in REPORT_PHASES)
+    #: Step a PDF not made is said under.
+    REPORT_WRITE_STEP = report_phase("write")
+    #: Step the symbol and footprint pictures not made are said under.
+    REPORT_IMAGES_STEP = report_phase("images")
+    REPORT_NEEDS_CHECK = ("Disponibile dopo un controllo completo del componente sui file attuali "
+                          "(passo 1).")
+    #: Check states (`_kicad_check_state`) whose rows describe the files on
+    #: disk now and come from a run that ended by itself: the report records
+    #: them. A run still going, none, a run of older files or one the user
+    #: stopped gives no report (its rows would be partial or stale).
+    REPORT_CHECK_STATES_WITHOUT_REPORT = frozenset({"running", "none", "stale", "aborted"})
+
+    def _verification_report_block(self) -> str:
+        """@brief Why «Rapporto di verifica…» cannot start now, '' when it can.
+
+        @return The Italian source of the reason (`REPORT_WAIT_CHECK` while a
+            check runs, `REPORT_NEEDS_CHECK` without a finished check of the
+            current files), or the translated reason of the KiCad gate
+            (`_kicad_block`) when the files on disk are not the ones the
+            parameters build or may be half written; '' when a finished
+            check is on screen and the gate is open.
+        @note CONTRACT CHANGED (review of 2026-11-21, K7-1): the check
+            panel's state alone let a report through for files behind the
+            parameters (the check had run on the old files, and changing a
+            field does not touch them): the report then carried the old
+            check rows and the old file's hash beside pads it does not hold.
+            The same gate as the KiCad preview and installation now applies:
+            work in progress, pads kept blocked, an open footprint question,
+            files not matching the parameters (footprint, symbol, STEP). Its
+            text names the remedy. An unapplied footprint draft does not
+            block: the report describes the applied state, which is what the
+            files hold (`_verification_report_inputs`, GA-4).
+        """
+        panel = getattr(self, "kicad_check_panel", None)
+        if panel is None or not self._component_name():
+            return self.REPORT_NEEDS_CHECK
+        if panel.is_running():
+            return self.REPORT_WAIT_CHECK
+        if self._kicad_check_state() in self.REPORT_CHECK_STATES_WITHOUT_REPORT or not panel.results:
+            return self.REPORT_NEEDS_CHECK
+        gate = self._kicad_block()
+        if gate:
+            return gate[1]
+        return ""
+
+    def _report_running(self) -> bool:
+        """@brief True while a verification report is being made (its worker runs)."""
+        worker = getattr(self, "_report_worker", None)
+        try:
+            return worker is not None and worker.isRunning()
+        except RuntimeError:
+            return False  # finished and deleted by Qt meanwhile
+
+    def _refresh_verification_report_action(self) -> None:
+        """@brief Enable «Rapporto di verifica…» with its reason, or show «Interrompi il rapporto» while one runs."""
+        button = getattr(self, "btn_verification_report", None)
+        if button is None:
+            return
+        running = self._report_running()
+        label = self.REPORT_STOP_LABEL if running else self.REPORT_IDLE_LABEL
+        if button.property("workflow_label_source") != label:
+            button.setProperty("workflow_label_source", label)
+            button.setProperty("workflow_title_source", label)
+            button.setProperty("workflow_idle_title_source", label)
+            button.setText(self.i18n.text(label))
+        if running:
+            self._set_output_action_state(button, True, self.REPORT_STOP_DETAIL)
+            return
+        block = self._verification_report_block()
+        self._set_output_action_state(button, not block, block or self.REPORT_IDLE_DETAIL)
+
+    def _set_report_status(self, source, **values) -> None:
+        """@brief Show (or hide, with None) the line beside the report command; recomposed on a language change."""
+        self._report_status_source = None if source is None else (source, values)
+        self._refresh_report_status_line()
+
+    def _refresh_report_status_line(self) -> None:
+        """@brief Write the report's status line in the current language (`_set_report_status`)."""
+        label = getattr(self, "label_report_status", None)
+        if label is None:
+            return
+        source = getattr(self, "_report_status_source", None)
+        if source is None:
+            label.setText("")
+            label.hide()
+            return
+        text, values = source
+        label.setText(self.i18n.text(text).format(**values))
+        label.show()
+
+    def _verification_report_inputs(self) -> dict:
+        """@brief The keyword arguments of `verification_report.build_report` that the window holds.
+
+        @return {name, project_dir, files, file_bytes, deferred_stamps, checks,
+            pads, body, documents, ai_costs, step_models, default_model};
+            ``tools`` and ``images`` are made off the GUI thread by the worker
+            (they run kicad-cli), which also reads the stamped models.
+        @note The window's implementation of
+            `verification_report.report_inputs_from_window_state` (the
+            service must not import the GUI). Each value is read where the
+            rest of the window reads it:
+            - files: `expected_component_files` of the project folder;
+            - checks: the rows of the check on screen (`kicad_check_panel.results`),
+              only while they describe the current files
+              (`_verification_report_block` is '' then; otherwise None);
+            - file_bytes: the symbol and the footprint read ONCE here
+              (`verification_report.read_component_files`): the worker hashes
+              and draws these bytes and never reads them again (K7-1);
+            - deferred_stamps: (size, modification time, file ID, ctime) of the STEP and WRL
+              models (`verification_report.stat_component_files`), which the
+              worker reads and hashes, refusing a model that changed since
+              (re-review of 2026-11-21, R1-F4: a large model read in full
+              froze the window); popped by the worker before `build_report`;
+            - pads: the pads of the .kicad_mod in `file_bytes`
+              (`verification_report.pads_from_footprint_text`), each with the
+              provenance of the pad the APPLIED inputs build at the same
+              place (anchor applied); a pad the parameters do not build has
+              no provenance; None without a readable footprint file. CONTRACT
+              CHANGED (review of 2026-11-21, K7-1): the pads came from the
+              parameters, so a file behind them was archived with pads it
+              does not hold beside its own hash;
+            - body: `body_from_package` of the APPLIED package (read inside
+              `_applied_footprint_in_memory`, GA-4: a resized body in an
+              unapplied draft is not in the files) with the provenance of the
+              last extraction; None for a footprint without a package;
+            - documents: `DocumentSet(...).selected()` with their roles; when
+              the set is incomplete (a document without a role or missing)
+              the declared documents as far as they are listed, the report
+              noting the unreadable ones;
+            - ai_costs: the analysis the «Credito AI» row shows
+              (`load_project_costs`), None when unreadable;
+            - step_models / default_model: «Modello AI» now (configuration,
+              labelled as such by the report).
+        """
+        from ..services import verification_report as report_service
+        from ..services.document_roles import DocumentError
+        name = self._component_name()
+        folder = self._project_dir()
+        checks = None
+        panel = getattr(self, "kicad_check_panel", None)
+        if panel is not None and not self._verification_report_block():
+            checks = list(panel.results)
+        files = report_service.expected_component_files(folder, name)
+        # The symbol and the footprint are read here (the pads below come
+        # from these bytes); the STEP and WRL models are only stamped and read
+        # by the worker (re-review of 2026-11-21, R1-F4).
+        contents = report_service.read_component_files(
+            files, [role for role in report_service.FILE_ROLES
+                    if role not in report_service.DEFERRED_FILE_ROLES])
+        stamps = report_service.stat_component_files(files)
+        with self._applied_footprint_in_memory():
+            # The applied package and anchor: what the files were written with.
+            body = report_service.body_from_package(
+                getattr(self, "package_geometry", None),
+                getattr(getattr(self, "_last_params", None), "value_sources", None))
+            anchor = tuple(getattr(self, "footprint_anchor", None) or (0.0, 0.0))
+        try:
+            _params, host = self._footprint_inputs_now()
+            built = self._build_footprint(host)
+            # As GenerateWorker writes it (`_footprint_signature_of`): the
+            # applied anchor moves the pads, so a pad of the file and its
+            # built twin are compared in the same frame.
+            built.shift_origin(*anchor)
+            applied_pads = list(built.pads)
+        except (ValueError, TypeError, ArithmeticError, KeyError, IndexError):
+            applied_pads = []
+        footprint_bytes = contents.get("footprint")
+        pads = (report_service.pads_from_footprint_text(footprint_bytes, applied_pads)
+                if footprint_bytes else None)
+        documents = []
+        docs = DocumentSet(self._docs_dir())
+        try:
+            paths, roles = docs.selected()
+            documents = [report_service.DocumentInput(path, tuple(roles.get(path.name, ())))
+                         for path in paths]
+        except DocumentError:
+            try:
+                declared = docs.read().get("roles", {})
+            except DocumentError:
+                declared = {}
+            documents = [report_service.DocumentInput(docs.directory / file_name, tuple(file_roles or ()))
+                         for file_name, file_roles in declared.items() if isinstance(file_name, str)]
+        try:
+            from ..services.project_costs import load_project_costs
+            account = getattr(self, "ai_account", None)
+            costs = load_project_costs(folder, account.shown_run(folder) if account else None)
+        except Exception:  # noqa: BLE001 - the costs are information; the report says none recorded
+            costs = None
+        return dict(name=name, project_dir=folder, files=files, file_bytes=contents,
+                    deferred_stamps=stamps,
+                    checks=checks, pads=pads, body=body, documents=documents,
+                    ai_costs=costs, step_models=self._step_models(),
+                    default_model=self._default_model())
+
+    def _ask_verification_report_path(self, default: Path):
+        """@brief Ask where to save the report (a separate method so tests answer without a dialog).
+
+        @param default The proposed HTML file, ``<project>/<component>-verifica.html``.
+        @return The chosen path (str), or None when the user cancelled.
+        @note The JSON and the PDF are written beside it with the same stem.
+        @note The dialog's own overwrite question is off: it named the HTML
+            only, while the JSON and the PDF beside it were replaced
+            silently. `_confirm_report_overwrite` asks once for every
+            existing file (review 2026-11-19 round 4, L7).
+        """
+        path, _ = QFileDialog.getSaveFileName(
+            self, self.i18n.text("Rapporto di verifica"), str(default), "HTML (*.html)",
+            options=QFileDialog.Option.DontConfirmOverwrite)
+        return path or None
+
+    def _confirm_report_overwrite(self, paths) -> bool:
+        """@brief Ask once before the report replaces existing files (a separate method so tests answer).
+
+        @param paths The report's target files that exist, at least one.
+        @return True to replace them all.
+        """
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle(self.i18n.text("Rapporto di verifica"))
+        box.setText(tx("Questi file esistono già e saranno sostituiti dal nuovo rapporto:\n{paths}\n"
+                       "Sostituirli?", paths="\n".join(str(path) for path in paths)))
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        return self._run_modal(box) == QMessageBox.StandardButton.Yes
+
+    @staticmethod
+    def _comparable_path(path) -> Path:
+        """An absolute, normalised path for comparisons (no file system access beyond `resolve`)."""
+        try:
+            return Path(path).resolve(strict=False)
+        except (OSError, RuntimeError, ValueError):
+            return Path(os.path.abspath(str(path)))
+
+    def _verification_report_targets(self, chosen):
+        """@brief The report's JSON/HTML/PDF files for the name chosen in the save dialog, or why none may be written.
+
+        @param chosen Path typed or picked in the save dialog.
+        @return (targets, refusal): {"json"|"html"|"pdf": Path} and '' when
+            the files may be written; (None, translated reason naming the
+            remedy) when one of them is a file the program owns.
+        @note Review 2026-11-19 round 4, L7. The stem comes from an «.html»
+            (or «.htm») name only; any other name is the stem itself, so
+            «project_config.json» gives «project_config.json.json», never
+            the project file. Refused, structurally:
+            - a target inside a folder of the project the program manages:
+              a folder whose name starts with «.» (`.kicad-preview`,
+              rollback folders), the documents, the photo caches, the
+              component's `.pretty` and `.3dshapes`;
+            - a target directly in the project folder named like a file the
+              program keeps there (the project file, the AI costs, the KiCad
+              export history, the model choices and candidates) or starting
+              with «.» (recovery drafts, manifests, locks);
+            - an EXISTING «.json» target, anywhere, that is not a
+              verification report (`verification_report.REPORT_KIND`): the
+              general rule behind the list above, which a file the program
+              has not written yet escapes.
+        """
+        from ..services import project_costs
+        from ..services.kicad_export_history import HISTORY_FILENAME
+        from ..services.model_choices import FILENAME as MODEL_CHOICES_FILENAME
+        from ..services.photo_inventory import PHOTO_CACHE_SUBDIR, REVIEW_BUNDLE_SUBDIR
+        from ..services.verification_report import REPORT_KIND
+        from .project_state import PROJECT_CONFIG_NAME
+        chosen = Path(chosen)
+        stem = chosen.stem if chosen.suffix.lower() in (".html", ".htm") else chosen.name
+        targets = {extension: chosen.with_name(f"{stem}.{extension}") for extension in ("json", "html", "pdf")}
+        name = self._component_name()
+        project = self._comparable_path(self._project_dir())
+        # Compared case-insensitively: Windows names one folder either way.
+        owned_folders = {folder.casefold() for folder in (DOCS_SUBDIR, PHOTO_CACHE_SUBDIR, REVIEW_BUNDLE_SUBDIR,
+                                                          f"{name}.pretty", f"{name}.3dshapes")}
+        owned_files = {owned.casefold() for owned in (PROJECT_CONFIG_NAME, project_costs.COSTS_FILE,
+                                                      HISTORY_FILENAME, MODEL_CHOICES_FILENAME,
+                                                      "kicad-model-candidates.json")}
+        owned_text = ("Rapporto di verifica non salvato: «{path}» è un file o una cartella che il programma "
+                      "usa per il progetto. Usa di nuovo «Rapporto di verifica…» e scegli un altro nome o "
+                      "un'altra cartella.")
+        for target in targets.values():
+            try:
+                parts = self._comparable_path(target).relative_to(project).parts
+            except ValueError:
+                parts = ()
+            if len(parts) > 1 and (parts[0].startswith(".") or parts[0].casefold() in owned_folders):
+                return None, tx(owned_text, path=project / parts[0])
+            if len(parts) == 1 and (parts[0].startswith(".") or parts[0].casefold() in owned_files):
+                return None, tx(owned_text, path=target)
+        json_target = targets["json"]
+        if json_target.exists():
+            try:
+                kind = json.loads(json_target.read_text(encoding="utf-8")).get("kind")
+            except (OSError, ValueError, AttributeError, RecursionError):
+                kind = None
+            if kind != REPORT_KIND:
+                return None, tx("Rapporto di verifica non salvato: «{path}» esiste e non è un rapporto di "
+                                "verifica. Usa di nuovo «Rapporto di verifica…» e scegli un altro nome.",
+                                path=json_target)
+        return targets, ""
+
+    def _export_verification_report(self) -> None:
+        """@brief «Rapporto di verifica…»: ask where, then write JSON, HTML and PDF off the GUI thread.
+
+        @note While a report runs the same button reads «Interrompi il
+            rapporto» and stops it (nothing is written, unless the writing had
+            already started: the files are then written as one set).
+        @note The names are ``<component>-verifica.json/.html/.pdf``; the
+            folder and the stem are the ones chosen in the save dialog
+            (proposed: the project folder). Errors are shown with what to do.
+        """
+        if self._report_running():
+            worker = self._report_worker
+            try:
+                worker.stop()
+            except RuntimeError:
+                pass  # already finished and deleted by Qt
+            return
+        block = self._verification_report_block()
+        if block:
+            QMessageBox.information(self, self.i18n.text("Rapporto di verifica"), self.i18n.text(block))
+            return
+        name = self._component_name()
+        chosen = self._ask_verification_report_path(self._project_dir() / f"{name}-verifica.html")
+        if not chosen:
+            return
+        # CONTRACT CHANGED (review 2026-11-19 round 4, L7): the targets come
+        # from an «.html» stem only, a file the program owns is refused, and
+        # every existing target is confirmed at once.
+        targets, refusal = self._verification_report_targets(Path(chosen))
+        if refusal:
+            self._append_log(refusal)
+            QMessageBox.warning(self, self.i18n.text("Rapporto di verifica"), refusal)
+            return
+        existing = [path for path in targets.values() if path.exists()]
+        if existing and not self._confirm_report_overwrite(existing):
+            return
+        # The save dialog and the overwrite question run nested event loops:
+        # a generation, «Applica ai file» or a new check may have ended
+        # meanwhile and closed the gate. Asked again right before the files
+        # are read, so a report never pairs new files with no check rows
+        # (re-review of 2026-11-21, R1-F3).
+        block = self._verification_report_block()
+        if block:
+            QMessageBox.information(self, self.i18n.text("Rapporto di verifica"), self.i18n.text(block))
+            self._refresh_verification_report_action()
+            return
+        try:
+            inputs = self._verification_report_inputs()
+        except (OSError, ValueError) as exc:
+            self._show_report_failure(str(exc), False)
+            return
+        self._report_serial = getattr(self, "_report_serial", 0) + 1
+        # The project folder travels with the serial (L8): an outcome that
+        # arrives after a project switch is not shown in the next project.
+        worker = _VerificationReportWorker(inputs, targets, language=self.i18n.language,
+                                           token=(self._report_serial, self._project_dir()))
+        worker.done.connect(self._on_verification_report_done)
+        worker.step.connect(self._on_verification_report_step)
+        self._report_worker = worker
+        self._set_report_status("Rapporto di verifica in preparazione…")
+        self._show_report_card(targets)
+        worker.start()
+        self._refresh_verification_report_action()
+
+    def _show_report_card(self, targets: dict) -> None:
+        """@brief Cover the window with the work card while the report is made (user, 2026-11-27).
+
+        @param targets {"json"|"html"|"pdf": Path} the report will write: the
+            finished card opens the HTML and its folder from here.
+        @note The same card as the generation, so the two look and behave
+            alike: the report's phases as steps, «Interrompi» (a direct stop,
+            as the KiCad tab's button; its tooltip says so: no question is
+            asked), no «Apri log AI» (the report writes nothing there). A card
+            busy with RUNNING work is left alone: the report then runs with the
+            KiCad tab's status line only, as before. A FINISHED card waiting
+            for «Chiudi» is closed through «Chiudi» (what it was waiting for)
+            and the card is taken (review of 2026-11-27, I2: a second report
+            left the first one's card without an owner).
+        @note The report owns the card only while the card's operation is the
+            one started here (`AnalysisOverlay.start_serial`): another
+            operation started meanwhile from the menus takes the card, and the
+            report then steers it no more (review of 2026-11-27, M1).
+        @note The report makes no model call: no AI cost on its card (M3), and
+            the held-card state of an earlier generation (estimated pads, cost
+            line) does not carry over to it (M2).
+        """
+        overlay = self.analysis_overlay
+        if not overlay.isHidden() and overlay.is_holding_completed():
+            overlay.close_button.click()
+        if not overlay.isHidden():
+            self._report_on_card = False
+            self._report_card_serial = None
+            return
+        self._report_on_card = True
+        self._report_stop_asked = False
+        self._report_card_targets = dict(targets)
+        self._held_card_estimated_pads = 0
+        self._held_card_shows_cost = False
+        # No tool header, count bar or AI cost ever shows on the report's card: none is reserved (review N4).
+        overlay.start("Rapporto di verifica", "Rapporto di verifica in preparazione…", abortable=True, log=False,
+                      abort_tip=self.REPORT_STOP_DETAIL, reserve_rows=False)
+        overlay.clear_cost()
+        self._report_card_serial = overlay.start_serial()
+        overlay.set_steps(self.REPORT_STEPS)
+        overlay.set_current_step(report_phase("read"))
+
+    def _report_owns_card(self) -> bool:
+        """@brief True while the card shown is the one a report started (running or held finished)."""
+        serial = getattr(self, "_report_card_serial", None)
+        overlay = getattr(self, "analysis_overlay", None)
+        return (serial is not None and overlay is not None and not overlay.isHidden()
+                and overlay.start_serial() == serial)
+
+    def _report_card_is_latest(self, token) -> bool:
+        """@brief True when the card shows the running report this token belongs to (the latest one started)."""
+        serial = token[0] if isinstance(token, tuple) and len(token) == 2 else token
+        return (bool(getattr(self, "_report_on_card", False)) and serial == getattr(self, "_report_serial", 0)
+                and self._report_owns_card())
+
+    def _on_verification_report_step(self, index: int, token) -> None:
+        """@brief A report phase starts (Qt slot): tick the earlier ones on the card.
+
+        @param index Position in `REPORT_STEPS`.
+        @param token The worker's token: a stopped or older report moves nothing.
+        @note After «Interrompi» a phase already announced does not move the
+            card on: its status says the report is stopping (review I3).
+        """
+        if (getattr(self, "_window_closed", False) or getattr(self, "_report_stop_asked", False)
+                or not self._report_card_is_latest(token)):
+            return
+        self.analysis_overlay.set_current_step(index)
+
+    def _stop_report_from_card(self) -> None:
+        """@brief «Interrompi» on the report card: stop the worker; its «cancelled» outcome closes the card.
+
+        @note Stopped during the writing, the files are still written as one
+            set: the outcome then says «salvato», and so does the card.
+        """
+        worker = getattr(self, "_report_worker", None)
+        self._report_stop_asked = True
+        self.analysis_overlay.set_abortable(False)
+        # The Italian source: the card translates it, also after a language change.
+        self.analysis_overlay.set_status("Interruzione del rapporto di verifica…", composed=True)
+        if worker is not None:
+            try:
+                worker.stop()
+            except RuntimeError:
+                pass  # already finished and deleted by Qt
+
+    def _close_report_card(self) -> None:
+        """@brief Take the report card away (stopped, failed, another project), running or held finished.
+
+        @note Only a card the report still owns: one another operation took
+            meanwhile is that operation's, and stays (review of 2026-11-27, M1).
+        """
+        owned = self._report_owns_card()
+        self._report_on_card = False
+        self._report_card_serial = None
+        if owned:
+            self.analysis_overlay.stop()
+
+    def _finish_report_card(self, outcome) -> None:
+        """@brief Hold the card on a saved report: every phase ticked, the files to open, «Chiudi».
+
+        @param outcome The «ok» `_ReportOutcome`.
+        @note What the report could not include is said on the phase it
+            belongs to, in amber, and the outcome reads as partial: a PDF not
+            made on the writing phase, symbol and footprint pictures not made
+            (KiCad missing, an export failed) on the pictures' phase (review
+            X2). The card is the window the user is looking at, so no second
+            message box on top of it.
+        """
+        overlay = self.analysis_overlay
+        self._report_on_card = False
+        pdf_error = getattr(outcome, "pdf_error", None)
+        stale = tuple(getattr(outcome, "stale", ()) or ())
+        image_notes = tuple(getattr(outcome, "image_notes", ()) or ())
+        if pdf_error and stale:
+            message = "Rapporto di verifica salvato senza PDF: resta il PDF di un rapporto precedente."
+        elif pdf_error:
+            message = "Rapporto di verifica salvato senza PDF."
+        elif image_notes:
+            message = self._report_images_outcome(image_notes)
+        else:
+            message = "Rapporto di verifica salvato."
+        overlay.show_completed(self.i18n.text(message), partial=bool(pdf_error or image_notes), source=message)
+        self._report_card_image_notes = image_notes
+        self._show_report_card_notes()
+        if pdf_error:
+            overlay.set_step_result(self.REPORT_WRITE_STEP, self._report_pdf_text(outcome), warning=True)
+        actions = []
+        html = (getattr(self, "_report_card_targets", None) or {}).get("html")
+        if html is not None and Path(html) in {Path(path) for path in getattr(outcome, "paths", ())}:
+            actions.append(("open_report", "Apri il rapporto", "Apre il rapporto HTML nel browser."))
+        actions.append(("open_report_folder", "Apri cartella", "Apre la cartella in cui è stato salvato il rapporto."))
+        overlay.set_completed_actions(actions)
+
+    @staticmethod
+    def _report_images_outcome(image_notes) -> str:
+        """@brief The outcome of a report saved without some pictures, naming the ones really missing.
+
+        @param image_notes The `ReportNote`s of the pictures not made.
+        @return Italian source of the outcome: both pictures (KiCad missing, or
+            both exports failed), or only the symbol's / the footprint's
+            (review of 2026-11-27, R2-2: one failed export was told as both).
+        """
+        from ..services import verification_report as vr
+        failed = {dict(note.values).get("kind") for note in image_notes if note.code == vr.NOTE_IMAGE_FAILED}
+        if any(note.code != vr.NOTE_IMAGE_FAILED for note in image_notes) or failed >= {"symbol", "footprint"}:
+            return "Rapporto di verifica salvato senza le immagini di simbolo e footprint."
+        if failed == {"symbol"}:
+            return "Rapporto di verifica salvato senza l'immagine del simbolo."
+        return "Rapporto di verifica salvato senza l'immagine del footprint."
+
+    def _report_notes_text(self, image_notes) -> str:
+        """@brief The sentences of the pictures not made, composed now in the active language."""
+        from ..services.verification_report import note_sentence
+        return " ".join(str(note_sentence(note, tx)) for note in image_notes)
+
+    def _show_report_card_notes(self) -> None:
+        """@brief Write, in the current language, the missing pictures under the held report card's pictures step.
+
+        @note Set when the report is held and again on a language change: the
+            line joins one sentence per note, which the card cannot compose
+            again by itself (review R2-1: after a switch it mixed two
+            languages). Nothing without notes, or on a card the report does
+            not own.
+        """
+        notes = getattr(self, "_report_card_image_notes", ())
+        overlay = getattr(self, "analysis_overlay", None)
+        if not notes or overlay is None or not overlay.is_holding_completed() or not self._report_owns_card():
+            return
+        overlay.set_step_result(self.REPORT_IMAGES_STEP, self._report_notes_text(notes), warning=True)
+
+    def _report_pdf_text(self, outcome) -> str:
+        """@brief Why the PDF is missing and what to do, as the log and the card say it."""
+        stale = tuple(getattr(outcome, "stale", ()) or ())
+        if stale:
+            # The older PDF the overwrite question listed is still there
+            # and describes an earlier report (review 2026-11-21, K7-5).
+            return tx("PDF del rapporto non creato: {error}. Il JSON e l'HTML sono salvati; resta il PDF "
+                      "di un rapporto precedente, {path}, che non corrisponde a questo rapporto: eliminalo "
+                      "o rinominalo. L'HTML si stampa in PDF dal browser.",
+                      error=outcome.pdf_error, path=", ".join(str(path) for path in stale))
+        return tx("PDF del rapporto non creato: {error}. Il JSON e l'HTML sono salvati; l'HTML si "
+                  "stampa in PDF dal browser.", error=outcome.pdf_error)
+
+    def _on_completed_card_action(self, key: str) -> None:
+        """@brief A button of a finished card was pressed (Qt slot of `completed_action`).
+
+        @param key «open_kicad_check» (generation with estimated pads: close
+            the card and show step 1 of the KiCad tab), «open_report» /
+            «open_report_folder» (the saved report); anything else is ignored.
+        """
+        if key == "open_kicad_check":
+            self.analysis_overlay.close_button.click()
+            if self.tabs.isTabEnabled(TAB_KICAD):
+                # Entering the tab starts the check when none is valid
+                # (`_on_tab_changed`); the panel is brought into view.
+                self.tabs.setCurrentIndex(TAB_KICAD)
+                panel = getattr(self, "kicad_check_panel", None)
+                scroll = panel.parentWidget() if panel is not None else None
+                while scroll is not None and not isinstance(scroll, QScrollArea):
+                    scroll = scroll.parentWidget()
+                if scroll is not None:
+                    scroll.ensureWidgetVisible(panel, 0, 0)
+            return
+        html = (getattr(self, "_report_card_targets", None) or {}).get("html")
+        if key == "open_report" and html is not None and Path(html).is_file():
+            webbrowser.open(Path(html).as_uri())
+        elif key == "open_report_folder" and html is not None and Path(html).parent.is_dir():
+            webbrowser.open(Path(html).parent.as_uri())
+
+    def _show_report_failure(self, error: str, write_error: bool) -> None:
+        """@brief Tell why the report was not saved, with what to do, in the log and in a message box."""
+        if write_error:
+            text = tx("Rapporto di verifica non salvato: {error}. Scegli un'altra cartella oppure chiudi "
+                      "il file se è aperto in un altro programma, poi usa di nuovo «Rapporto di verifica…».",
+                      error=error)
+        else:
+            text = tx("Rapporto di verifica non creato: {error}. Usa di nuovo «Rapporto di verifica…»; se "
+                      "l'errore torna, ripeti il controllo con «Controlla di nuovo» e poi il rapporto.",
+                      error=error)
+        self._append_log(text)
+        self._set_report_status(None)
+        QMessageBox.warning(self, self.i18n.text("Rapporto di verifica"), text)
+
+    def _on_verification_report_done(self, outcome, token) -> None:
+        """@brief A report ended (Qt slot): say where the files are, that it stopped, or why it failed.
+
+        @param outcome `_ReportOutcome`.
+        @param token (serial of its start, project folder): an older start's
+            late outcome still reports its files (they were written) but
+            leaves the running state of a newer one alone; an outcome for
+            another project than the open one is ignored (review 2026-11-19
+            round 4, L8: it landed in the next project's status line and
+            message boxes). A bare serial is read as a token without folder.
+        """
+        if getattr(self, "_window_closed", False):
+            return
+        serial, folder = token if isinstance(token, tuple) and len(token) == 2 else (token, None)
+        latest = serial == getattr(self, "_report_serial", 0)
+        # The card shows THIS report only when it is the latest one started
+        # with the card (`_show_report_card`); an older outcome never touches it.
+        on_card = self._report_card_is_latest(token)
+        if latest:
+            self._report_worker = None
+        if folder is not None and self._project_dir_or_none() != folder:
+            if latest:
+                # The outcome is dropped, but the line «Rapporto di verifica
+                # in preparazione…» it would have replaced must not stay
+                # (review of 2026-11-21, GA-1).
+                self._set_report_status(None)
+                self._refresh_verification_report_action()
+                self._close_report_card()
+            return
+        kind = getattr(outcome, "kind", "failed")
+        if kind == "ok":
+            paths = ", ".join(str(path) for path in outcome.paths)
+            self._append_log(tx("Rapporto di verifica salvato: {paths}.", paths=paths))
+            # The KiCad tab's line outlives the card: it keeps saying the PDF
+            # or the pictures are missing once the card is closed (review of
+            # 2026-11-27, K6 and R2-3, the latter also off the card).
+            image_notes = tuple(getattr(outcome, "image_notes", ()) or ())
+            if outcome.pdf_error:
+                line = "Rapporto di verifica salvato senza PDF: {paths}."
+            elif image_notes:
+                line = "Rapporto di verifica salvato senza immagini: {paths}."
+            else:
+                line = "Rapporto di verifica salvato: {paths}."
+            self._set_report_status(line, paths=paths)
+            if image_notes:
+                self._append_log(self._report_notes_text(image_notes))
+            if outcome.pdf_error:
+                text = self._report_pdf_text(outcome)
+                self._append_log(text)
+                if not on_card:
+                    QMessageBox.warning(self, self.i18n.text("Rapporto di verifica"), text)
+            if on_card:
+                self._finish_report_card(outcome)
+        elif kind == "cancelled":
+            if on_card:
+                self._close_report_card()
+            self._append_log(tx("Rapporto di verifica interrotto: nessun file scritto."))
+            self._set_report_status("Rapporto di verifica interrotto: nessun file scritto.")
+        else:
+            if on_card:
+                # The failure's message box says why and what to do; the card goes first.
+                self._close_report_card()
+            self._show_report_failure(getattr(outcome, "error", ""), bool(getattr(outcome, "write_error", False)))
+        if latest:
+            self._refresh_verification_report_action()
+
+    def _abandon_project_workers(self) -> None:
+        """@brief Stop the verification report and the library search of the project being closed.
+
+        @note Review 2026-11-19 round 4, L8: their outcomes describe the
+            closing project. The report is stopped (no step starts after the
+            stop; files already being written are finished) and its serial
+            raised, so its late outcome neither clears a newer report's
+            state nor, carrying the old folder, reaches the next project
+            (`_on_verification_report_done`). A library search cannot be
+            interrupted: it is abandoned and its result ignored
+            (`_on_library_suggestions`). Called by `_switch_project`.
+        """
+        worker = getattr(self, "_report_worker", None)
+        if worker is not None:
+            try:
+                worker.stop()
+            except RuntimeError:
+                pass  # already finished and deleted by Qt
+            self._report_serial = getattr(self, "_report_serial", 0) + 1
+            self._report_worker = None
+        # Its card describes the closing project: it goes with it.
+        self._close_report_card()
+        self._set_report_status(None)
+        self._refresh_verification_report_action()
+        if getattr(self, "_suggestions_worker", None) is not None:
+            self._suggestions_serial = getattr(self, "_suggestions_serial", 0) + 1
+            self._suggestions_worker = None
+            self._refresh_library_suggestions_button()
+
+    # ── Declared KiCad library reference (item 24) ──────────────────────────
+
+    #: Project-file key of the declared «Libreria:Nome» (absent: no comparison).
+    LIBRARY_REFERENCE_KEY = "library_reference"
+
+    @staticmethod
+    def _valid_library_reference(value):
+        """@brief The canonical «Libreria:Nome» of a stored or typed reference, None when it is not one.
+
+        @param value Anything read from the project file or the field.
+        @return `library_compare.format_reference` of `split_reference(value)`
+            (both parts stripped), or None for a non-text, blank or malformed value.
+        """
+        from ..services import library_compare
+        if not isinstance(value, str):
+            return None
+        parts = library_compare.split_reference(value.strip())
+        return None if parts is None else library_compare.format_reference(*parts)
+
+    def _show_library_reference(self) -> None:
+        """@brief Put the declared reference in its field, without committing it again."""
+        field = getattr(self, "field_library_reference", None)
+        if field is None:
+            return
+        blocked = field.blockSignals(True)
+        try:
+            field.setText(getattr(self, "_library_reference", None) or "")
+        finally:
+            field.blockSignals(blocked)
+        self._set_library_reference_error(None)
+
+    def _set_library_reference_error(self, reference) -> None:
+        """@brief Show (or hide, with None) the refusal of a malformed reference; recomposed on a language change.
+
+        @param reference The text typed in the field, or None to hide the line.
+        @note Review of 2026-11-21, GA-5: the line was composed once with tx()
+            and marked `i18n_skip`, so it stayed in the language it was shown
+            in. The typed text is kept and the line composed again by
+            `_refresh_library_reference_error`, as `_set_report_status` does.
+        """
+        self._library_reference_error_source = reference
+        self._refresh_library_reference_error()
+
+    def _refresh_library_reference_error(self) -> None:
+        """@brief Write the refusal line of `_set_library_reference_error` in the current language."""
+        label = getattr(self, "label_library_reference_error", None)
+        if label is None:
+            return
+        reference = getattr(self, "_library_reference_error_source", None)
+        if reference is None:
+            label.setText("")
+            label.hide()
+            return
+        label.setText(tx(
+            "Riferimento non valido: «{reference}». Scrivi «Libreria:Nome», per esempio "
+            "«Package_SO:SOIC-8_3.9x4.9mm_P1.27mm», oppure svuota il campo.", reference=reference))
+        label.show()
+
+    def _commit_library_reference(self) -> None:
+        """@brief Take the reference typed in its field: valid -> stored and saved, blank -> removed, else refused.
+
+        @note A malformed text («Libreria:Nome» expected) is not stored: the
+            previous reference stays in force and the line under the field
+            says what to write. A change re-runs only the comparison row of
+            the check on screen (`_refresh_library_compare_row`), no full run.
+        """
+        field = getattr(self, "field_library_reference", None)
+        if field is None:
+            return
+        text = field.text().strip()
+        if text:
+            value = self._valid_library_reference(text)
+            if value is None:
+                self._set_library_reference_error(text)
+                return
+        else:
+            value = None
+        self._set_library_reference_error(None)
+        if value != getattr(self, "_library_reference", None):
+            self._library_reference = value
+            self._save_project_config()
+            self._refresh_library_compare_row()
+        if value is not None and field.text() != value:
+            self._show_library_reference()
+
+    def _ask_library_reference(self, suggestions):
+        """@brief Let the user pick one suggested reference (a separate method so tests answer without a dialog).
+
+        @param suggestions «Libreria:Nome» texts, at least one.
+        @return The chosen text, or None when the user cancelled.
+        """
+        chosen, accepted = QInputDialog.getItem(
+            self, self.i18n.text("Footprint di riferimento KiCad"),
+            self.i18n.text("Footprint delle librerie KiCad che portano la sigla del componente:"),
+            list(suggestions), 0, False)
+        return chosen if accepted and chosen else None
+
+    def _choose_library_reference(self) -> None:
+        """@brief «Scegli…»: list `library_compare.suggested_references` of the part number; the user picks one.
+
+        @note Suggestions only: nothing is stored until the user picks one
+            (then it is committed like a typed reference). Without a match
+            the message says to type the reference by hand.
+        @note CONTRACT CHANGED (review 2026-11-19 round 4, L6): the search
+            runs off the GUI thread (`_LibrarySuggestionsWorker`, 1.2-2 s
+            measured), the button reads «Ricerca…» and is off meanwhile, and
+            the list opens when the result arrives
+            (`_on_library_suggestions`). Without a part number to search
+            (neither «Sigla del componente» nor a project name, `_part_number_for_analysis`)
+            nothing is searched: the message says to type the part number.
+        """
+        if getattr(self, "_suggestions_worker", None) is not None:
+            return      # a search is running: its result opens the list
+        part = self._part_number_for_analysis()
+        if not part:
+            QMessageBox.information(self, self.i18n.text("Footprint di riferimento KiCad"), self.i18n.text(
+                "Nessuna sigla da cercare: scrivi la sigla nel campo «Sigla del componente», poi premi di "
+                "nuovo «Scegli…»."))
+            return
+        self._suggestions_serial = getattr(self, "_suggestions_serial", 0) + 1
+        worker = _LibrarySuggestionsWorker(part, token=(self._suggestions_serial, self._project_dir_or_none(), part))
+        worker.done.connect(self._on_library_suggestions)
+        self._suggestions_worker = worker
+        self._refresh_library_suggestions_button()
+        worker.start()
+
+    def _refresh_library_suggestions_button(self) -> None:
+        """@brief Show «Scegli…» idle, or off and reading «Ricerca…» while a library search runs (L6)."""
+        button = getattr(self, "btn_choose_library_reference", None)
+        if button is None:
+            return
+        busy = getattr(self, "_suggestions_worker", None) is not None
+        button.setEnabled(not busy)
+        button.setText(self.i18n.text("Ricerca…" if busy else "Scegli…"))
+
+    def _on_library_suggestions(self, suggestions, token) -> None:
+        """@brief A library search ended (Qt slot): offer its suggestions, or say to type the reference.
+
+        @param suggestions «Libreria:Nome» texts found, possibly empty.
+        @param token (serial, project folder, part number) of the search: a
+            result of an abandoned search (another project opened since,
+            `_abandon_project_workers`) or of an older one is ignored.
+        """
+        if getattr(self, "_window_closed", False):
+            return
+        serial, folder, part = token
+        if serial != getattr(self, "_suggestions_serial", 0):
+            return
+        self._suggestions_worker = None
+        self._refresh_library_suggestions_button()
+        if folder != self._project_dir_or_none():
+            return
+        if not suggestions:
+            QMessageBox.information(self, self.i18n.text("Footprint di riferimento KiCad"), tx(
+                "Nessun footprint delle librerie KiCad porta la sigla «{part}»: scrivi il riferimento a "
+                "mano come «Libreria:Nome».", part=part))
+            return
+        chosen = self._ask_library_reference(suggestions)
+        if not chosen:
+            return
+        self.field_library_reference.setText(chosen)
+        self._commit_library_reference()
+
+    def _refresh_library_compare_row(self) -> None:
+        """@brief Redo the check's «Confronto con la libreria KiCad» row alone, after the reference changed.
+
+        @note As `_refresh_library_rows`: no kicad-cli, the rest of the
+            outcome still describes the same files. Without a finished check
+            nothing is done (the next run includes the row); a cleared
+            reference removes the row.
+        """
+        panel = getattr(self, "kicad_check_panel", None)
+        name = self._component_name()
+        if panel is None or panel.is_running() or panel.verdict_key is None or not name:
+            return
+        from ..services.component_check import library_comparison_checks
+        project = self._project_dir()
+        try:
+            text = (project / f"{name}.pretty" / f"{name}.kicad_mod").read_text(encoding="utf-8-sig")
+        except (OSError, ValueError):
+            text = None
+        rows = library_comparison_checks(text, getattr(self, "_library_reference", None), project_dir=project)
+        panel.replace_checks("library_compare", rows)
+        self._refresh_kicad_command_gate()
 
     def _record_kicad_install(self, scope: str, footprint_path, *, table_path=None,
                               symbol_table_path=None) -> None:
@@ -20375,7 +23565,15 @@ class MainWindow(QMainWindow):
         pending = self.symbol_tab.has_pending_edits()
         estimated, estimated_numbers = self._applied_estimated_pads()
         document = self._component_check_document()
-        rows = deepcopy(self.symbol_tab.rows())
+        try:
+            # The check reads the .kicad_mod on disk: the rows with the
+            # applied footprint's numbers (review 2026-11-19, M1).
+            rows = self._applied_symbol_rows()
+        except ValueError:
+            # Rows of pads only the draft numbers that way: shown as they
+            # are, so the check reports their pins as unmatched, never a
+            # name paired with the wrong pad.
+            rows = deepcopy(self.symbol_tab.rows())
         pad_leads = self._applied_pad_leads()
         # What this run is GIVEN, for the service's rule of the checks an
         # installation needs (round 3, `_kicad_required_flags`): built once
@@ -20407,6 +23605,18 @@ class MainWindow(QMainWindow):
                     # this Footprint, the numbers name them (review
                     # 2026-11-15, round 2, R6: two builds could disagree).
                     estimated_pads=estimated, estimated_pad_numbers=estimated_numbers,
+                    # The KiCad library footprint the user declared (item 24):
+                    # one comparison row, never blocking; None gives no row.
+                    library_reference=getattr(self, "_library_reference", None),
+                    # The exposed pads whose DECLARED treatment has thermal
+                    # vias: the file carries no role, and a DRC hole finding
+                    # on them is remedied in «Pad esposto…» (review of D3,
+                    # 2026-11-22). The check runs only on the applied
+                    # footprint (pending edits refuse it), so this is it.
+                    exposed_pad_vias=frozenset(
+                        treatment.number for treatment in
+                        (getattr(self.package_geometry, "exposed_pads", None) or ())
+                        if treatment.vias is not None),
                     # KiCad workflow errors in the interface language.
                     describe_error=self._kicad_error_text)
 
@@ -20966,6 +24176,18 @@ class MainWindow(QMainWindow):
         if (getattr(self, "_step_source_pads", None) is None
                 or getattr(self, "_step_source_body", None) is None):
             return False
+        return self._step_file_matches_record()
+
+    def _step_file_matches_record(self) -> bool:
+        """@brief True when the STEP on disk is still the file the records were made for (size and SHA-256).
+
+        @return False without a recorded identity (`_step_source_file`), a
+            component name or the file, or when its size or hash differ.
+        @note Shared by the KiCad gate (`_step_source_recorded`) and the
+            cross-probe's STEP numbering (`_step_scene_keys`, review of the
+            M12 fixes, round 3): a STEP put back from a backup is not the
+            file the records describe.
+        """
         identity = getattr(self, "_step_source_file", None)
         name = self._component_name()
         if identity is None or not name:
@@ -21099,13 +24321,13 @@ class MainWindow(QMainWindow):
         # «Applica» of the Symbol tab rewrites <name>.kicad_sym: the remedy
         # of the first three reasons.
         "symbol_missing": ("Simbolo non installato: il componente non ha ancora il file del "
-                           "simbolo. Premi «Applica» nella scheda «Simbolo elettrico» e installa "
+                           "simbolo. Premi «Applica» nella scheda «Simbolo» e installa "
                            "di nuovo."),
         "symbol_unreadable": ("Simbolo non installato: il file del simbolo del componente non si "
-                              "legge. Premi «Applica» nella scheda «Simbolo elettrico» e installa "
+                              "legge. Premi «Applica» nella scheda «Simbolo» e installa "
                               "di nuovo."),
         "symbol_not_found": ("Simbolo non installato: il file del simbolo non contiene il simbolo "
-                             "del componente. Premi «Applica» nella scheda «Simbolo elettrico» e "
+                             "del componente. Premi «Applica» nella scheda «Simbolo» e "
                              "installa di nuovo."),
         "symbol_derived": ("Simbolo non installato: il simbolo deriva da un altro simbolo, che "
                            "non viene installato con lui."),
@@ -22745,7 +25967,7 @@ class MainWindow(QMainWindow):
     def _pads_kept_blocked_text(self) -> str:
         """@brief The block of pad positions the user chose to keep blocked, with its remedy."""
         return self.i18n.text("Footprint non scritto: posizioni dei pad lasciate bloccate per scelta "
-                              "dell'utente. Inseriscile a mano nell'anteprima del footprint (o in "
+                              "dell'utente. Inseriscile a mano nella scheda «Footprint» (o in "
                               "«Piazzole del componente THT») e applica, oppure ripeti l'analisi.")
 
     def _apply_answered_castellated_choice(self, updated, field: str) -> None:
@@ -23466,7 +26688,8 @@ class MainWindow(QMainWindow):
         written = self._written_footprint_pads()
         if written is None:
             return
-        pads = {record[0] for record in written if record[1] != "np_thru_hole" and record[0].strip()}
+        # The one pin = pad rule (review R2 of 2026-11-19, L5).
+        pads = set(self._electrical_record_numbers(written))
         rows = [row for row in self.pinout or () if isinstance(row, dict)]
         dropped = sorted({_pin_key(row.get("pin")) for row in rows} - pads,
                          key=lambda pin: pin_sort_key({"pin": pin}))
@@ -23867,6 +27090,7 @@ class MainWindow(QMainWindow):
         # The pads the STEP of this run is built over (H1): recorded by
         # `_on_cad3d_generated` only when the STEP is really written.
         self._worker.step_source_pads = self._step_pads_for(params)
+        self._worker.step_probe_keys = self._step_probe_keys_for(params)
         self._worker.step_source_body = (self._step_body_fingerprint(body)
                                          if body is not None else None)
         self._worker._model_revision = self._model_revision
@@ -23967,7 +27191,11 @@ class MainWindow(QMainWindow):
                 unavailable = {1: reason}
             if not single_component and not isinstance(params, PackageGeometry):
                 unavailable = {1: reason, 2: reason, 3: reason}
-        self.analysis_overlay.set_steps(steps, unavailable)
+        # The comparison with the consolidated set writes its count under its
+        # step while the job runs: that line is reserved now (review V8).
+        results = [step_of["consolidated"]] if "consolidated" in step_of else []
+        self.analysis_overlay.set_steps(steps, unavailable, results=[index for index in results
+                                                                     if index not in unavailable])
         self._generation_step_of = step_of
 
     def _on_generation_finished(self):
@@ -23980,7 +27208,11 @@ class MainWindow(QMainWindow):
             work being stopped really ends.
         @note A footprint edit saved while this worker ran is rewritten now
             (`_retry_footprint_rewrite`).
+        @note The rewrite in flight ends here whatever its outcome
+            (`_fp_rewrite_in_flight`, review M8 finding 3); a successful one
+            already cleared it in `_on_generated`.
         """
+        self._fp_rewrite_in_flight = False
         self._retry_footprint_rewrite()
         QTimer.singleShot(0, self._refresh_mounting_actions)
         aborted = self._abort_pending
@@ -24096,11 +27328,16 @@ class MainWindow(QMainWindow):
         self._reconcile_pinout_with_written_footprint()
         # The rows must follow the pads just written, or the quiet save
         # refuses a stale baseline after every first generation (review C, 5).
-        self._refresh_symbol_tab()
+        # A generation writes the project: the places the pins of pads it
+        # brought get on a fixed body are stored with it (review of H3,
+        # finding 6: never from a read path).
+        self._refresh_symbol_tab(persist=True)
         self._save_applied_electrical_symbol(quiet=True)
         # Every generation writes the APPLIED footprint: the file is in step
         # with the project again (the autosave records it).
         self._fp_file_stale = False
+        # A rewrite that was running has written it (review M8, finding 3).
+        self._fp_rewrite_in_flight = False
         self._refresh_output_actions()
         self._draw_preview()
         self._draw_preview_3d()
@@ -24114,11 +27351,18 @@ class MainWindow(QMainWindow):
         """@brief Pad records of the parameters a STEP is about to be built from.
 
         @param params The parameters handed to the 3D worker.
-        @return `_pad_records_of(params)`, or None when the generator refuses
+        @return The geometry fields (`PAD_RECORD_GEOMETRY_FIELDS`) of
+            `_pad_records_of(params)`, or None when the generator refuses
             them (the STEP origin is then unknown, never «aligned»).
+        @note Without the override signatures: the STEP does not depend on
+            solder mask, paste, clearance or zone connection, and the record
+            saved with the project (`step_source_pads`) has the geometry
+            fields only, so the record in memory and the one reopened compare
+            alike.
         """
         try:
-            return self._pad_records_of(params)
+            return [tuple(record[:PAD_RECORD_GEOMETRY_FIELDS])
+                    for record in self._pad_records_of(params)]
         except (ValueError, TypeError, ArithmeticError, KeyError, IndexError):
             return None
 
@@ -24141,6 +27385,15 @@ class MainWindow(QMainWindow):
             return
         records = worker.step_source_pads
         self._step_source_pads = list(records) if records else None
+        # The same pads in the cross-probe's key form: the numbers the new
+        # scene's terminals carry. Pending until that scene is on screen
+        # (`_apply_generated_mesh`): a failed preparation or a missing preview
+        # leaves the old scene, numbered as before (review of the M12 fixes,
+        # findings 1 and 3).
+        keys = getattr(worker, "step_probe_keys", None)
+        self._step_probe_keys_pending = list(keys) if keys is not None else None
+        # Its mesh is named by `_show_generated_mesh`, which follows.
+        self.__dict__.pop("_step_probe_pending_mesh", None)
         # Body, colours and annotations of the same write (review pass 2, L1).
         body = getattr(worker, "step_source_body", None)
         self._step_source_body = deepcopy(body) if isinstance(body, dict) else None
@@ -24325,6 +27578,12 @@ class MainWindow(QMainWindow):
             "pinout-table.svg", "Tabella pinout: numero, nome e funzione di ogni piedino.")
         self.btn_pinout_2d.clicked.connect(self._show_pinout_dialog)
         header.addWidget(self.btn_pinout_2d)
+        # The one pin/pad table (item 19): the same icon and tooltip as the
+        # symbol bar's, beside the pinout table.
+        from .symbol_tab import PIN_PAD_TABLE_TOOLTIP
+        self.btn_pin_pad_table_2d = self._view_tool_button("pin-pad-table.svg", PIN_PAD_TABLE_TOOLTIP)
+        self.btn_pin_pad_table_2d.clicked.connect(lambda _checked=False: self._show_pin_pad_table())
+        header.addWidget(self.btn_pin_pad_table_2d)
         self.chk_grid = QCheckBox("Griglia")
         self.chk_grid.setChecked(bool(self._config.get("show_grid", True)))
         self.chk_grid.toggled.connect(self._on_grid_toggled)
@@ -24492,24 +27751,25 @@ class MainWindow(QMainWindow):
         # What each command needs to act: a drag is cancelled only then (C3).
         can_undo = lambda: bool(self._fp_drawings_undo)
         can_redo = lambda: bool(self._fp_drawings_redo)
-        has_target = lambda: bool(self._fp_targets())
+        # Selected pads are a target of Delete and Ctrl+D too (item 8, 2026-11-19).
+        has_target = lambda: bool(self._fp_targets()) or bool(self._fp_selected_pads())
         can_paste = lambda: bool(self._fp_clipboard)
         bindings = [('Ctrl+Z', command(self._undo_footprint_drawing, can_undo)),
                     ('Ctrl+Y', command(self._redo_footprint_drawing, can_redo)),
                     ('Ctrl+Shift+Z', command(self._redo_footprint_drawing, can_redo)),
                     ('Ctrl+D', command(self._duplicate_hovered_drawing, has_target)),
                     ('Ctrl+C', self._copy_hovered_drawing),
-                    ('Ctrl+V', command(self._paste_footprint_drawings, can_paste)),
+                    ('Ctrl+V', command(self._paste_footprint_from_keyboard, can_paste)),
                     # A hovered measure takes Delete first (it is an overlay, no draft edit).
                     ('Delete', lambda delete=command(self._delete_hovered_drawing, has_target):
                         self._fp_measure.remove_hovered() or delete())]
         # Arrow nudge and R / Shift+R turn (review 2026-10-29, C8, as the
         # symbol editor): one drawing-grid step, Y down on the footprint.
-        # Selected pads take the arrows first, as selected pins do.
+        # Selected pads take the arrows and R first, as selected pins do.
         can_nudge = lambda: bool(self._fp_selected_pads()) or has_target()
         bindings += [(key, command(lambda x=dx, y=dy: self._nudge_footprint_targets(x, y), can_nudge))
                      for key, dx, dy in [('Left', -1, 0), ('Right', 1, 0), ('Up', 0, -1), ('Down', 0, 1)]]
-        bindings += [(key, command(lambda ccw=ccw: self._turn_footprint_targets(ccw), has_target))
+        bindings += [(key, command(lambda ccw=ccw: self._turn_footprint_targets(ccw), can_nudge))
                      for key, ccw in [('R', False), ('Shift+R', True)]]
         self._fp_shortcuts = bind_shortcuts(
             self.preview_view, bindings,
@@ -24531,6 +27791,12 @@ class MainWindow(QMainWindow):
         self.preview_view.pad_toggled.connect(self._toggle_footprint_pad_selection)
         self.preview_view.band_selected.connect(self._select_footprint_drawings_in)
         self.preview_view.background_clicked.connect(self._clear_footprint_selection)
+        # A click that reached the background over a pad that cannot be
+        # selected says why (defect 6 of 2026-11-20); the press position is
+        # recorded by a filter, the signal carries none.
+        self._fp_press_recorder = _LeftPressRecorder(self.preview_view.viewport())
+        self.preview_view.viewport().installEventFilter(self._fp_press_recorder)
+        self.preview_view.background_clicked.connect(self._explain_unselectable_pad_click)
         self.preview_view.escape_idle.connect(self._clear_footprint_selection)
 
         return tab
@@ -24740,6 +28006,16 @@ class MainWindow(QMainWindow):
             "pad e disegni restano dove sono, il modello STEP li segue."))
         self.btn_fp_anchor.clicked.connect(lambda _checked: self._arm_footprint_anchor_tool())
         column.addWidget(self.btn_fp_anchor)
+        # «Aggiungi pad» (item 8): not a drawing either; checked while its
+        # one-click tool is armed, as «Sposta ancora».
+        self.btn_fp_add_pad = QPushButton("Aggiungi pad")
+        self.btn_fp_add_pad.setCheckable(True)
+        self.btn_fp_add_pad.setToolTip(tx(
+            "Aggiunge un pad dove clicchi, con le proprietà del pad selezionato (o dell'ultimo modificato) "
+            "e il primo numero libero; poi si apre la sua finestra. Clic destro su un pad: «Crea serie…» "
+            "e «Rinumera pad…»."))
+        self.btn_fp_add_pad.clicked.connect(lambda _checked: self._arm_footprint_pad_tool())
+        column.addWidget(self.btn_fp_add_pad)
         form = QFormLayout()
         form.setContentsMargins(0, 2, 0, 0)
         form.setHorizontalSpacing(4)
@@ -25091,6 +28367,8 @@ class MainWindow(QMainWindow):
         ("reference", "Immagine di riferimento", SUBTEXT),
         ("pads", "Pad (rame)", BLUE),
         ("holes", "Fori", SURFACE1),
+        # The paste windows of an exposed pad (item 11): paste, not copper.
+        ("F.Paste", "Pasta saldante (F.Paste)", _PASTE_COLOUR),
         ("F.SilkS", _FP_VIEW_LAYER_LABELS["F.SilkS"], KICAD_LAYER_COLORS["F.SilkS"]),
         ("B.SilkS", _FP_VIEW_LAYER_LABELS["B.SilkS"], KICAD_LAYER_COLORS["B.SilkS"]),
         ("F.Fab", _FP_VIEW_LAYER_LABELS["F.Fab"], KICAD_LAYER_COLORS["F.Fab"]),
@@ -25215,6 +28493,21 @@ class MainWindow(QMainWindow):
                           "con il rimedio.")
         checks_column = QVBoxLayout(checks.body)
         checks_column.setContentsMargins(0, 4, 0, 0)
+        # The fabrication profile the THT estimates are made with (item 23):
+        # beside the checks, which flag the estimated pads.
+        self.label_fab_profile = QLabel("Profilo di fabbricazione:")
+        self.label_fab_profile.setToolTip(self.FAB_PROFILE_TOOLTIP)
+        checks_column.addWidget(self.label_fab_profile)
+        self.combo_fab_profile = QComboBox()
+        # Entries are the profiles' own labels, filled from the catalog.
+        self.combo_fab_profile.setProperty("i18n_skip", True)
+        self.combo_fab_profile.activated.connect(self._on_fab_profile_chosen)
+        checks_column.addWidget(self.combo_fab_profile)
+        #: Stable name of the project's fabrication profile (`fab_profiles`).
+        self._fab_profile_name = getattr(self, "_fab_profile_name", None)
+        # A stored profile this version cannot use, kept as read (L9).
+        self._fab_profile_unusable = getattr(self, "_fab_profile_unusable", None)
+        self._fill_fab_profile_combo()
         self.fp_checks_list = QListWidget()
         # Findings are messages computed at run time, not catalogue sources.
         self.fp_checks_list.setProperty("i18n_skip", True)
@@ -25239,6 +28532,8 @@ class MainWindow(QMainWindow):
         checks.toggled.connect(
             lambda opened: opened and QTimer.singleShot(0, self._fit_footprint_checks_height))
         column.addWidget(checks)
+        ipc = self._build_ipc_group()
+        column.addWidget(ipc)
         # Stretch 0: while «Proprietà» (stretch 1) is open it takes the free
         # height; once it is collapsed (fixed at its title) the free height
         # lands here, below the groups, which then sit packed at the top
@@ -25248,9 +28543,13 @@ class MainWindow(QMainWindow):
         # never take more than their content (Maximum). With «Proprietà»
         # closed, the free height otherwise went partly to «Controlli», which
         # showed its one row floating in an empty box (user report, 2026-11-12).
-        for group in (layers, drawing, checks):
+        for group in (layers, drawing, checks, ipc):
             group.setSizePolicy(group.sizePolicy().horizontalPolicy(), QSizePolicy.Policy.Maximum)
-        panel.setFixedWidth(250)
+        # The side panel width of the three tabs (item 6), one constant.
+        from .footprint_view import SIDE_PANEL_WIDTH_PX
+        panel.setFixedWidth(SIDE_PANEL_WIDTH_PX)
+        #: The footprint tab's side panel (item 6 compares the three tabs' panels).
+        self.fp_side_panel = panel
         self._fit_footprint_checks_height()
         self._fp_checks_timer = QTimer(self)
         self._fp_checks_timer.setSingleShot(True)
@@ -25261,6 +28560,329 @@ class MainWindow(QMainWindow):
         self._fp_layer_stack: list = []
         self._refresh_fp_active_layer_rows()
         return panel
+
+    # ── IPC-7351 (item 25) ──────────────────────────────────────────────────
+
+    #: Tooltip of the density level selector: B is the PROGRAM's default.
+    IPC_LEVEL_TOOLTIP = ("Livello di densità IPC-7351 delle piazzole. B è il valore predefinito del programma, "
+                         "non una raccomandazione: scegli il livello che il progetto della scheda richiede.")
+
+    def _build_ipc_group(self):
+        """@brief Build the collapsible «IPC-7351» group: level, status line, «Calcolo…», «Applica piazzole IPC».
+
+        @return The group (collapsed).
+        @note «Applica piazzole IPC» exists but stays disabled, its tooltip
+            saying why (`ipc_land_dialog.apply_refusal`): no calculation ever
+            replaces pads by itself.
+        """
+        from .collapsible_group import CollapsibleGroupBox
+        from .ipc_land_dialog import LEVEL_LABELS
+        group = CollapsibleGroupBox("IPC-7351", expanded=False)
+        group.setToolTip("Piazzole calcolate con le formule della norma IPC-7351 dalle quote con tolleranza "
+                         "del package: mostra i passaggi oppure il motivo per cui il calcolo non è possibile.")
+        body = QVBoxLayout(group.body)
+        body.setContentsMargins(0, 4, 0, 0)
+        body.setSpacing(4)
+        body.addWidget(QLabel("Livello di densità:"))
+        self.combo_ipc_level = QComboBox()
+        for key, label in LEVEL_LABELS:
+            self.combo_ipc_level.addItem(label, key)
+        # Entries AND tooltip translated by `_refresh_ipc_panel` from their
+        # sources, which the retranslation calls again on a language change
+        # (defect 3 of 2026-11-20: the tooltip was set raw, always Italian).
+        self.combo_ipc_level.setProperty("i18n_skip", True)
+        self.combo_ipc_level.activated.connect(self._on_ipc_level_chosen)
+        body.addWidget(self.combo_ipc_level)
+        self.label_ipc_status = QLabel()
+        self.label_ipc_status.setWordWrap(True)
+        # Composed at run time (`_refresh_ipc_panel`), not a catalogue key.
+        self.label_ipc_status.setProperty("i18n_skip", True)
+        self.label_ipc_status.setStyleSheet(f"color: {SUBTEXT};")
+        body.addWidget(self.label_ipc_status)
+        self.btn_ipc_audit = QPushButton("Calcolo…")
+        self.btn_ipc_audit.setToolTip("Tutti i passaggi del calcolo con le citazioni della norma, oppure "
+                                      "perché non si può fare.")
+        self.btn_ipc_audit.clicked.connect(self._show_ipc_audit)
+        body.addWidget(self.btn_ipc_audit)
+        self.btn_ipc_apply = QPushButton("Applica piazzole IPC")
+        self.btn_ipc_apply.setEnabled(False)
+        body.addWidget(self.btn_ipc_apply)
+        self.fp_ipc_group = group
+        #: The project's density level (`ipc_land_dialog.PROJECT_KEY`); None is the default.
+        self._ipc_density_level = getattr(self, "_ipc_density_level", None)
+        #: A stored level this version cannot use, saved back unchanged until the user picks one.
+        self._ipc_level_unusable = getattr(self, "_ipc_level_unusable", None)
+        self._refresh_ipc_panel()
+        return group
+
+    def _ipc_level(self) -> str:
+        """@brief The density level of the open project: the chosen one, else the program's default «B»."""
+        from .ipc_land_dialog import DEFAULT_LEVEL
+        return getattr(self, "_ipc_density_level", None) or DEFAULT_LEVEL
+
+    def _ipc_tables(self):
+        """@brief The IPC-7351 tables the calculation reads: the repository's (`ipc7351_tables.real_tables`)."""
+        from ..core.ipc7351_tables import real_tables
+        return real_tables()
+
+    def _ipc_status(self, lead_form=None):
+        """@brief `ipc_land_dialog.ipc_status` of the open package at the project's level.
+
+        @param lead_form Terminal form chosen in «Calcolo…», or None for the package's own.
+        """
+        from .ipc_land_dialog import ipc_status
+        return ipc_status(getattr(self, "package_geometry", None), self._ipc_level(), self.i18n.text,
+                          lead_form=lead_form, tables=self._ipc_tables())
+
+    def _refresh_ipc_panel(self) -> None:
+        """@brief Bring the «IPC-7351» group in line with the package, the level and the language.
+
+        @note Cheap: the calculator stops at the first value it lacks. The
+            «Applica piazzole IPC» button is never enabled (`apply_refusal`).
+        @note The level selector's tooltip is translated here (defect 3 of
+            2026-11-20): this method runs again on a language change.
+        @note A package whose DECLARED pad types are all through-hole
+            (`_ipc_not_applicable`) gets no SMD land calculation: the level
+            selector and «Calcolo…» are disabled and the status line says
+            why (defect 9 of 2026-11-20: a THT relay was asked for an SMD
+            terminal form). Decided from `PinSpec.pad_type`, never by name.
+        """
+        label = getattr(self, "label_ipc_status", None)
+        combo = getattr(self, "combo_ipc_level", None)
+        if label is None or combo is None:
+            return
+        from .ipc_land_dialog import LEVEL_LABELS, apply_refusal, status_line
+        level = self._ipc_level()
+        combo.blockSignals(True)
+        for index, (key, source) in enumerate(LEVEL_LABELS):
+            combo.setItemText(index, self.i18n.text(source))
+        combo.setCurrentIndex(max(0, combo.findData(level)))
+        combo.blockSignals(False)
+        combo.setToolTip(self.i18n.text(self.IPC_LEVEL_TOOLTIP))
+        not_applicable = self._ipc_not_applicable()
+        combo.setEnabled(not not_applicable)
+        audit = getattr(self, "btn_ipc_audit", None)
+        if audit is not None:
+            audit.setEnabled(not not_applicable)
+        if not_applicable:
+            label.setText(not_applicable)
+            self.btn_ipc_apply.setEnabled(False)
+            self.btn_ipc_apply.setToolTip(not_applicable)
+            return
+        status = self._ipc_status()
+        label.setText(status_line(status, self.i18n.text))
+        self.btn_ipc_apply.setEnabled(False)
+        self.btn_ipc_apply.setToolTip(apply_refusal(status, self.i18n.text))
+        # CONTRACT CHANGED (review M8, finding 4): the key, placeholder
+        # citation and repository path of the missing values are no longer
+        # written to the user's log; they go to the DEBUG level of `logging`
+        # once per session and content (coordinator decision: diagnostics
+        # only), «Calcolo…» names the missing keys only.
+        from .ipc_land_dialog import log_technical_details
+        seen = getattr(self, "_ipc_details_logged", None)
+        if seen is None:
+            seen = self._ipc_details_logged = set()
+        log_technical_details(status, seen)
+
+    def _on_ipc_level_chosen(self, index: int) -> None:
+        """@brief The user picked a density level: stored in the project, the status recomputed.
+
+        @param index Row of the level selector.
+        """
+        from .ipc_land_dialog import DEFAULT_LEVEL
+        level = self.combo_ipc_level.itemData(index)
+        if level == self._ipc_level() and getattr(self, "_ipc_level_unusable", None) is None:
+            return
+        self._ipc_density_level = None if level == DEFAULT_LEVEL else level
+        self._ipc_level_unusable = None
+        self._refresh_ipc_panel()
+        self._save_project_config()
+
+    def _load_ipc_density_level(self, state: dict) -> None:
+        """@brief Read the project's density level; an unusable stored value falls back to «B» and is kept as read.
+
+        @param state The project file's data; the key is `ipc_land_dialog.PROJECT_KEY`, absent for «B».
+        @note As the fabrication profile (`_load_fab_profile`, L9): a stored
+            value this version cannot use goes back to the file unchanged
+            until the user picks a level, and the fall-back is said.
+        """
+        from ..core.ipc7351_tables import LEVELS
+        from .ipc_land_dialog import DEFAULT_LEVEL, PROJECT_KEY
+        saved = state.get(PROJECT_KEY)
+        self._ipc_density_level = None
+        self._ipc_level_unusable = None
+        if saved is not None and saved != DEFAULT_LEVEL:
+            if saved in LEVELS:
+                self._ipc_density_level = saved
+            else:
+                self._ipc_level_unusable = deepcopy(saved)
+                self._append_log(tx("Livello di densità IPC-7351 del progetto non valido ({value!r}): si usa «B».",
+                                    value=saved))
+        self._refresh_ipc_panel()
+
+    #: Pad types whose copper is a surface land: the only pads the IPC-7351
+    #: SMD land formulas (gull wing, J lead, chip, no lead) describe. KiCad's
+    #: «connect» pad is a surface land without paste (edge contacts).
+    _IPC_SURFACE_PAD_TYPES = frozenset({"smd", "connect"})
+
+    def _ipc_not_applicable(self) -> str:
+        """@brief Why the IPC-7351 SMD land calculation does not apply to the open package ('' when it may).
+
+        @return '' when there is no package (the calculator says so itself)
+            or when at least one pad is a surface land
+            (`_IPC_SURFACE_PAD_TYPES`); else the translated reason, which
+            names the pads' declared type: every pad goes through the board.
+        @note Structural, from the DECLARED `PinSpec.pad_type` of every pad,
+            never from the part's name or family: a through-hole part has no
+            surface land for the SMD terminal forms to size. A mixed part
+            (THT pins and one SMD land) keeps the calculation.
+        """
+        package = getattr(self, "package_geometry", None)
+        pins = list(getattr(package, "pins", None) or ())
+        if package is None or not pins:
+            return ""
+        if any(getattr(pin, "pad_type", None) in self._IPC_SURFACE_PAD_TYPES for pin in pins):
+            return ""
+        return self.i18n.text(
+            "Non si applica: tutti i pad di questo package sono a foro passante, mentre il calcolo IPC-7351 "
+            "qui dimensiona solo piazzole SMD (ala di gabbiano, a J, chip, senza piedini). Foro e piazzola "
+            "dei pad THT si modificano nella finestra del pad (clic destro sul pad).")
+
+    def _show_ipc_audit(self) -> None:
+        """@brief «Calcolo…»: the read-only audit of the calculation, or exactly why there is none.
+
+        @note A package with through-hole pads only (`_ipc_not_applicable`)
+            opens no audit: the button is disabled, and a call from elsewhere
+            shows the reason in the status bar instead of asking for an SMD
+            terminal form.
+        """
+        from .ipc_land_dialog import IpcAuditDialog, declared_lead_form
+        reason = self._ipc_not_applicable()
+        if reason:
+            self.statusBar().showMessage(reason, 8000)
+            return
+        package = getattr(self, "package_geometry", None)
+        # The one mapping of declared terminal forms (`ipc_land_dialog.DECLARED_LEAD_FORMS`).
+        declared = declared_lead_form(package)
+        dialog = IpcAuditDialog(self, self.i18n.text, self._ipc_level(),
+                                lambda form: self._ipc_status(form), declared)
+        self._run_modal(dialog)
+
+    # ── Fabrication profile (item 23) ───────────────────────────────────────
+
+    #: Italian source of the profile row's tooltip. Truthful about today:
+    #: only the default profile is selectable, and the estimates are made by
+    #: the analysis, so a change never re-derives pads already estimated.
+    FAB_PROFILE_TOOLTIP = (
+        "Profilo con cui il programma stima i fori e le piazzole THT che il disegno non quota. Le "
+        "stime si fanno durante l'analisi: cambiare profilo non ricalcola i pad già stimati. Oggi è "
+        "selezionabile solo il profilo predefinito; gli altri mostrano quali valori mancano.")
+
+    def _fab_profile(self):
+        """@brief The project's fabrication profile (`fab_profiles.FabProfile`), the default when none is stored."""
+        from ..core import fab_profiles
+        try:
+            return fab_profiles.profile_by_name(getattr(self, "_fab_profile_name", None))
+        except (fab_profiles.ProfileUnknown, fab_profiles.ProfileNotSelectable):
+            return fab_profiles.DEFAULT_PROFILE
+
+    def _fill_fab_profile_combo(self) -> None:
+        """@brief List every fabrication profile in the side panel, the project's one current.
+
+        @note A profile that cannot be selected (values not transcribed) is
+            listed greyed out, with `ProfileNotSelectable`'s message as its
+            tooltip; labels and reasons are composed in the current language,
+            so a language change fills the combo again.
+        """
+        combo = getattr(self, "combo_fab_profile", None)
+        if combo is None:
+            return
+        from ..core import fab_profiles
+        current = self._fab_profile().name
+        blocked = combo.blockSignals(True)
+        try:
+            combo.clear()
+            for index, profile in enumerate(fab_profiles.available_profiles()):
+                combo.addItem(profile.display_label(), profile.name)
+                if profile.is_selectable():
+                    tip = self.i18n.text(self.FAB_PROFILE_TOOLTIP)
+                else:
+                    tip = str(fab_profiles.ProfileNotSelectable(profile))
+                    item = combo.model().item(index)
+                    if item is not None:
+                        item.setEnabled(False)
+                combo.setItemData(index, tip, Qt.ItemDataRole.ToolTipRole)
+                if profile.name == current:
+                    combo.setCurrentIndex(index)
+        finally:
+            combo.blockSignals(blocked)
+        combo.setToolTip(self.i18n.text(self.FAB_PROFILE_TOOLTIP))
+
+    def _on_fab_profile_chosen(self, index: int) -> None:
+        """@brief A profile picked in the side panel: stored in the project (never a pad re-derived).
+
+        @param index Row of the combo.
+        @note A profile that cannot be selected is refused with its reason
+            and the combo goes back to the project's profile (the greyed row
+            normally cannot be picked at all).
+        @note A stored profile this version could not use
+            (`_fab_profile_unusable`) is replaced by any pick, the default
+            included (review 2026-11-19 round 4, L9).
+        """
+        from ..core import fab_profiles
+        name = self.combo_fab_profile.itemData(index)
+        try:
+            profile = fab_profiles.profile_by_name(name)
+        except (fab_profiles.ProfileUnknown, fab_profiles.ProfileNotSelectable) as exc:
+            self._append_log(str(exc))
+            self._fill_fab_profile_combo()
+            return
+        # Picking the profile already in use changes nothing -- except over a
+        # stored profile this version cannot use (L9): the explicit pick of
+        # the default (the combo's `activated` fires for the same row too)
+        # is how the user replaces it.
+        if profile.name == self._fab_profile().name and getattr(self, "_fab_profile_unusable", None) is None:
+            return
+        self._fab_profile_name = None if profile.name == fab_profiles.DEFAULT_PROFILE_NAME else profile.name
+        self._fab_profile_unusable = None
+        # Only what is true today: the choice is stored; the pads already
+        # estimated are not derived again (no re-derivation exists).
+        self._append_log(tx("Profilo di fabbricazione del progetto: {profile}. I pad già stimati non cambiano.",
+                            profile=profile.display_label()))
+        self._save_project_config()
+
+    def _load_fab_profile(self, state: dict) -> None:
+        """@brief Read the project's fabrication profile; an unknown or unusable one falls back to the default.
+
+        @param state The project file's data; the key is `fab_profiles.PROJECT_KEY`,
+            absent for the default.
+        @note The fall-back is said in the log with the reason (an unknown
+            name, values not transcribed): the project then estimates with the
+            default profile, as every project saved before profiles existed.
+        @note CONTRACT CHANGED (review 2026-11-19 round 4, L9): the stored
+            value that cannot be used is KEPT as written
+            (`_fab_profile_unusable`) and saved back unchanged
+            (`_project_state`) until the user picks a profile in the side
+            panel: it was erased by the next save, so a profile not yet
+            selectable in this version (values not transcribed) or written
+            by a newer version was lost for good. Meanwhile the estimates use
+            the default, as the log line says.
+        """
+        from ..core import fab_profiles
+        saved = state.get(fab_profiles.PROJECT_KEY)
+        self._fab_profile_name = None
+        self._fab_profile_unusable = None
+        if saved is not None and saved != fab_profiles.DEFAULT_PROFILE_NAME:
+            try:
+                self._fab_profile_name = fab_profiles.profile_by_name(saved).name
+            except (fab_profiles.ProfileUnknown, fab_profiles.ProfileNotSelectable) as exc:
+                # Deep-copied: the project file's value, whatever its type,
+                # goes back to the file as it was read.
+                self._fab_profile_unusable = deepcopy(saved)
+                self._append_log(tx("Profilo di fabbricazione del progetto non usabile ({reason}): si usa "
+                                    "«{profile}».", reason=str(exc),
+                                    profile=fab_profiles.DEFAULT_PROFILE.display_label()))
+        self._fill_fab_profile_combo()
 
     def _fit_footprint_checks_height(self) -> None:
         """@brief Size the «Controlli» list to its rows, at least one and at most `_FP_CHECKS_MAX_ROWS`.
@@ -25497,6 +29119,27 @@ class MainWindow(QMainWindow):
         # Every redraw (commit, undo, redo, apply, discard, project switch,
         # language switch) shows the selection's current values (plan C2).
         self._refresh_fp_properties()
+        # The pads the cross-probe and the pin/pad table read (items 17 and
+        # 19): the footprint this redraw showed, whatever its kind, keyed to
+        # the inputs it was built from (`_probe_footprint_drawn`, review R3,
+        # M1: a pin header or castellated module has no package to key on,
+        # and its fields change without a redraw while the tab is hidden).
+        # The probe outlines of the cleared scene are drawn again on it.
+        self._fp_probe_footprint = footprint
+        self._fp_probe_drawn_for = (self.__dict__.get("_fp_drawing_inputs"),)
+        if self._probe_state()[0] == "footprint":
+            # A probe made by a pad selection follows that selection through
+            # the redraw (review of W5b, probe 3): a new analysis, an undo or
+            # a renumbering may have dropped it (`_fp_selected_pads` clears a
+            # selection made on other pads) or changed its numbers, and the
+            # pins and terminals must not stay ringed for pads no longer
+            # selected. Quiet: a redraw is no selection made by the user.
+            self._announce_footprint_pad_selection(announce=False)
+        self._draw_footprint_probe()
+        # An open pin/pad table shows the lists as they are now (review of
+        # W5b, table 7): a worker that finished under the modal table (an
+        # analysis, a footprint rewrite) changed the pads it lists.
+        self._refresh_open_pin_pad_table()
 
     # ── Reference image under the footprint drawing ─────────────────────────
 
@@ -25934,6 +29577,9 @@ class MainWindow(QMainWindow):
         timer = getattr(self, "_fp_checks_timer", None)
         if timer is not None:
             timer.stop()
+        # The «IPC-7351» group follows the package once the redraws rest,
+        # with the checks (item 25).
+        self._refresh_ipc_panel()
         lst.clear()
         built = self._fp_checks_pending
         #: Kept for a re-run in another interface language (`_on_language_changed`).
@@ -26014,12 +29660,18 @@ class MainWindow(QMainWindow):
         """
         targets = item.data(self._FP_CHECK_TARGETS_ROLE)
         if targets:
+            # A selection the user asked for: it takes the probe back from the symbol.
+            self._footprint_selection_by_user()
             pads, drawings = targets
             if drawings:
                 self._fp_selection.set_many(drawings)
                 self._fp_pad_selection.clear()
                 self._refresh_drawing_selection()
             elif pads and self.package_geometry is not None:
+                # A finding on a pad the exposed-pad writer added (a window,
+                # a via) names an index past the pins: its EP's lands are
+                # selected instead (item 11), never a pin read out of range.
+                pads = sorted({owner for pad in pads for owner in self._exposed_pad_owner_indices(int(pad))})
                 self._fp_pad_selection.set_many(pads)
                 self._fp_selection.clear()
                 self._refresh_drawing_selection()
@@ -26174,10 +29826,10 @@ class MainWindow(QMainWindow):
         @note Same rule as the symbol editor's `SymbolTab.edit_properties`:
             with selected drawings the first editable field of the
             «Proprietà» panel takes the focus (the group is expanded when
-            collapsed); with selected pads the FIRST one's dialog opens (pads
-            keep their dialog, as pins do; several selected pads open the
-            first, as the symbol editor opens the first of several pins:
-            contract 17, coordinator decision 2026-11-08); with nothing
+            collapsed); with one selected pad its dialog opens (pads keep
+            their dialog, as pins do), with several the multi-pad dialog
+            of their shared fields (`_edit_package_pads_dialog`; it was the
+            first pad's, contract 17, until item 9 of 2026-11-19); with nothing
             selected the drawing under the pointer opens «Proprietà elemento…».
         @note CONTRACT CHANGED (plan C2): the selection now wins over the
             hovered drawing; before, E opened the hovered drawing's dialog
@@ -26198,6 +29850,11 @@ class MainWindow(QMainWindow):
         if self._fp_selected_indices():
             return self._focus_fp_properties()
         pads = self._fp_selected_pads()
+        if len(pads) > 1:
+            # CONTRACT CHANGED (2026-11-19, item 9): several pads open ONE
+            # dialog of their shared fields, no longer the first pad's.
+            self._edit_package_pads_dialog(pads)
+            return True
         if pads:
             self._edit_package_pad(pads[0])
             return True
@@ -26270,6 +29927,9 @@ class MainWindow(QMainWindow):
         anchor_button = getattr(self, "btn_fp_anchor", None)
         if anchor_button is not None:
             anchor_button.setChecked(False)
+        pad_button = getattr(self, "btn_fp_add_pad", None)
+        if pad_button is not None:
+            pad_button.setChecked(False)
         self._refresh_draw_markers()
         self._update_fp_fill_enabled()
         self._refresh_fp_hint()
@@ -26294,6 +29954,15 @@ class MainWindow(QMainWindow):
         count = len(collector.points)
         if spec.key == self._ANCHOR_TOOL:
             label.setText(self.i18n.text(self._ANCHOR_TOOL_HINT))
+            return
+        if spec.key == self._PAD_ADD_TOOL:
+            label.setText(self.i18n.text(self._PAD_ADD_HINT))
+            return
+        if spec.key == self._PAD_RENUMBER_TOOL:
+            # The number the next click gives, as KiCad's renumber tool shows it.
+            label.setText(self.i18n.text(
+                "Clicca il pad che prende il numero {number}; Esc o il tasto destro per finire").format(
+                    number=self._renumber_next_text()))
             return
         # A keepout zone is clicked as a polygon: same steps.
         key = {"dimension_orthogonal": "dimension", "zone": "polygon"}.get(spec.key, spec.key)
@@ -26516,6 +30185,18 @@ class MainWindow(QMainWindow):
             # A point ON the picture, not on the grid: the image is what is measured.
             mm = _FP_PREVIEW_MM_TO_PX
             return [(round(point.x() / mm, 4), round(point.y() / mm, 4))]
+        if spec.key == self._PAD_RENUMBER_TOOL:
+            # The pad under the pointer is what a click names: the point itself, never moved by a snap.
+            self._fp_snap_hit = None
+            mm = _FP_PREVIEW_MM_TO_PX
+            return [(round(point.x() / mm, 4), round(point.y() / mm, 4))]
+        if spec.key == self._PAD_ADD_TOOL:
+            # A new pad lands where a dragged pad would (`_magnet_point`:
+            # a main-grid node within the magnet, a visible dot, else 0.01 mm).
+            self._fp_snap_hit = None
+            snapped, _snap = self._magnet_point(QPointF(point))
+            mm = _FP_PREVIEW_MM_TO_PX
+            return [(round(snapped.x() / mm, 4) + 0.0, round(snapped.y() / mm, 4) + 0.0)]
         self._fp_snap_hit = None
         if not free and self._fp_object_snap_on():
             hit = self._fp_object_snap(point.x() / _FP_PREVIEW_MM_TO_PX, point.y() / _FP_PREVIEW_MM_TO_PX, points)
@@ -26692,6 +30373,12 @@ class MainWindow(QMainWindow):
         if spec.key == self._MEASURE_KEY:
             self._fp_measure.points_changed(points)
             return
+        session = self._fp_renumber
+        if spec.key == self._PAD_RENUMBER_TOOL and session is not None:
+            # A NEW click (Backspace shortens the list: nothing to number).
+            if len(points) > session["clicks"]:
+                self._renumber_clicked(points[-1])
+            session["clicks"] = len(points)
         shown = getattr(self, "_fp_points_shown", 0)
         self._fp_points_shown = len(points)
         if points or shown:
@@ -26730,6 +30417,10 @@ class MainWindow(QMainWindow):
             self._draw_feedback_toast(self.i18n.text("Punto coincidente con il precedente."),
                                       self.i18n.text("Scegli un altro punto da misurare."))
             return
+        if spec.key == self._PAD_RENUMBER_TOOL:
+            # A second click on the very same point of a pad: nothing to say,
+            # the next number waits for the next pad.
+            return
         self._draw_feedback_toast(self.i18n.text(
             "Punto coincidente con il precedente."), self.i18n.text(
             "Con la griglia attiva i click si agganciano ai suoi nodi: "
@@ -26747,6 +30438,11 @@ class MainWindow(QMainWindow):
         """
         if spec.key == self._MEASURE_KEY:
             return self._fp_measure.finished(points, commit)
+        if spec.key == self._PAD_RENUMBER_TOOL:
+            # Escape, a right click, another tool or an undo: the pads keep
+            # the numbers already given (one undo step), the session ends.
+            self._finish_pad_renumber()
+            return False
         if commit:
             self._fp_skip_disarm = True
             try:
@@ -26781,6 +30477,9 @@ class MainWindow(QMainWindow):
         anchor_button = getattr(self, "btn_fp_anchor", None)
         if anchor_button is not None:
             anchor_button.setChecked(spec.key == self._ANCHOR_TOOL)
+        pad_button = getattr(self, "btn_fp_add_pad", None)
+        if pad_button is not None:
+            pad_button.setChecked(spec.key == self._PAD_ADD_TOOL)
 
     def tool_disarmed(self, spec) -> None:
         """@brief `ClickToolHost`: the tool ended by Escape or a hide; reset the draw state once.
@@ -26840,6 +30539,12 @@ class MainWindow(QMainWindow):
             self._cancel_footprint_drawing()
             if points:
                 self.set_footprint_anchor(*points[-1])
+            return
+        if tool == self._PAD_ADD_TOOL:
+            # Not a drawing: a new package pad at the snapped click (item 8).
+            self._cancel_footprint_drawing()
+            if points:
+                self._add_package_pad_at(*points[-1])
             return
         if tool in ("line", "polygon", "zone") and len(points) >= 4 and tuple(points[-1]) == tuple(points[0]):
             # Closed on its first point (`ToolSpec.close_after`): a polygon
@@ -27127,10 +30832,14 @@ class MainWindow(QMainWindow):
         """@brief The footprint edits the preview shows now (the draft), by reference.
 
         @return {"drawings", "texts", "pad_overrides", "package_pins",
-            "package_body", "anchor"}; "package_pins" is the list of the package pads
+            "package_body", "anchor", "package_exposed_pads"};
+            "package_exposed_pads" is `PackageGeometry.exposed_pads` (None
+            without treatments or package); "package_pins" is the list of the package pads
             and "package_body" its (length, width) in mm (`_package_body`),
             both None without a package; "anchor" the footprint anchor
-            (x, y) mm in generator coordinates (plan F2).
+            (x, y) mm in generator coordinates (plan F2);
+            "package_identity" the package's `_package_identity`, which no
+            edit changes: it binds a recovered draft to its package.
         @note Not copied: callers that keep it deep-copy it.
         """
         package = getattr(self, "package_geometry", None)
@@ -27139,7 +30848,46 @@ class MainWindow(QMainWindow):
                 "pad_overrides": self.header_pad_overrides,
                 "package_pins": list(package.pins) if package is not None else None,
                 "package_body": _package_body(package),
-                "anchor": tuple(getattr(self, "footprint_anchor", (0.0, 0.0)))}
+                "anchor": tuple(getattr(self, "footprint_anchor", (0.0, 0.0))),
+                # The exposed-pad treatments (item 11): a draft edit, undone
+                # together with the pads they name (`_rebind_package_pins`).
+                "package_exposed_pads": package.exposed_pads if package is not None else None,
+                "package_identity": self._package_identity(package)}
+
+    @staticmethod
+    def _package_identity(package):
+        """@brief What makes two package objects the same package for a recovered draft, whatever pads it has.
+
+        @param package PackageGeometry or None.
+        @return [family, origin, source view, orientation in degrees,
+            mirrored] as JSON values; None without a package.
+        @note Review 2026-11-19, H2: a crash draft may carry added, deleted
+            or renumbered pads, so the pad numbers can no longer tell whether
+            it belongs to the open package. These fields are the frame the
+            pad coordinates are expressed in (origin, view, orientation,
+            mirroring) and the package family: the analysis sets them and no
+            footprint edit changes them, and pads read back in another frame
+            would land elsewhere. Left out on purpose: the name (it follows
+            the project name, `_apply_project_state`, and the recovery files
+            already live in the project folder), the pads and the body sizes
+            (the editor changes them), the lead form and the height (answers
+            to questions change them on the same package).
+        @note LIMIT, stated: a new analysis of the same project that reads
+            the same family in the same frame gives the same identity, so a
+            kept draft of the earlier analysis stays recoverable onto it; its
+            pads are still re-validated (`_footprint_recovery_state`) and the
+            user chooses to recover it. Since review 2026-11-19 round 4 (M5)
+            a kept draft also carries the applied pads it was made on
+            (`_stamp_kept_draft`): when they differ from the pads applied
+            now, the offer says so and «Recupera bozza» asks before replacing
+            the pads (`_ask_stale_footprint_draft_pads`). A kept draft
+            written before the stamp existed is still judged by the identity
+            alone.
+        """
+        if package is None:
+            return None
+        return [str(package.family), str(package.origin), str(package.source_view),
+                round(float(package.orientation_deg or 0.0), 6), bool(package.mirrored)]
 
     def _sync_footprint_draft_package(self) -> None:
         """@brief Rebase the draft when an analysis replaced the package object.
@@ -27156,14 +30904,40 @@ class MainWindow(QMainWindow):
         if package is old_package:
             return
         self._fp_draft_package = package
+        # What referred to the replaced package's pads goes with it (review
+        # 2026-11-19): the pad «Aggiungi pad» copies (M2: another project's
+        # or analysis's pad was copied) and a «Rinumera pad…» session (L2:
+        # its next click edited the new package with no undo step, the
+        # history being dropped below). The first sync of a window (no
+        # previous package) replaces nothing.
+        # CONTRACT CHANGED (review 2026-11-19 round 4, M3): the pads the
+        # symbol editor's rows were numbered for (`_symbol_tab_pads`) are
+        # KEPT. They describe the editor's rows, not the package object:
+        # forgotten here, a pending symbol draft numbered for a renumbered
+        # draft was rebased by NUMBER onto the new package's pads (a reopen
+        # with the footprint draft only offered put pin 1's type on pad 2).
+        # `pad_renames` is structural (the same copper at the same place), so
+        # against unrelated pads it gives {} and nothing is renumbered. A
+        # switch to ANOTHER project forgets them (`_switch_project`).
+        if old_package is not None:
+            self._fp_pad_template = None
+            if getattr(self, "_fp_renumber", None) is not None:
+                self._fp_renumber = None
+                # The armed tool is disarmed on the next turn: this runs
+                # inside state reads and redraws (`_draw_preview`).
+                QTimer.singleShot(0, self._disarm_orphan_renumber_tool)
         applied = getattr(self, "_fp_applied", None)
         if applied is not None:
             dropped = (old_package is not None and applied["package_pins"] is not None
-                       and list(old_package.pins) != list(applied["package_pins"]))
+                       and (list(old_package.pins) != list(applied["package_pins"])
+                            or old_package.exposed_pads != applied.get("package_exposed_pads",
+                                                                       old_package.exposed_pads)))
             body_dropped = (old_package is not None and applied.get("package_body") is not None
                             and _package_body(old_package) != applied.get("package_body"))
             applied["package_pins"] = list(package.pins) if package is not None else None
             applied["package_body"] = _package_body(package)
+            applied["package_exposed_pads"] = package.exposed_pads if package is not None else None
+            applied["package_identity"] = self._package_identity(package)
             # Said, never silent: the edits belonged to the package the
             # analysis replaced, each kind named (review 2026-11-03, L10). The
             # KiCad tab, the recovery file and the buttons follow on the next
@@ -27179,6 +30953,14 @@ class MainWindow(QMainWindow):
             if dropped or body_dropped:
                 QTimer.singleShot(0, self._after_footprint_package_rebase)
         self._fp_drawings_undo, self._fp_drawings_redo = [], []
+        # The placements an undo could take back and the rows kept aside for
+        # pads a redo could bring back go with that history (review of H5,
+        # finding 3): after a new analysis or an answered question a kept
+        # name came back on a new pad of the same copper without the user
+        # names question, and an undo could put back a pinout of before the
+        # analysis.
+        self._symbol_placement_history = []
+        self._dropped_pin_rows = {}
         self._refresh_footprint_undo_buttons()
 
     def _after_footprint_package_rebase(self) -> None:
@@ -27214,9 +30996,18 @@ class MainWindow(QMainWindow):
     def _set_footprint_edit_state(self, state: dict) -> None:
         """@brief Make `state` (a deep copy of it) the draft the preview shows.
 
-        @param state Edit state as `_footprint_edit_state` returns it. Its
-            package pads are applied only to a package with the same pad
-            numbers, in the same order (never another package's pads).
+        @param state Edit state as `_footprint_edit_state` returns it, taken
+            from THIS package's draft: an undo or redo step, or the applied
+            state of «Annulla». Its package pads replace the package's, also
+            when pads were added, deleted or renumbered since.
+        @note CONTRACT CHANGED (2026-11-19, pad add/delete/renumber): the pads
+            were applied only when their numbers were the package's, in the
+            same order. That guard kept another package's pads out; it now
+            lives where such a state could come from: the history of a
+            replaced package is never stepped (`_step_footprint_history`
+            stops when `_sync_footprint_draft_package` dropped it), the
+            applied state is rebased by the same sync, and a recovered draft
+            is filtered on its own (`_footprint_state_from_json`).
         """
         self.footprint_drawings = deepcopy(state["drawings"])
         self.footprint_text_positions = deepcopy(state["texts"])
@@ -27225,17 +31016,37 @@ class MainWindow(QMainWindow):
         self.footprint_anchor = tuple(state.get("anchor", (0.0, 0.0)))
         pins = state.get("package_pins")
         package = self.package_geometry
-        if (package is not None and pins is not None and list(pins) != list(package.pins)
-                and [p.number for p in pins] == [p.number for p in package.pins]):
+        if package is not None and pins is not None and list(pins) != list(package.pins):
+            # The changes the derived map reports are not said (review of
+            # 2026-11-21, RK1-L2, kept silent on purpose): every recorded
+            # state carries its own treatments (`_footprint_edit_state`),
+            # which replace the derived ones just below, so an undo or redo
+            # restores the treatments exactly as they were and nothing was
+            # «followed» -- a line would describe a change that did not
+            # happen, and its «Ctrl+Z lo riporta» would point the wrong way.
             self._rebind_package_pins(pins)
+        if self.package_geometry is not None and "package_exposed_pads" in state:
+            # The state's own treatments, not the ones the pad rebind above
+            # derived: an undo brings back a treatment its pads' edit dropped.
+            exposed = state["package_exposed_pads"]
+            if exposed != self.package_geometry.exposed_pads:
+                self._rebind_package(exposed_pads=exposed)
         body = state.get("package_body")
         if self.package_geometry is not None and body is not None and body != _package_body(self.package_geometry):
             self._rebind_package_body(body)
 
-    def _rebind_package_pins(self, pins) -> None:
+    def _rebind_package_pins(self, pins, index_map=None) -> list:
         """@brief Give the package new pads by REBINDING it to a copy, never by mutating it.
 
         @param pins The new pad list.
+        @param index_map {old index: new index} the single edit KNOWS
+            (`footprint_pad_dialogs.in_place_index_map`, `removal_index_map`,
+            `append_index_map`); None derives it from the two pad lists (an
+            undo or redo step, a recovered draft). Re-review of 2026-11-21,
+            R2-M1, call sites of H2.
+        @return What the edit did to the exposed-pad treatments
+            (`_exposed_pads_following`): they follow renumbered pads and go
+            with pads that no longer exist, in the same copy.
         @note A worker started earlier may hold the package object (a
             generation started with no draft pending passes the live
             object): mutating it would let that worker see a later draft
@@ -27244,7 +31055,419 @@ class MainWindow(QMainWindow):
             parameters the 2D preview draws), so it is not mistaken for a
             package replaced by an analysis (`_sync_footprint_draft_package`).
         """
-        self._rebind_package(pins=list(pins))
+        old = self.package_geometry
+        exposed, changes = self._exposed_pads_following(old, pins, index_map)
+        self._rebind_package(pins=list(pins), exposed_pads=exposed)
+        return changes
+
+    def _exposed_pads_following(self, package, pins, index_map=None) -> tuple:
+        """@brief The package's exposed-pad treatments for a new pad list, and what happened to them.
+
+        @param package The package before the edit.
+        @param pins Its new pad list.
+        @param index_map {old index: new index} of a single edit, or None to
+            derive it (`footprint_pad_dialogs.exposed_pads_following`).
+        @return `footprint_pad_dialogs.exposed_pads_following`: (treatments
+            or None, [("renamed"|"dropped"|"detached"|"merged"|"left_not_smd",
+            old number, new number or None) | ("split", number, new numbers) |
+            ("not_smd"|"unfollowed", number, None) | ("exchanged"|"moved", old
+            numbers, new numbers) | ("moved_left_not_smd"|"moved_split"|
+            "moved_merged", old number, ...) | ("joined", EP number, index of
+            the land in `pins`)]), in the order the service documents, said by
+            `_log_exposed_pad_changes` (N1 of 2026-11-22: the cycle kinds).
+        @note CONTRACT CHANGED (re-review of 2026-11-21, R2-M1): the index
+            map of the edit is passed through. Derived from two lists of the
+            same length index by index, «delete pad 1, add pad 3» moved a
+            treatment onto a signal pin; each single edit now says which pad
+            became which.
+        @note Item 11: a treatment follows its pads when they are renumbered
+            and goes with them when no SMD pad carries its number any more,
+            in the same undo step as the pad edit (the edit state holds both).
+            Left as it was, `PackageGeometry.validate` refused it and a
+            project saved so could not be loaded.
+        """
+        from .footprint_pad_dialogs import exposed_pads_following
+        return exposed_pads_following(package.pins, list(pins), package.exposed_pads, self._pad_identity,
+                                      index_map=index_map)
+
+    def _package_with_pins(self, package, pins, index_map=None):
+        """@brief A copy of `package` with new pads, its exposed-pad treatments following them.
+
+        @param package The package (never mutated).
+        @param pins The new pad list.
+        @param index_map {old index: new index} of the edit, None to derive it.
+        @return The copy, for validating a pad edit before it is applied:
+            the same treatments `_rebind_package_pins` will give it (with the
+            same `index_map`).
+        """
+        exposed, _changes = self._exposed_pads_following(package, pins, index_map)
+        return replace(package, pins=list(pins), exposed_pads=exposed)
+
+    def _checked_pad_edit(self, package, pins, index_map=None):
+        """@brief The package a pad edit would give, checked as the writer will check it.
+
+        @param package The package before the edit (never mutated).
+        @param pins Its new full pad list.
+        @param index_map {old index: new index} the edit knows (part of the
+            memo key: another map follows the treatments elsewhere), None to
+            derive it.
+        @return The candidate (`_package_with_pins`), which passes
+            `pins_seen_from_top` (it runs `PackageGeometry.validate`) and the writer's
+            exposed-pad layout (`footprint_pad_dialogs.exposed_pad_build_error`).
+        @throws ValueError With the reason to show: the validation's, or the
+            writer's followed by the remedy naming «Pad esposto…».
+        @note One check for EVERY pad edit (dialog, turn, move, add, delete,
+            paste, array, renumber; review W5a, M2): `validate()` alone let a
+            land shrink under its vias, and «Applica» then saved a footprint
+            that did not generate.
+        @note Memoised on the package OBJECT and the pad list's value: the
+            edit paths check before `_edit_footprint_draft`, which checks the
+            same pads again (`_exposed_pads_refusal`, review M8 finding 1);
+            the second call costs one list comparison. Safe because a package
+            object is never mutated (`_rebind_package_pins`).
+        """
+        from .footprint_pad_dialogs import exposed_pad_build_error
+        pins = list(pins)
+        mapping = None if index_map is None else tuple(sorted(dict(index_map).items()))
+        memo = getattr(self, "_checked_pad_edit_memo", None)
+        if memo is not None and memo[0] is package and memo[1] == pins and memo[3] == mapping:
+            return memo[2]
+        candidate = self._package_with_pins(package, pins, index_map)
+        # `pins_seen_from_top` validates the geometry first (one scan).
+        error = exposed_pad_build_error(candidate, candidate.pins_seen_from_top())
+        if error:
+            raise ValueError(error + " " + self.i18n.text(
+                "Adatta o rimuovi prima il trattamento con «Pad esposto…» (clic destro sul pad), poi ripeti "
+                "la modifica."))
+        self._checked_pad_edit_memo = (package, pins, candidate, mapping)
+        return candidate
+
+    def _package_changed_during_modal(self, package, refusal: str, *, treatments_too: bool = False) -> bool:
+        """@brief Whether an answer computed on `package` before a modal must be dropped, the reason in a toast.
+
+        @param package The package object read BEFORE the modal (dialog,
+            question, menu) opened.
+        @param refusal Translated sentence of the toast when the answer is
+            dropped (`_modal_package_changed_text`, or the pad menu's own).
+        @param treatments_too True when the answer was computed from the
+            exposed-pad treatments as well («Pad esposto…»); False for an
+            answer computed from the pads and their frame only.
+        @return False when the answer still fits the package open now: the
+            same object, or -- with `treatments_too` False -- a package equal
+            to it in every field but the treatments. True otherwise: nothing
+            may be applied, the toast said why and named the remedy.
+        @note Review M8, finding 1 (the class W5a M3 closed for «Pad
+            esposto…» only): every pad path that reads the package and a pad
+            index, then opens a modal, then edits the draft must ask this
+            AFTER the modal. Qt keeps delivering worker signals while a modal
+            runs, so an analysis can replace the package meanwhile, and the
+            old pad index or pad list then names other pads.
+        @note Why the treatments may differ for a pad answer: the pad dialog
+            holds its own «Pad esposto…» button, whose edit rebinds the
+            package to a copy with new treatments while the pad dialog is
+            still open. The pad answer depends on the pads and the frame
+            only, and the treatments of the package open now are checked
+            again with it (`_checked_pad_edit`, `_exposed_pads_refusal`).
+            Structural (dataclass equality on every other field), not a
+            tolerance.
+        """
+        current = getattr(self, "package_geometry", None)
+        if current is package:
+            return False
+        if current is not None and package is not None:
+            compared = current if treatments_too else replace(current, exposed_pads=package.exposed_pads)
+            if compared == package:
+                return False
+        self._draw_feedback_toast(self.i18n.text("Modifica scartata."), refusal)
+        return True
+
+    def _modal_package_changed_text(self, title: str) -> str:
+        """The toast of an answer dropped by `_package_changed_during_modal`; `title` is the modal's window title."""
+        return self.i18n.text(
+            "Il package è cambiato mentre era aperta la finestra «{dialog}» (una nuova analisi o un'altra "
+            "modifica): la risposta non è stata applicata. Riapri la finestra dal pad e ripeti la "
+            "modifica.").format(dialog=title)
+
+    def _log_exposed_pad_changes(self, changes) -> None:
+        """@brief Say in the log what a pad edit did to the exposed-pad treatments.
+
+        @param changes The list `_exposed_pads_following` returned.
+        @note Re-review of 2026-11-21, R2-M2: a «joined» change (an SMD pad
+            that took a treated number without being one of its lands) is
+            said with the way to include it; it fell into the «removed»
+            wording before. The «dropped» wording no longer says that no SMD
+            pad carries the number (false since F6-2: a signal pin may keep
+            it while every treated land is gone).
+        @note Review of the third round, 2026-11-21, M3-M2 (P3-M1 on the log
+            side): «dropped» claimed that no land was left when the lands
+            existed (two treatments on one number, lands renumbered apart,
+            lands turned through-hole). The service now emits «dropped» only
+            when no land of the treatment remains, and three kinds of their
+            own, each said with its own text that never claims the lands are
+            gone: ("merged", old number, target number) -- the lands now
+            carry another treatment's number and join that treatment;
+            ("split", number, new numbers) -- the lands carry several
+            numbers, none of them `number`; the treatment goes to the group
+            of the first new number and the others are left untreated;
+            ("not_smd", number, None) -- every land became a
+            non-SMD pad. A kind this window does not know is said with a
+            neutral line that sends the user to «Pad esposto…», never with a
+            wording that could be false.
+        @note Review of 2026-11-21, Q4-M1: a "split" names the number that
+            now carries the treatment (its first number, chosen by the
+            service), never «the most numerous group», which was false on a
+            tie (parts numbered 11/12/13). A "split" IMMEDIATELY followed by
+            the "merged" of the same treatment (the group that took it then
+            joined another treatment) is said as ONE line: the parts of the
+            carrier number pass to that treatment, the others are left
+            untreated -- no «stays» line contradicted by the next one. The
+            «split with the number kept» wording is gone (Q4-L1): the
+            service says that case as "detached", never as "split".
+        @note Q4-L3 and Q4-L4: ("left_not_smd", EP number, land number) --
+            one land is no longer SMD and left the treatment, which stays on
+            the others; ("unfollowed", number, None) -- a map derived from
+            two pad lists could not follow the lands while some pads are not
+            explained by it: the treatment went, and the line says it could
+            not be followed, never that no part is left.
+        @note RK1-M1 (review of 2026-11-21): a "left_not_smd" says that the
+            treatment stays on the other parts only when no other change of
+            the same treatment follows it; else a neutral line, and the
+            change that follows tells what became of the other parts.
+        @note RK1-L2: the lines are composed by `_exposed_pad_change_lines`,
+            which the recovery of a draft uses too (`_recovered_exposed_pads`).
+        @note RL1-L1 (review of 2026-11-21): ("exchanged", old numbers, new
+            numbers) -- treatments that exchanged numbers in a cycle -- is
+            said as ONE line listing every move «old → new»; the service
+            orders a chain of renames so that a number is never named in its
+            old meaning after a line that handed it out.
+        @note N1 (review of 2026-11-22): a cycle whose old and new numbers
+            are not the same set (it closes through a merged treatment) is
+            ("moved", ...), and the members' other changes after it are the
+            «moved_*» kinds, whose lines mark an old number with «prima».
+        """
+        for line in MainWindow._exposed_pad_change_lines(self.i18n, changes):
+            self._append_log(line)
+
+    @staticmethod
+    def _exposed_pad_change_lines(i18n, changes) -> list:
+        """@brief The translated lines that say what a pad edit did to the exposed-pad treatments.
+
+        @param i18n The translator (`MainWindow.i18n`; its `text` turns an
+            Italian source into the interface language).
+        @param changes The list `_exposed_pads_following` returned.
+        @return One line per change, in order; a "split" immediately
+            followed by the "merged" of the same treatment gives ONE line
+            (`_log_exposed_pad_changes` explains every wording), and a run
+            of equal consecutive changes or lines gives ONE line carrying
+            the count of pads it stands for, «(N pad)» (RN1-3).
+        @note N1 (review of 2026-11-22): ("moved", old numbers, new numbers)
+            -- treatments whose moves close a cycle that is not an exchange
+            (one merged onto a number another one moved to, or split parts
+            given another member's old number) -- is said as ONE line listing
+            every move «old → new», never as an exchange; since RN1-1 the
+            service lists only the members that survive (the line says each
+            «follows its pads», false for a merged one); the members' other
+            changes follow as "moved_split", "moved_left_not_smd" and
+            ("moved_merged", old, (target, survivor's old number)), whose
+            lines mark every number before the edit «prima» (before): after
+            the line of the moves an unmarked number reads in its new
+            meaning. "moved_merged" names the survivor by its old number
+            only when it differs from the target.
+        @note RN1-3 (review of 2026-11-22): a change said once per land
+            («detached», «left_not_smd», «moved_left_not_smd») repeated the
+            same line once per part -- a cycle of 50 exposed pads gave runs
+            of equal lines. Whatever the kind, a run of EQUAL consecutive
+            changes is said once; a change looks ahead past its own run (a
+            «left_not_smd» followed only by equal ones is the last change of
+            its treatment). Then a run of equal consecutive LINES is said
+            once too: it catches changes that differ only in a field their
+            line does not show -- today only «joined» pads of one number
+            (the change holds the pad's index, the line only its number),
+            each a run of one change. Every change a merged line stands for
+            is about one pad, so the line carries «(N pad)» («({count}
+            pad)» in the catalog) before its final full stop, where it reads
+            as part of the sentence and not as «logged N times».
+        """
+        # Runs of equal consecutive changes: [change, count], said once each.
+        runs: list = []
+        for change in changes:
+            change = tuple(change)
+            if runs and runs[-1][0] == change:
+                runs[-1][1] += 1
+            else:
+                runs.append([change, 1])
+        changes = [change for change, _count in runs]
+        # [text, count] per line said; equal consecutive lines add up.
+        said: list = []
+        position = 0
+        while position < len(changes):
+            kind, old, new = changes[position]
+            count = runs[position][1]
+            position += 1
+            lines = []
+            if kind == "joined":
+                lines.append(i18n.text(
+                    "Footprint: il pad SMD ora numerato {number} non fa parte del pad esposto {number} e resta "
+                    "senza finestre di pasta e via termiche. Per includerlo: clic destro sul pad, «Pad "
+                    "esposto…», spunta la sua parte.").format(number=old))
+            elif kind == "renamed":
+                lines.append(i18n.text(
+                    "Footprint: il trattamento del pad esposto {old} segue il pad, ora numerato {new}.").format(
+                        old=old, new=new))
+            elif kind == "exchanged":
+                # Treatments that exchanged numbers in a cycle (RL1-L1): one
+                # line names every move, since a «renamed» per treatment
+                # would name each number in both meanings, one line apart.
+                olds, news = [str(number) for number in (old or ())], [str(number) for number in (new or ())]
+                lines.append(i18n.text(
+                    "Footprint: i pad esposti {numbers} si sono scambiati i numeri e ogni trattamento segue il "
+                    "suo pad ({moves}: numero di prima → numero attuale).").format(
+                        numbers=", ".join(olds), moves=", ".join(f"{a} → {b}" for a, b in zip(olds, news))))
+            elif kind == "moved":
+                # Treatments whose moves close a cycle without being an
+                # exchange (one moved onto a number another one merged into,
+                # or onto a number handed to split parts; N1): one line lists
+                # every move «before → after», never «exchanged».
+                olds, news = [str(number) for number in (old or ())], [str(number) for number in (new or ())]
+                lines.append(i18n.text(
+                    "Footprint: i trattamenti dei pad esposti seguono i loro pad ({moves}: numero di prima → "
+                    "numero attuale).").format(moves=", ".join(f"{a} → {b}" for a, b in zip(olds, news))))
+            elif kind == "moved_merged":
+                # A member of a group of moves merged into another treatment
+                # (N1): the numbers before the edit are marked «prima».
+                pair = tuple(new) if isinstance(new, (tuple, list)) else (new,)
+                target = pair[0] if pair else ""
+                survivor = pair[1] if len(pair) > 1 else None
+                if survivor is None or str(survivor) == str(target):
+                    # The survivor kept its number: «pad esposto {target}» has one meaning.
+                    lines.append(i18n.text(
+                        "Footprint: le parti che prima erano del pad esposto {old} e ora sono numerate {target} "
+                        "passano al trattamento del pad esposto {target} (le sue finestre di pasta e via "
+                        "termiche); il trattamento che prima era del pad esposto {old} non c'è più (Ctrl+Z lo "
+                        "riporta).").format(old=old, target=target))
+                else:
+                    lines.append(i18n.text(
+                        "Footprint: le parti che prima erano del pad esposto {old} e ora sono numerate {target} "
+                        "passano al trattamento che prima era del pad esposto {survivor}, ora numerato {target} "
+                        "(le sue finestre di pasta e via termiche); il trattamento che prima era del pad esposto "
+                        "{old} non c'è più (Ctrl+Z lo riporta).").format(old=old, target=target, survivor=survivor))
+            elif kind == "moved_split":
+                # The parts of a member of a group of moves left on other
+                # numbers (N1): the move itself was said by the line of the
+                # moves; the number before the edit is marked «prima».
+                numbers = [str(number) for number in (new or ())]
+                lines.append(i18n.text(
+                    "Footprint: le parti ora numerate {others}, che prima erano del pad esposto {old}, non "
+                    "seguono il suo trattamento e restano senza finestre di pasta e via termiche (Ctrl+Z le "
+                    "riporta).").format(old=old, others=", ".join(numbers[1:])))
+            elif kind == "moved_left_not_smd":
+                # A land of a member of a group of moves is no longer SMD (N1).
+                lines.append(i18n.text(
+                    "Footprint: il pad ora numerato {new}, che prima era del pad esposto {old}, non è più un pad "
+                    "SMD e lascia il suo trattamento: finestre di pasta e via termiche valgono solo per i pad "
+                    "SMD (Ctrl+Z lo riporta).").format(old=old, new=new))
+            elif kind == "detached":
+                # One land of a split EP renumbered alone (W5a, L5).
+                lines.append(i18n.text(
+                    "Footprint: il pad ora numerato {new} non fa più parte del pad esposto {old} e perde "
+                    "finestre di pasta e via termiche (Ctrl+Z lo riporta).").format(old=old, new=new))
+            elif kind == "merged":
+                # The lands took the number of another treatment, which is
+                # kept: they now carry ITS windows and vias (M3-M2).
+                lines.append(i18n.text(
+                    "Footprint: le parti del pad esposto {old} ora sono numerate {target}, come il pad esposto "
+                    "{target}: passano al suo trattamento (finestre di pasta e via termiche del pad esposto "
+                    "{target}) e il trattamento del pad esposto {old} non c'è più (Ctrl+Z lo riporta).").format(
+                        old=old, target=new))
+            elif kind == "split":
+                # No land kept the number (the service says a kept number as
+                # "detached"): the first number is the carrier the service
+                # chose, the others are left untreated (Q4-M1).
+                numbers = [str(number) for number in (new or ())]
+                target, others = (numbers[0] if numbers else ""), ", ".join(numbers[1:])
+                following = changes[position] if position < len(changes) else None
+                if following is not None and following[0] == "merged" and following[1] == old:
+                    # The carrier group then joined another treatment: one
+                    # account of both changes, the "merged" consumed here.
+                    position += 1
+                    lines.append(i18n.text(
+                        "Footprint: le parti del pad esposto {number} ora hanno numeri diversi ({numbers}): le "
+                        "parti numerate {target} passano al trattamento del pad esposto {target} (finestre di "
+                        "pasta e via termiche del pad esposto {target}); le parti numerate {others} restano "
+                        "senza finestre di pasta e via termiche; il trattamento del pad esposto {number} non "
+                        "c'è più (Ctrl+Z lo riporta).").format(
+                            number=old, numbers=", ".join(numbers), target=following[2], others=others))
+                else:
+                    lines.append(i18n.text(
+                        "Footprint: le parti del pad esposto {number} ora hanno numeri diversi ({numbers}): il "
+                        "trattamento passa alle parti numerate {target}; le parti numerate {others} restano "
+                        "senza finestre di pasta e via termiche (Ctrl+Z le riporta).").format(
+                            number=old, numbers=", ".join(numbers), target=target, others=others))
+            elif kind == "left_not_smd":
+                # One land of several is no longer SMD (Q4-L3). The service
+                # lists a treatment's changes together, its "left_not_smd"
+                # first: when another change of the same treatment follows
+                # (a split, a merge, a rename, a detached land, another land
+                # no longer SMD), «the treatment stays on the other parts»
+                # would be contradicted or incomplete, so the line is neutral
+                # and the next one tells what became of the others (RK1-M1).
+                following = changes[position] if position < len(changes) else None
+                if following is not None and following[0] != "joined" and following[1] == old:
+                    lines.append(i18n.text(
+                        "Footprint: il pad numerato {new} non è più un pad SMD e lascia il pad esposto {old}: "
+                        "finestre di pasta e via termiche valgono solo per i pad SMD (Ctrl+Z lo "
+                        "riporta).").format(old=old, new=new))
+                else:
+                    lines.append(i18n.text(
+                        "Footprint: il pad numerato {new} non è più un pad SMD e lascia il pad esposto {old}: "
+                        "finestre di pasta e via termiche valgono solo per i pad SMD; il trattamento resta "
+                        "sulle altre parti (Ctrl+Z lo riporta).").format(old=old, new=new))
+            elif kind == "unfollowed":
+                # A derived map lost the lands while unexplained pads exist (Q4-L4).
+                lines.append(i18n.text(
+                    "Footprint: trattamento del pad esposto {number} rimosso: le sue parti non sono state "
+                    "riconosciute fra i pad dopo le modifiche (forse spostate e insieme ridimensionate o "
+                    "rinumerate). Se ci sono ancora, dichiaralo di nuovo con clic destro sul pad, «Pad "
+                    "esposto…» (Ctrl+Z lo riporta).").format(number=old))
+            elif kind == "not_smd":
+                lines.append(i18n.text(
+                    "Footprint: trattamento del pad esposto {number} rimosso: le sue parti non sono più pad "
+                    "SMD, e finestre di pasta e via termiche valgono solo per i pad SMD (Ctrl+Z lo "
+                    "riporta).").format(number=old))
+            elif kind == "dropped":
+                lines.append(i18n.text(
+                    "Footprint: trattamento del pad esposto {number} rimosso: nessuna delle sue parti è "
+                    "rimasta (Ctrl+Z lo riporta).").format(number=old))
+            else:
+                # A kind added to the service later: a neutral line, never a
+                # wording that could be false.
+                lines.append(i18n.text(
+                    "Footprint: il trattamento del pad esposto {number} è cambiato con la modifica dei pad: "
+                    "controllalo con clic destro sul pad, «Pad esposto…».").format(number=old))
+            for text in lines:
+                if said and said[-1][0] == text:
+                    said[-1][1] += count
+                else:
+                    said.append([text, count])
+        return [text if count == 1 else MainWindow._with_pad_count(i18n, text, count) for text, count in said]
+
+    @staticmethod
+    def _with_pad_count(i18n, text: str, count: int) -> str:
+        """@brief A register line that stands for `count` equal one-pad changes, with that count in it.
+
+        @param i18n The translator (`MainWindow.i18n`).
+        @param text The translated line.
+        @param count How many equal changes (one pad each) the line stands
+            for, 2 or more.
+        @return The line with «({count} pad)» translated, placed before its
+            final full stop when it ends with one (so it reads as part of
+            the sentence), else at its end.
+        """
+        suffix = i18n.text("({count} pad)").format(count=count)
+        text = text.rstrip()
+        if text.endswith("."):
+            return f"{text[:-1]} {suffix}."
+        return f"{text} {suffix}"
 
     def _sync_body_fields(self, body) -> None:
         """@brief Show a package body (length, width) in mm in the body fields.
@@ -27294,16 +31517,38 @@ class MainWindow(QMainWindow):
 
         @param changes Subset of the edit-state keys with their new values
             ("package_pins": the full new pad list of the package;
-            "package_body": its new (length, width) in mm).
+            "package_body": its new (length, width) in mm;
+            "package_exposed_pads": its exposed-pad treatments, a tuple or
+            None). New pads without "package_exposed_pads" carry the
+            treatments along (`_rebind_package_pins`), said in the log.
+            "package_pin_map" is not a state key: the {old index: new index}
+            map of the pad edit that "package_pins" makes, passed to
+            `_rebind_package_pins` (re-review of 2026-11-21, R2-M1); absent,
+            the map is derived from the two pad lists.
         @param history "push" records the previous state for undo and clears
             redo; "none" records nothing.
-        @return True.
+        @return True when the draft took the changes; False when new
+            exposed-pad treatments, or new pads whose derived treatments the
+            writer would not build, were refused (nothing changed, a toast
+            says why). CONTRACT CHANGED (review M8, finding 1): new pads
+            without treatments of their own could not be refused before.
         @note The first edit after an apply captures the applied state
             (`_fp_applied`). Nothing is written to the project file or the
             .kicad_mod: «Applica» does (`apply_footprint_draft`). The draft
             is checkpointed to the recovery file (`_checkpoint_footprint_draft`).
+        @note Treatments given in "package_exposed_pads" that differ from the
+            package's are checked against the package they are applied to --
+            the new pads and body of the same `changes` included -- with the
+            validation and the writer's layout (`_exposed_pads_refusal`),
+            BEFORE anything changes (review W5a, M3): a treatment made for
+            another package must never reach the draft, and from there the
+            project file.
         """
         self._sync_footprint_draft_package()
+        refusal = self._exposed_pads_refusal(changes)
+        if refusal:
+            self._draw_feedback_toast(self.i18n.text("Modifica scartata."), refusal)
+            return False
         before = deepcopy(self._footprint_edit_state())
         if self._fp_applied is None:
             self._fp_applied = deepcopy(before)
@@ -27318,14 +31563,71 @@ class MainWindow(QMainWindow):
             elif key == "anchor":
                 self.footprint_anchor = tuple(value)
             elif key == "package_pins" and self.package_geometry is not None and value is not None:
-                self._rebind_package_pins(value)
+                followed = self._rebind_package_pins(value, changes.get("package_pin_map"))
+                if "package_exposed_pads" not in changes:
+                    # Said once the edit is made: the treatments followed it.
+                    self._log_exposed_pad_changes(followed)
             elif key == "package_body" and self.package_geometry is not None and value is not None:
                 self._rebind_package_body(value)
+        if "package_exposed_pads" in changes and self.package_geometry is not None:
+            # After the pads, whatever the order of `changes`: the treatments
+            # given win over the ones the pad rebind derived.
+            self._rebind_package(exposed_pads=changes["package_exposed_pads"])
         if history == "push":
             self._fp_drawings_undo.append(before)
             self._fp_drawings_redo.clear()
         self._footprint_draft_changed()
         return True
+
+    def _exposed_pads_refusal(self, changes: dict) -> str:
+        """@brief Why the exposed-pad treatments of a draft edit cannot be taken ('' when they can).
+
+        @param changes The `_edit_footprint_draft` changes.
+        @return '' without a package, or with the package's own treatments
+            and pads; without "package_exposed_pads", '' unless the new pads
+            fail `_checked_pad_edit` (see below); else '' when the package the edit
+            leads to (its new pads and body included) validates and the
+            writer lays every treatment out
+            (`footprint_pad_dialogs.exposed_pad_build_error`), or the reason.
+        @note Treatments equal to the package's, with the package's pads, are
+            not judged: this edit does not introduce them (a recovered draft
+            keeping the open package's pads and treatments must not be
+            refused for them).
+        @note New pads WITHOUT "package_exposed_pads" (review M8, finding 1):
+            `_rebind_package_pins` derives the treatments of the package open
+            now for them, so they are checked here with `_checked_pad_edit`
+            -- the package the edit leads to must build -- even when the
+            caller checked another package before a modal. Not judged when
+            the package has no treatment: nothing is derived then.
+        """
+        package = getattr(self, "package_geometry", None)
+        if package is None:
+            return ""
+        pins = changes.get("package_pins")
+        if "package_exposed_pads" not in changes:
+            if pins is None or not package.exposed_pads or list(pins) == list(package.pins):
+                return ""
+            try:
+                self._checked_pad_edit(package, pins, changes.get("package_pin_map"))
+            except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError) as exc:
+                return str(exc)
+            return ""
+        exposed = changes["package_exposed_pads"]
+        if exposed == package.exposed_pads and (pins is None or list(pins) == list(package.pins)):
+            return ""
+        from ..core.exposed_pad import normalised_exposed_pads
+        from .footprint_pad_dialogs import exposed_pad_build_error
+        try:
+            candidate = package
+            if pins is not None:
+                candidate = replace(candidate, pins=list(pins))
+            body = changes.get("package_body")
+            if body is not None:
+                candidate = replace(candidate, body_length_mm=float(body[0]), body_width_mm=float(body[1]))
+            candidate = replace(candidate, exposed_pads=normalised_exposed_pads(exposed))
+            return exposed_pad_build_error(candidate, candidate.pins_seen_from_top())
+        except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError) as exc:
+            return str(exc)
 
     def _step_footprint_history(self, source: list, target: list) -> bool:
         """@brief Move one step of the footprint history (undo: source=undo, target=redo).
@@ -27344,6 +31646,12 @@ class MainWindow(QMainWindow):
             return False
         self._cancel_footprint_drawing()
         self._sync_footprint_draft_package()
+        if source is not self._fp_drawings_undo and source is not self._fp_drawings_redo:
+            # The sync above dropped the history of a package an analysis
+            # replaced: `source` is that old list, whose states hold the old
+            # package's pads, and none of them is stepped to.
+            self._refresh_footprint_undo_buttons()
+            return False
         current = deepcopy(self._footprint_edit_state())
         if self._fp_applied is None:
             self._fp_applied = deepcopy(current)
@@ -27423,14 +31731,41 @@ class MainWindow(QMainWindow):
             question of `_on_library_root_changed`): the project file is
             written there explicitly (`_write_project_config_at`).
         @return True when nothing was pending or the draft was saved; False
-            when the project file could not be written (the draft is kept,
-            like `SymbolTab.reject_apply`, and the user is told).
+            when the project file could not be written, or when renumbered
+            pads would take numbers the pinout gives to other pins (the
+            draft is kept, like `SymbolTab.reject_apply`, and the user is
+            told).
         @note One project write, then one rewrite through
             `_schedule_footprint_rewrite` (deferred, coalesced, never while a
             worker runs or an analysis pipeline owns the output; a pad edit
             rewrites even before a .kicad_mod exists, as before). The undo
             history is kept, as in the symbol editor: undoing after an apply
             starts a new draft over the new applied state.
+        @note Review of H2 (2026-11-20, finding 2): a pad edit also stores, in
+            the same project write, the places `symbol.place_added_pins` gives
+            the symbol pins on a body of fixed size
+            (`_placed_pinout_for_applied_pads`), so the pins already in the
+            symbol keep their points after a restart; a failed write puts the
+            pinout back with everything else.
+        @note CONTRACT CHANGED (review of H3, 2026-11-20, finding 7): an apply
+            that brings the pads back to what they were before one or more
+            applies that stored a placement (Ctrl+Z, then «Applica»), with no
+            pin moved, added or removed in the symbol since, puts back the
+            pinout those applies replaced (`_undone_symbol_placement`): the
+            body grown for the removed pads shrinks again. The undo left the
+            grown body and the rows of the removed pads before; an undo the
+            symbol was edited after still does (the next footprint rewrite
+            drops the rows, `_reconcile_pinout_with_written_footprint`).
+        @note Review of H3, finding 1: the symbol editor is reloaded after
+            every apply (a read: it stores nothing), so its drawing, the
+            evidence of the next placement, names the pads just applied.
+        @note CONTRACT CHANGED (review of H4, 2026-11-20, findings 3 and 4):
+            a pad apply that leaves the pinout as it is, while placements are
+            on record, is recorded as a pass-through link, so an undo of
+            added pads across a later nudge still puts the pinout back; the
+            rows such an undo removes keep their user data aside
+            (`_keep_dropped_pin_rows`, logged) and get it back when a redo
+            returns the same pads (`_returning_pin_rows`, logged).
         """
         if not self.has_pending_footprint_edits():
             self._fp_applied = None
@@ -27438,6 +31773,37 @@ class MainWindow(QMainWindow):
             self._refresh_footprint_draft_notice()
             return True
         self._cancel_footprint_drawing()
+        # Renumbered pads take their pins with them (item 9): the pinout rows,
+        # the user's and the analysis's pin names move to the new numbers in
+        # the same save, so the symbol applied next to this footprint keeps
+        # the names. They are keyed by the APPLIED numbers (the symbol
+        # editor's rows are brought back to them, `_apply_symbol_pinout`), so
+        # this is the one rename they get. Decided before anything changes:
+        # a refusal leaves the window exactly as it was.
+        from ..core.pad_numbering import natural_key, renamed_rows
+        renames = self._fp_pad_renames()
+        renamed = None
+        if renames:
+            rows = [row for row in self.pinout or () if isinstance(row, dict)]
+            renamed = renamed_rows(rows, renames)
+            if renamed is None:
+                # CONTRACT CHANGED (review 2026-11-19, H1): the pinout stayed
+                # as it was while its pads changed numbers, so every name of
+                # a renumbered pad silently named another pad. Refused,
+                # draft kept, with the pins that collide.
+                taken = sorted({_pin_key(row.get("pin")) for row in rows} & set(renames.values())
+                               - set(renames), key=natural_key)
+                QMessageBox.warning(self, self.i18n.text("Errore"), self.i18n.text(
+                    "Modifiche al footprint non applicate: i pad rinumerati ({pairs}) prenderebbero "
+                    "numeri che il pinout dà già a pin senza pad ({pins}). Rinumera quei pad con altri "
+                    "numeri, oppure annulla la rinumerazione (Ctrl+Z), togli quei pin nella scheda "
+                    "Simbolo («Rimuovi i pin assenti dal footprint») e applica il simbolo prima di "
+                    "rinumerare.").format(
+                        pairs=", ".join(f"{old} → {new}" for old, new in sorted(renames.items())),
+                        pins=", ".join(taken)))
+                return False
+            if self.pinout is None or renamed == rows:
+                renamed = None
         applied = self._fp_applied
         current = self._footprint_edit_state()
         body_edit = current["package_body"] != applied.get("package_body")
@@ -27446,7 +31812,10 @@ class MainWindow(QMainWindow):
             # U5): they still showed the extracted size after an edit.
             self._sync_body_fields(current["package_body"])
         pad_edit = (current["pad_overrides"] != applied["pad_overrides"]
-                    or current["package_pins"] != applied["package_pins"] or body_edit)
+                    or current["package_pins"] != applied["package_pins"] or body_edit
+                    # An exposed-pad treatment adds pads to the .kicad_mod (item 11).
+                    or current.get("package_exposed_pads") != applied.get("package_exposed_pads",
+                                                                          current.get("package_exposed_pads")))
         was_kept_blocked = getattr(self, "_pads_kept_blocked", False)
         questions_before_apply = list(getattr(self, "_extraction_questions", None) or [])
 
@@ -27474,7 +31843,64 @@ class MainWindow(QMainWindow):
                     or (q.get("field") == "pad_layout"
                         and self._is_layout_block_answer(
                             self._extraction_answers.get(q.get("key"))))))]
+        pinout_before, names_before = self.pinout, dict(self._user_pin_names)
+        analysis_before = getattr(self, "_analysis_pin_names", None)
+        drawn_before = getattr(self, "_pinout_drawn_pads", None)
+        if renamed is not None:
+            self.pinout = renamed
+        if renames:
+            self._user_pin_names = self._renamed_name_map(self._user_pin_names, renames)
+            self._analysis_pin_names = self._renamed_name_map(analysis_before, renames)
         self._fp_applied = None
+        placement_record = undone = None
+        undone_layout_changed = False
+        restored_pins = []
+        if pad_edit:
+            # An apply that takes the pads back to what they were before
+            # earlier applies stored a placement (an undo, review of H3,
+            # finding 7) puts back the pinout those applies replaced: the
+            # body grown for the removed pads shrinks again. Renumbered pads
+            # are never matched (their numbers changed with the pinout's).
+            undone = None if renames else self._undone_symbol_placement(applied.get("package_pins"))
+            if undone is not None:
+                undone_layout_changed = self._placed_layout(undone[0]) != self._placed_layout(self.pinout)
+                self.pinout = undone[0]
+            else:
+                # The pins of pads added (or the pins an added pad would
+                # move) get their places in the same project write (review
+                # of H2, 2026-11-20, finding 2): kept only in the editor, they
+                # moved after a restart. Rolled back with the pinout below.
+                unplaced = self.pinout
+                placed, restored_pins = self._placed_pinout_for_applied_pads()
+                if placed is not None:
+                    self.pinout = placed
+                    if not renames:
+                        placement_record = self._symbol_placement_record(
+                            applied.get("package_pins"), unplaced, placed)
+                elif not renames:
+                    # A pad apply that leaves the pinout as it is (a nudge, a
+                    # resize, a removal) is a link of the chain all the same
+                    # (review of H4, finding 3): without it an undo of the
+                    # pads added BEFORE it found pads the history did not
+                    # name and put nothing back. CONTRACT CHANGED (review of
+                    # H5, 2026-11-20, finding 2): recorded also while no
+                    # placement is on record yet -- a nudge applied before
+                    # the first placement broke the chain of a later undo of
+                    # both, and the grown body stayed.
+                    placement_record = self._symbol_placement_record(
+                        applied.get("package_pins"), unplaced, unplaced)
+            # The stored rows are now the ones drawn for the pads applied
+            # (placed, put back or left as they were): said in the same write
+            # (review of H5, finding 1).
+            # The keys the symbol's rows are numbered for: a field-driven
+            # footprint (pin header, castellated module) has no package and
+            # its land overrides are applied here too (review of 2026-11-21,
+            # GB3: `_draft_pad_keys` gave None and the drawing went unrecorded).
+            self._note_shown_pinout_drawing(self._symbol_pad_keys())
+        # Names typed in «Pinout» for pads only the draft had enter the
+        # pinout in this same write, where the very same pads are applied
+        # (re-review of 2026-11-21, R1-F5); rolled back with the pinout below.
+        folded = self._fold_draft_pin_rows() if pad_edit else []
         was_stale = self._fp_file_stale
         if folder is not None:
             # No rewrite can run for a project being left from another
@@ -27487,14 +31913,52 @@ class MainWindow(QMainWindow):
             self._fp_applied = applied
             self._pads_kept_blocked = was_kept_blocked
             self._extraction_questions = questions_before_apply
+            self.pinout, self._user_pin_names = pinout_before, names_before
+            self._analysis_pin_names = analysis_before
+            self._pinout_drawn_pads = drawn_before
             QMessageBox.warning(self, self.i18n.text("Errore"), self.i18n.text(
                 "Modifiche al footprint non salvate: restano da applicare."))
             return False
+        if renamed is not None:
+            # Said only once the save succeeded (review 2026-11-19, L3: the
+            # line stayed in the log after a failed save).
+            self._append_log(self.i18n.text("Footprint: pad rinumerati, i pin del simbolo li seguono: {pairs}.").format(
+                pairs=", ".join(f"{old} → {new}" for old, new in sorted(renames.items()))))
+        if folded:
+            self._spend_draft_pin_rows(folded)
+            self._append_log(self.i18n.text(
+                "Pinout: i nomi scritti nella tabella del pinout per i pad {pins} entrano nel pinout con "
+                "«Applica» del footprint.").format(pins=", ".join(folded)))
+            self._sync_3d_pin_functions()
+        if placement_record is not None:
+            self._symbol_placement_history.append(placement_record)
+            # Bounded: links are now recorded at every pad apply (finding 2
+            # of the H5 review); an undo walks back far fewer applies.
+            del self._symbol_placement_history[:-self.SYMBOL_PLACEMENT_HISTORY_LIMIT]
+        if restored_pins:
+            self._take_back_dropped_pin_rows(restored_pins)
+        if undone is not None:
+            # The entries taken back are spent; the editor's drawing shows
+            # their placement, so it is no evidence for the rows put back.
+            # Pass-through links alone (finding 3 of the H4 review) changed
+            # no place: the drawing still is the evidence then.
+            del self._symbol_placement_history[len(self._symbol_placement_history) - undone[1]:]
+            if undone_layout_changed:
+                self._symbol_drawing_reset = "all"
+            # Rows of pads the undo took away that carried the user's data
+            # (a name, a type) are kept aside and said (finding 4).
+            self._keep_dropped_pin_rows(undone[2])
         self._checkpoint_footprint_draft()
         self._refresh_footprint_undo_buttons()
         self._refresh_footprint_draft_notice()
         if folder is None:
             self._schedule_footprint_rewrite(pad_edit=pad_edit, body_edit=body_edit)
+            # The symbol editor's drawing is the evidence of where each pin
+            # stood (`_symbol_drawing_reference`): it follows every apply, so
+            # the next placement compares with the pads just applied, never
+            # with the pads of the last time the Symbol tab was shown (review
+            # of H3, finding 1). A read path: it stores nothing.
+            self._refresh_symbol_tab()
         return True
 
     def discard_footprint_draft(self) -> None:
@@ -27616,6 +32080,10 @@ class MainWindow(QMainWindow):
         self.header_pad_overrides = deepcopy(applied["pad_overrides"])
         if self.package_geometry is not None and applied["package_pins"] is not None:
             self.package_geometry = replace(self.package_geometry, pins=list(applied["package_pins"]))
+        if self.package_geometry is not None and "package_exposed_pads" in applied:
+            # The applied treatments with the applied pads (item 11): the
+            # draft's could name a pad only the draft has.
+            self.package_geometry = replace(self.package_geometry, exposed_pads=applied["package_exposed_pads"])
         if self.package_geometry is not None and applied.get("package_body") is not None:
             length, width = applied["package_body"]
             self.package_geometry = replace(self.package_geometry, body_length_mm=length, body_width_mm=width)
@@ -27683,7 +32151,7 @@ class MainWindow(QMainWindow):
         from dataclasses import asdict
         from ..core.footprint import text_positions_json
         pins = state.get("package_pins")
-        return json.loads(json.dumps({
+        form = {
             "drawings": state["drawings"],
             "texts": text_positions_json(state["texts"]),
             "pad_overrides": state["pad_overrides"],
@@ -27691,32 +32159,90 @@ class MainWindow(QMainWindow):
             "package_body": (list(state["package_body"]) if state.get("package_body") is not None
                              else None),
             "anchor": [float(v) for v in state.get("anchor", (0.0, 0.0))],
-        }, ensure_ascii=False, allow_nan=False))
+        }
+        if "package_exposed_pads" in state:
+            # Item 11: `footprint_draft.OPTIONAL_STATE_KEYS` lists it, so a
+            # file written before it existed is still bound and offered.
+            exposed = state["package_exposed_pads"]
+            form["package_exposed_pads"] = None if not exposed else [asdict(item) for item in exposed]
+        if "package_identity" in state:
+            # The package the draft belongs to (`_package_identity`, H2).
+            form["package_identity"] = state["package_identity"]
+        return json.loads(json.dumps(form, ensure_ascii=False, allow_nan=False))
 
     def _footprint_state_from_json(self, data: dict) -> dict:
         """@brief Validated edit state from the JSON form read back from a recovery file.
 
         @param data JSON form (`_footprint_state_json`).
-        @return An edit state; values that do not validate are dropped with
-            the same validators as the project file. Package pads are kept
-            only when they rebuild a valid package with the open package's
-            pad numbers, else the open package's pads stay.
+        @return The state of `_footprint_recovery_state` (its refusal, if
+            any, is left to the caller that asks for it).
+        """
+        return self._footprint_recovery_state(data)[0]
+
+    def _footprint_recovery_state(self, data: dict, notes: list | None = None):
+        """@brief Validated edit state from a recovery file's JSON form, and why its pads were left out.
+
+        @param data JSON form (`_footprint_state_json`).
+        @param notes Optional list that receives translated log lines about
+            values replaced while the draft is still taken (today: unreadable
+            exposed-pad treatments, `_recovered_exposed_pads`); None for a
+            caller that only reads the state.
+        @return (state, refusal): an edit state whose values that do not
+            validate are dropped with the same validators as the project
+            file, and '' or the translated reason why the draft's package
+            pads, which differ from the open package's, were NOT taken (the
+            open package's pads stay in the state then).
+        @note CONTRACT CHANGED (review 2026-11-19, H2): the pads were kept
+            only when their numbers were the open package's, so a draft with
+            an added, deleted or renumbered pad lost every pad edit. Now any
+            pad list that rebuilds a package passing `validate()` and
+            `pins_seen_from_top()` is taken, when the draft belongs to the
+            open package: same `_package_identity`, or -- a draft written
+            before the identity existed -- the open package's pad numbers
+            (the earlier rule, `_with_draft_identity`).
         """
         from dataclasses import asdict
         from ..core.footprint import validate_footprint_drawings
         package = self.package_geometry
         pins = list(package.pins) if package is not None else None
         raw_pins = data.get("package_pins")
+        refusal = ""
+        # Whether the draft belongs to the open package, so that its
+        # exposed-pad treatments may be taken: EXACTLY the decision that
+        # takes its pads (review W5a, H1: refused pads of another package
+        # still gave their treatments, matched by number only).
+        belongs = False
+        if package is not None and not isinstance(raw_pins, list):
+            belongs = data.get("package_identity", _MISSING_IDENTITY) == self._package_identity(package)
         if package is not None and isinstance(raw_pins, list):
+            error = ""
             try:
                 from .project_state import without_stray_holes
                 # A draft written by an older version may carry the same
                 # stray holes as its project file (K1): dropped the same way.
-                rebuilt = package_from_mapping(without_stray_holes({**asdict(package), "pins": raw_pins}))
-            except (AttributeError, KeyError, TypeError, ValueError):
-                rebuilt = None
-            if rebuilt is not None and [p.number for p in rebuilt.pins] == [p.number for p in package.pins]:
+                # Without the treatments: they are judged on their own against
+                # the pads taken (`_recovered_exposed_pads`), so a draft that
+                # renumbered a treated pad is not refused for them (item 11).
+                rebuilt = package_from_mapping(without_stray_holes(
+                    {**asdict(package), "pins": raw_pins, "exposed_pads": None}))
+                rebuilt.pins_seen_from_top()
+            except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError) as exc:
+                rebuilt, error = None, str(exc)
+            identity = data.get("package_identity", _MISSING_IDENTITY)
+            belongs = rebuilt is not None and (identity == self._package_identity(package) or (
+                identity is _MISSING_IDENTITY
+                and [p.number for p in rebuilt.pins] == [p.number for p in package.pins]))
+            if rebuilt is not None and list(rebuilt.pins) == list(package.pins):
+                if not belongs and self._draft_treatments_set_aside(package, data):
+                    # The same pads, but another package's draft: its
+                    # treatments are not taken, and the draft stays offered.
+                    refusal = self._other_package_draft_text()
+            elif rebuilt is None:
+                refusal = self._invalid_draft_pads_text(error)
+            elif belongs:
                 pins = list(rebuilt.pins)
+            else:
+                refusal = self._other_package_draft_text()
         # A body size read back is kept only when the open package HAS a body
         # (the editor never gives one to a body-less package: a kept draft of
         # an earlier analysis must not bring an old body back, review
@@ -27745,12 +32271,151 @@ class MainWindow(QMainWindow):
         # before, which silently moved an applied anchor back to the origin.
         applied = tuple(self._applied_footprint_state().get("anchor", (0.0, 0.0)))
         anchor = self._valid_footprint_anchor(data.get("anchor"), default=applied)
-        return {"drawings": validate_footprint_drawings(data.get("drawings")),
-                "texts": self._load_footprint_text_positions(data.get("texts")),
-                "pad_overrides": self._valid_pad_overrides(data.get("pad_overrides")),
-                "package_pins": pins,
-                "package_body": body,
-                "anchor": anchor}
+        state = {"drawings": validate_footprint_drawings(data.get("drawings")),
+                 "texts": self._load_footprint_text_positions(data.get("texts")),
+                 "pad_overrides": self._valid_pad_overrides(data.get("pad_overrides")),
+                 "package_pins": pins,
+                 "package_body": body,
+                 "anchor": anchor}
+        if package is not None:
+            exposed = package.exposed_pads
+            if belongs and not refusal:
+                mark = len(notes) if notes is not None else 0
+                exposed = self._recovered_exposed_pads(package, pins, data, notes)
+                from .footprint_pad_dialogs import exposed_pad_build_error
+                try:
+                    candidate = replace(package, pins=list(pins), exposed_pads=exposed)
+                    if body is not None:
+                        # The body the state takes, as `_exposed_pads_refusal`
+                        # will judge the same state: one check, so
+                        # `recover_footprint_draft` needs no second one
+                        # after the draft is consumed (review M8, finding 5).
+                        candidate = replace(candidate, body_length_mm=float(body[0]),
+                                            body_width_mm=float(body[1]))
+                    error = exposed_pad_build_error(candidate, candidate.pins_seen_from_top())
+                except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError) as exc:
+                    error = str(exc)
+                if error:
+                    # The writer would not build the draft's pads with their
+                    # treatments: neither is taken, the draft stays offered.
+                    state["package_pins"] = list(package.pins)
+                    exposed = package.exposed_pads
+                    refusal = self._invalid_draft_pads_text(error)
+                    if notes is not None:
+                        # Nothing of the draft's pads or treatments is taken:
+                        # a «replaced treatments» note would describe a state
+                        # that is not the one recovered.
+                        del notes[mark:]
+            elif self._draft_treatments_set_aside(package, data):
+                # Said in the same log line as the pads (W5a, H1); alone (a
+                # draft without pads, review M8 finding 5) a complete
+                # sentence of its own that names «Scarta bozza».
+                refusal = (refusal + " " + self._treatments_kept_text() if refusal
+                           else self._other_package_treatments_text())
+            state["package_exposed_pads"] = exposed
+        return state, refusal
+
+    def _invalid_draft_pads_text(self, error: str) -> str:
+        """The log line of a recovered draft whose pads do not build a valid footprint (`error` its reason)."""
+        return self.i18n.text(
+            "Footprint: i pad della bozza di recupero non formano un footprint valido "
+            "({error}) e non sono stati ripresi; il resto della bozza sì. La bozza resta "
+            "disponibile: usa «Scarta bozza» per eliminarla.").format(error=error)
+
+    def _other_package_draft_text(self) -> str:
+        """The log line of a recovered draft made on another package: its pads are not taken."""
+        return self.i18n.text(
+            "Footprint: i pad della bozza di recupero appartengono a un altro package "
+            "(sostituito da un'analisi successiva) e non sono stati ripresi; il resto della "
+            "bozza sì. La bozza resta disponibile: usa «Scarta bozza» per eliminarla.")
+
+    def _treatments_kept_text(self) -> str:
+        """The sentence added to a recovery's log line when the draft's exposed-pad treatments are set aside."""
+        return self.i18n.text("Anche i trattamenti del pad esposto della bozza non sono stati ripresi: restano "
+                              "quelli del package aperto.")
+
+    def _other_package_treatments_text(self) -> str:
+        """The log line of a recovered draft WITHOUT pads whose exposed-pad treatments belong to another package."""
+        return self.i18n.text(
+            "Footprint: i trattamenti del pad esposto della bozza di recupero appartengono a un altro "
+            "package (sostituito da un'analisi successiva) e non sono stati ripresi: restano quelli del "
+            "package aperto; il resto della bozza sì. La bozza resta disponibile: usa «Scarta bozza» per "
+            "eliminarla.")
+
+    @staticmethod
+    def _draft_treatments_set_aside(package, data) -> bool:
+        """@brief Whether a draft holds exposed-pad treatments other than the open package's.
+
+        @param package The open package.
+        @param data The draft's JSON form.
+        @return True when the draft has the key and its value (normalised; an
+            unreadable one counts as different) is not the package's.
+        """
+        from ..core.exposed_pad import normalised_exposed_pads
+        if not isinstance(data, dict) or "package_exposed_pads" not in data:
+            return False
+        try:
+            return normalised_exposed_pads(data.get("package_exposed_pads")) != package.exposed_pads
+        except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+            return True
+
+    def _recovered_exposed_pads(self, package, pins, data, notes: list | None = None):
+        """@brief The exposed-pad treatments of a recovered draft that BELONGS to the open package.
+
+        @param package The open package.
+        @param pins The pads the recovered state takes (the draft's or the
+            open package's, `_footprint_recovery_state`).
+        @param data The draft's JSON form.
+        @param notes Optional list that receives the log line when the
+            draft's own treatments cannot be used and the open package's
+            replace them (review M8, finding 5: that replacement was silent),
+            followed by the lines of `_exposed_pad_change_lines` that say
+            what following the draft's pads did to those treatments
+            (renamed, split, merged, dropped, not followed...; review of
+            2026-11-21, RK1-L2: those changes were discarded, so the user
+            never saw a treatment removed by the recovery). Nothing is added
+            when the draft's own treatments are taken or the pads are the
+            open package's.
+        @return A tuple of treatments or None: the draft's when it holds the
+            key and they validate on `pins`, else the open package's
+            treatments; in both cases only the treatments that still name an
+            SMD pad of `pins` (`_exposed_pads_following` from the open
+            package's pads), so the state never makes the package invalid.
+        @note Called only for a draft whose pads are taken (or equal to the
+            open package's) and whose identity is the open package's: a
+            refused draft keeps the open package's treatments, never the
+            draft's matched by number (review W5a, H1). The writer's own
+            check follows in `_footprint_recovery_state`.
+        @note A draft written before the key existed carries the applied
+            value (`footprint_draft.complete_state`).
+        """
+        from ..core.exposed_pad import normalised_exposed_pads
+        exposed = package.exposed_pads
+        if "package_exposed_pads" in data:
+            try:
+                candidate = normalised_exposed_pads(data.get("package_exposed_pads"))
+                replace(package, pins=list(pins), exposed_pads=candidate).validate()
+                return candidate
+            except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError) as exc:
+                # Out of contract (a hand-edited or newer file), or naming a
+                # pad the taken pads lack: the open package's treatments,
+                # filtered below, as for an old draft -- said, never silent.
+                if notes is not None:
+                    notes.append(self.i18n.text(
+                        "Footprint: i trattamenti del pad esposto della bozza di recupero non sono validi "
+                        "({error}) e sono stati sostituiti da quelli del package aperto. Se servono, "
+                        "dichiarali di nuovo con «Pad esposto…» (clic destro sul pad).").format(error=exc))
+        if list(pins) == list(package.pins):
+            return exposed
+        # The open package's treatments follow the draft's pads through a map
+        # derived from the two lists (the draft holds many edits): what that
+        # did to them is said in the recovery's notes (RK1-L2), with the same
+        # lines as a pad edit -- "unfollowed" included, which only a derived
+        # map gives.
+        followed, changes = self._exposed_pads_following(package, pins)
+        if notes is not None:
+            notes.extend(MainWindow._exposed_pad_change_lines(self.i18n, changes))
+        return followed
 
     @staticmethod
     def _with_draft_anchor(draft, baseline):
@@ -27781,7 +32446,111 @@ class MainWindow(QMainWindow):
         """
         from ..services.footprint_draft import load_kept_drafts
         baseline = self._applied_footprint_json()
-        return [self._with_draft_anchor(draft, baseline) for draft in load_kept_drafts(path, baseline)]
+        return [self._with_draft_identity(self._with_draft_anchor(draft, baseline))
+                for draft in load_kept_drafts(path, baseline)]
+
+    def _with_draft_identity(self, draft):
+        """@brief A kept draft written before `package_identity` existed, bound by the earlier rule when it holds.
+
+        @param draft A kept draft (JSON form), or None.
+        @return `draft`; when it has no ``package_identity`` and its pad
+            numbers are exactly the open package's, in order (the only
+            drafts the earlier version could write: it never added, deleted
+            or renumbered pads), it takes the open package's identity, so it
+            compares and recovers as before. Any other draft without the key
+            stays without it: `_footprint_recovery_state` then keeps its pads
+            out and says so.
+        """
+        package = getattr(self, "package_geometry", None)
+        if not isinstance(draft, dict) or "package_identity" in draft or package is None:
+            return draft
+        pins = draft.get("package_pins")
+        if isinstance(pins, list) and all(isinstance(pin, dict) for pin in pins) and \
+                [str(pin.get("number", "")) for pin in pins] == [str(pin.number) for pin in package.pins]:
+            draft["package_identity"] = self._package_identity(package)
+        return draft
+
+    def _applied_pads_digest(self):
+        """@brief Fingerprint of the APPLIED package pads (JSON form), None without a package.
+
+        @return `symbol_draft.fingerprint` of the "package_pins" of
+            `_applied_footprint_json`: what a kept draft is stamped with
+            (`_stamp_kept_draft`) and compared against
+            (`_kept_draft_predates`).
+        @note Pads only, on purpose: they are what a recovered draft
+            REPLACES wholesale; the drawings, texts, overrides and body are
+            re-validated value by value (`_footprint_recovery_state`). No
+            persistent analysis id exists (`_analysis_serial` lives in
+            memory only), and the pads are the structural witness anyway: a
+            new analysis that reads the same pads gives the same digest, and
+            recovering onto them replaces nothing that differs.
+        """
+        from ..services.symbol_draft import fingerprint
+        pins = self._applied_footprint_json().get("package_pins")
+        return None if pins is None else fingerprint(pins)
+
+    def _stamp_kept_draft(self, draft: dict) -> dict:
+        """@brief Stamp a draft entering the kept file with the applied pads it was made on (in place).
+
+        @param draft JSON form of a footprint draft made on the pads applied now.
+        @return `draft` itself, with ``applied_pads`` set when it had none (a
+            stamp already there is the older, truer one and is kept).
+        """
+        from ..services.footprint_draft import STAMP_KEYS
+        key = STAMP_KEYS[0]
+        if isinstance(draft, dict) and key not in draft:
+            digest = self._applied_pads_digest()
+            if digest is not None:
+                draft[key] = digest
+        return draft
+
+    @staticmethod
+    def _without_draft_stamp(draft):
+        """A kept draft without its STAMP_KEYS: the state it holds, comparable with `_footprint_edit_state`'s JSON form."""
+        from ..services.footprint_draft import STAMP_KEYS
+        if not isinstance(draft, dict):
+            return draft
+        return {key: value for key, value in draft.items() if key not in STAMP_KEYS}
+
+    def _kept_draft_predates(self, draft) -> bool:
+        """@brief True when a kept draft was made on other applied pads than the ones applied now.
+
+        @param draft A draft (JSON form), or None.
+        @return True only for a stamped draft whose stamp differs from
+            `_applied_pads_digest`; a draft without a stamp (current-draft
+            file, or kept before the stamp existed) is not judged by it.
+        @note Review 2026-11-19 round 4, M5: a kept draft of an EARLIER
+            analysis with the same `_package_identity` was recovered whole
+            onto the new analysis, its pads silently replacing the new ones.
+        """
+        from ..services.footprint_draft import STAMP_KEYS
+        if not isinstance(draft, dict) or STAMP_KEYS[0] not in draft:
+            return False
+        return draft[STAMP_KEYS[0]] != self._applied_pads_digest()
+
+    def _ask_stale_footprint_draft_pads(self):
+        """@brief Ask what to do with a kept draft made on other applied pads (a separate method so tests answer).
+
+        @return "replace" to take the draft's pads too, "rest" to take the
+            rest of the draft and keep the current pads, None to cancel.
+        """
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle(self.i18n.text("Recupera bozza"))
+        box.setText(self.i18n.text(
+            "La bozza da recuperare è stata fatta su pad diversi da quelli applicati ora (una nuova "
+            "analisi o un «Applica» successivo). Recuperarla sostituisce i pad attuali con i suoi."))
+        replace_button = box.addButton(self.i18n.text("Sostituisci i pad"), QMessageBox.ButtonRole.AcceptRole)
+        rest_button = box.addButton(self.i18n.text("Riprendi senza i pad"), QMessageBox.ButtonRole.ActionRole)
+        cancel_button = box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(cancel_button)
+        self._run_modal(box)
+        clicked = box.clickedButton()
+        if clicked is replace_button:
+            return "replace"
+        if clicked is rest_button:
+            return "rest"
+        return None
 
     def _keep_offered_footprint_draft(self, extra: dict | None = None) -> bool:
         """@brief Move the offered crash draft (and `extra`) into the kept-drafts file.
@@ -27794,11 +32563,19 @@ class MainWindow(QMainWindow):
             while it still holds the offered draft (`_fp_recoverable_source`
             "main"): the offered draft stays offered, now from the kept file,
             until the user recovers or discards it.
+        @note Each draft entering the kept file is stamped with the applied
+            pads it was made on (`_stamp_kept_draft`, review 2026-11-19
+            round 4, M5): both are made on the pads applied NOW (`extra` is
+            the preview's own draft; the offered current-draft file is bound
+            to this applied state by its fingerprint). The offered draft is
+            stamped in place, so later comparisons with the kept file's
+            entries still find it.
         """
         drafts = []
         if extra is not None:
-            drafts.append(extra)
+            drafts.append(self._stamp_kept_draft(extra))
         if self._fp_recoverable is not None and self._fp_recoverable_source == "main":
+            self._fp_recoverable = self._stamp_kept_draft(self._fp_recoverable)
             drafts.append(self._fp_recoverable)
         if not drafts:
             return True
@@ -27886,7 +32663,9 @@ class MainWindow(QMainWindow):
                 self._fp_recoverable, self._fp_recoverable_source = main, "main"
                 return
             for kept in self._load_kept_footprint_drafts(self._footprint_kept_path()):
-                if kept != current:
+                # The stamp (M5) is not an edit: a kept draft holding the
+                # state shown now is not offered, stamped or not.
+                if self._without_draft_stamp(kept) != current:
                     self._fp_recoverable, self._fp_recoverable_source = kept, "kept"
                     return
         except (OSError, ValueError, RecursionError):
@@ -27907,8 +32686,16 @@ class MainWindow(QMainWindow):
             self._fp_recoverable_source = None
             self._append_log(self.i18n.text("Impossibile leggere la bozza di recupero."))
         if self._fp_recoverable is not None:
-            self._append_log(self.i18n.text("Footprint") + ": " + self.i18n.text(
-                "Bozza disponibile: usa Recupera bozza per riprenderla."))
+            if self._kept_draft_predates(self._fp_recoverable):
+                # Said at the offer, not only at the recovery (M5): the draft
+                # was made on pads an analysis or an «Applica» replaced since.
+                self._append_log(self.i18n.text("Footprint") + ": " + self.i18n.text(
+                    "Bozza disponibile, fatta su pad diversi da quelli applicati ora (una nuova analisi o "
+                    "un «Applica» successivo): «Recupera bozza» chiede prima di sostituire i pad, «Scarta "
+                    "bozza» la elimina."))
+            else:
+                self._append_log(self.i18n.text("Footprint") + ": " + self.i18n.text(
+                    "Bozza disponibile: usa Recupera bozza per riprenderla."))
         self._refresh_footprint_undo_buttons()
 
     def _drop_kept_footprint_draft(self, draft: dict) -> bool:
@@ -27933,21 +32720,96 @@ class MainWindow(QMainWindow):
             if they cannot be kept the recovery is refused. The recovered
             draft then becomes the content of the current-draft file, and
             the next recoverable draft, if any, is offered.
+        @note A draft whose pads cannot be taken (another package, or pads
+            that do not validate: `_footprint_recovery_state`) gives only its
+            other values; it stays offered (never consumed) and the log says
+            why.
         """
         offered, source = self._fp_recoverable, self._fp_recoverable_source
         if offered is None:
             return
+        # Judged BEFORE anything is kept, dropped or consumed (review
+        # 2026-11-19, H2): recovering the values that validate and consuming
+        # the draft silently lost every pad edit it held.
+        notes = []
+        state, refusal = self._footprint_recovery_state(offered, notes)
+        package = getattr(self, "package_geometry", None)
+        if (not refusal and package is not None and self._kept_draft_predates(offered)
+                and list(state["package_pins"] or ()) != list(package.pins)):
+            # A kept draft made on OTHER applied pads (an earlier analysis
+            # with the same package identity, or an «Applica» since) never
+            # replaces the pads silently (review 2026-11-19 round 4, M5):
+            # one question, asked before anything is kept or consumed.
+            answer = self._ask_stale_footprint_draft_pads()
+            if answer is None:
+                return
+            # `state` was judged on the package the question was asked about
+            # (review M8, finding 1); the draft is still offered, nothing was consumed.
+            if self._package_changed_during_modal(package, self.i18n.text(
+                    "Il package è cambiato mentre la domanda sulla bozza era aperta (una nuova analisi): la "
+                    "bozza non è stata recuperata ed è ancora disponibile. Usa di nuovo «Recupera bozza»."),
+                    treatments_too=True):
+                return
+            if answer == "rest":
+                # The current pads stay; the rest of the draft is taken and
+                # the draft stays offered, as for pads that cannot be taken.
+                # The treatments go with the pads (W5a, H1): the open
+                # package's stay, never the draft's matched by number.
+                state = dict(state, package_pins=list(package.pins), package_exposed_pads=package.exposed_pads)
+                # The draft's treatments are not taken at all here (said below).
+                notes.clear()
+                refusal = self.i18n.text(
+                    "Footprint: bozza ripresa senza i suoi pad, i pad attuali restano. La bozza resta "
+                    "disponibile: usa «Scarta bozza» per eliminarla.")
+                if self._draft_treatments_set_aside(package, offered):
+                    refusal += " " + self._treatments_kept_text()
         if self.has_pending_footprint_edits():
             own = self._footprint_state_json(self._footprint_edit_state())
-            if own != offered and not self._keep_offered_footprint_draft(extra=own):
+            if own != self._without_draft_stamp(offered) and not self._keep_offered_footprint_draft(extra=own):
                 return
             source = self._fp_recoverable_source
-        if source == "kept" and not self._drop_kept_footprint_draft(offered):
+        if refusal:
+            # Its pads cannot be taken: the rest of the draft is (drawings,
+            # texts, overrides, as before), and the draft itself stays
+            # offered -- `_fp_recoverable` is still set while the edit
+            # checkpoints, so a draft offered from the current-draft file is
+            # moved to the kept file instead of being overwritten -- and the
+            # log says why and names «Scarta bozza».
+            current = self._footprint_edit_state()
+            if any(state[key] != current.get(key) for key in state) and not self._edit_footprint_draft(state):
+                # The draft refused even the rest (a toast said why, review
+                # R1, L4): nothing was taken, the offer is untouched.
+                return
+            self._append_log(refusal)
+            for note in notes:
+                self._append_log(note)
+            self._offer_next_after_recovery()
             return
-        state = self._footprint_state_from_json(offered)
+        # No second writer check here (review M8, finding 5): the one that
+        # stood here ran AFTER `_keep_offered_footprint_draft` and could not
+        # fire -- `_footprint_recovery_state` already judged these pads,
+        # treatments and body with the same functions `_exposed_pads_refusal`
+        # uses, and gave a refusal (handled above) when they did not build.
+        # tests/test_review_1119_m9.py pins that equivalence.
+        # The offer is cleared BEFORE the edit, so its checkpoint does not
+        # move a draft offered from the current-draft file to the kept file.
         self._fp_recoverable = None
         self._fp_recoverable_source = None
-        self._edit_footprint_draft(state)
+        if not self._edit_footprint_draft(state):
+            # Refused (a toast said why): nothing consumed, the draft stays
+            # offered (review R1, L4). Judged BEFORE a kept draft is dropped
+            # from its file: dropped first, a refusal lost its only copy.
+            self._fp_recoverable, self._fp_recoverable_source = offered, source
+            return
+        if source == "kept" and not self._drop_kept_footprint_draft(offered):
+            # CONTRACT CHANGED (review R1, L4): a kept file that cannot be
+            # written no longer stops the recovery (the edit is made first).
+            # The kept copy stays (the log said why): equal to the state shown
+            # now it is not offered again (`_next_footprint_offer`), otherwise
+            # it is offered again and «Scarta bozza» retires it. Nothing is lost.
+            pass
+        for note in notes:
+            self._append_log(note)
         self._offer_next_after_recovery()
 
     def _offer_next_after_recovery(self) -> None:
@@ -28120,6 +32982,9 @@ class MainWindow(QMainWindow):
             started = self._generate(footprint_only=not body_edit)
         finally:
             self._fp_rewrite_flushing = False
+        # The flags were consumed above, but the worker has not written yet:
+        # the file is still behind until it does (review M8, finding 3).
+        self._fp_rewrite_in_flight = started is True
         if started is False and self._project_has_footprint():
             # The dirty flag was consumed above, so a refused start must leave
             # a trace: the .kicad_mod on disk does not hold the applied edit,
@@ -28221,8 +33086,10 @@ class MainWindow(QMainWindow):
         @return The selection when there is one, else the drawing under the
             pointer (as before the selection existed), else []. [] while
             pads are selected: Delete, R, Ctrl+D and Ctrl+C never fall back
-            to a drawing the user did not select (pads are not deleted,
-            turned or copied; the arrows move them, `_nudge_footprint_targets`).
+            to a drawing the user did not select. The pads themselves take
+            the arrows (`_nudge_footprint_targets`), R (`_turn_package_pads`),
+            Delete (`_delete_package_pads`), Ctrl+D
+            (`_duplicate_package_pads`) and Ctrl+C (`_copy_package_pads`).
         @note CONTRACT CHANGED (2026-11-09, same class as D4): "under the
             pointer" is the drawing a plain left press there would take
             (`FootprintView.drawing_under_pointer`, the E key's target), no
@@ -28306,6 +33173,66 @@ class MainWindow(QMainWindow):
             self._fp_pad_selection.clear()
             self._refresh_drawing_selection()
 
+    #: Item data role of the drawn items of a castellated module's contact
+    #: (copper and number): the pad number. Not `PAD_KEY_ROLE`, so these pads
+    #: stay what they were for the pick (no press, menu or selection target);
+    #: it only lets a click on them say why nothing is selected.
+    _FP_GENERATED_PAD_ROLE = 0x47504144
+
+    def _unselectable_pad_click_text(self, pos) -> str:
+        """@brief What a background click at a viewport point says about a pad under it ('' for none).
+
+        @param pos Viewport position (QPoint) of the press.
+        @return The translated status sentence when an item EXACTLY under
+            the point belongs to a pad a click cannot select: a castellated
+            module's contact (`_FP_GENERATED_PAD_ROLE`), a pin-grid land
+            (`PAD_KEY_ROLE` «header:N»), or a package pad drawn as a host
+            header's land (`_package_pads_movable` False); '' otherwise.
+        @note Defect 6 of 2026-11-20: such a click selected nothing and said
+            nothing. What is selectable does not change: the sentence names
+            why and where the pad is changed instead.
+        """
+        from .footprint_view import PAD_KEY_ROLE
+        view = getattr(self, "preview_view", None)
+        if view is None or pos is None:
+            return ""
+        for item in view.items(pos):
+            number = item.data(self._FP_GENERATED_PAD_ROLE)
+            if number is not None:
+                # Review G1 of 2026-11-20, finding 4: the free remedy first.
+                # The contact type is the one side datum the window edits
+                # without an analysis (`_on_contact_style_all_changed`); the
+                # count and pitch of a side have no editor (the sides table
+                # is not shown), so a new analysis stays their remedy.
+                return self.i18n.text(
+                    "Pad {number}: i pad di un modulo castellato sono generati dai lati del modulo e non si "
+                    "selezionano uno per uno. Il tipo dei contatti si cambia gratis, senza analisi AI, con "
+                    "«Tipo contatto (tutti i lati)» nella scheda Modello STEP. Numero e passo dei contatti "
+                    "di ogni lato vengono dall'analisi: per cambiarli correggi i documenti o la foto e "
+                    "ripeti l'analisi.").format(number=number)
+            token = str(item.data(PAD_KEY_ROLE) or "")
+            parts = token.split(":", 2)
+            header = parts[0] == "header" and len(parts) == 2
+            hosted = parts[0] == "package" and len(parts) == 3 and not self._package_pads_movable()
+            if header or hosted:
+                return self.i18n.text(
+                    "Pad {number}: è una piazzola della griglia dei pin, generata dai suoi parametri (passo, "
+                    "righe e colonne), e non si seleziona né si sposta da sola. Clic destro sul pad per "
+                    "cambiarne forma e misura.").format(number=parts[-1])
+        return ""
+
+    def _explain_unselectable_pad_click(self) -> None:
+        """@brief Background click of the footprint preview: say why a pad under the press was not selected.
+
+        @note Runs after `_clear_footprint_selection` on the same signal; the
+            press position comes from `_LeftPressRecorder`. A click on the
+            empty background says nothing, as before.
+        """
+        recorder = getattr(self, "_fp_press_recorder", None)
+        text = self._unselectable_pad_click_text(None if recorder is None else recorder.position)
+        if text:
+            self.statusBar().showMessage(text, 10000)
+
     def _fp_selected_pads(self) -> list:
         """@brief The selected package pad indices, valid for the current package pads.
 
@@ -28340,9 +33267,14 @@ class MainWindow(QMainWindow):
             return
         self._fp_selected_pads()
         before = (self._fp_pad_selection.snapshot(), tuple(self._fp_selected_indices()))
+        # A pad selected again after the symbol took the probe takes it back
+        # (review of W5b, probe 4), even though the selection is unchanged.
+        taken_back = self._footprint_selection_by_user()
         self._fp_pad_selection.select(index, additive)
         self._fp_selection.clear()
-        if (self._fp_pad_selection.snapshot(), tuple(self._fp_selected_indices())) != before:
+        # The last selected pad is the template of the next «Aggiungi pad» (item 8).
+        self._fp_pad_template = self.package_geometry.pins[index]
+        if taken_back or (self._fp_pad_selection.snapshot(), tuple(self._fp_selected_indices())) != before:
             self._refresh_drawing_selection()
 
     def _toggle_footprint_pad_selection(self, index: int) -> None:
@@ -28354,6 +33286,7 @@ class MainWindow(QMainWindow):
         if not 0 <= index < count:
             return
         self._fp_selected_pads()
+        self._footprint_selection_by_user()
         self._fp_pad_selection.toggle(index)
         # Pads and drawings are never selected together (`_select_footprint_pad`).
         self._fp_selected_indices()
@@ -28411,6 +33344,7 @@ class MainWindow(QMainWindow):
                 pads.append(int(parts[1]))
         self._fp_selected_indices()
         self._fp_selected_pads()
+        self._footprint_selection_by_user()
         if pads:
             self._fp_pad_selection.set_many(pads, additive)
             self._fp_selection.clear()
@@ -28528,6 +33462,8 @@ class MainWindow(QMainWindow):
         for item, pad_index in getattr(self, "_fp_drawn_pad_items", ()):
             if item.scene() is scene:
                 item.setPen(self._fp_pad_pen(pad_index in pads))
+        # The selected pads' numbers probe the symbol and the STEP model (item 17).
+        self._announce_footprint_pad_selection()
 
     def _fp_pad_pen(self, selected: bool) -> QPen:
         """@brief Outline of a package pad in the preview: plain, or in the selection colour.
@@ -28660,8 +33596,16 @@ class MainWindow(QMainWindow):
         @param counter_clockwise True for Shift+R (counter-clockwise on
             screen), False for R (clockwise), the symbol editor's mapping.
         @return True when the draft changed (one undo step).
+        @note Selected pads take R first, as they take the arrows
+            (`_nudge_footprint_targets`): `_turn_package_pads` turns them, or
+            says why it cannot. Pads and drawings are never selected together
+            (`_select_footprint_pad`), and with pads selected the drawings
+            are not acted on (`_fp_targets`), as before.
         """
         from ..core.footprint import turn_drawing
+        pads = self._fp_selected_pads()
+        if pads:
+            return self._turn_package_pads(pads, counter_clockwise)
         targets = self._fp_targets()
         if not targets:
             return False
@@ -28693,18 +33637,55 @@ class MainWindow(QMainWindow):
         return self._commit_drawings(updated)
 
     def _delete_hovered_drawing(self) -> None:
-        """@brief Delete key: remove the selected drawings, else the drawing under the pointer."""
+        """@brief Delete key: remove the selected pads, else the selected drawings, else the drawing under the pointer.
+
+        @note CONTRACT CHANGED (2026-11-19, footprint editor item 8): with
+            pads selected the pads are deleted (`_delete_package_pads`, one
+            undo step); before, a toast said they could not be deleted yet.
+        """
+        pads = self._fp_selected_pads()
+        if pads:
+            self._delete_package_pads(pads)
+            return
         self._delete_drawings(self._fp_targets())
 
     def _duplicate_hovered_drawing(self) -> None:
-        """@brief Ctrl+D: duplicate the selected drawings (else the hovered one), one grid step away."""
+        """@brief Ctrl+D: duplicate the selected pads, else the selected drawings (else the hovered one), one grid step away.
+
+        @note CONTRACT CHANGED (2026-11-19, item 8): selected pads are
+            duplicated (`_duplicate_package_pads`) with new free numbers.
+        """
+        pads = self._fp_selected_pads()
+        if pads:
+            self._duplicate_package_pads(pads)
+            return
         self._duplicate_drawings(self._fp_targets())
 
     def _copy_hovered_drawing(self) -> None:
-        """@brief Ctrl+C: copy the selected drawings, else the drawing under the pointer, if any."""
+        """@brief Ctrl+C: copy the selected pads, else the selected drawings, else the drawing under the pointer.
+
+        @note CONTRACT CHANGED (2026-11-19, item 8): selected pads are copied
+            (`_copy_package_pads`); the clipboard then holds those pads, as
+            a copy of drawings replaces whatever it held before.
+        """
+        pads = self._fp_selected_pads()
+        if pads:
+            self._copy_package_pads(pads)
+            return
         targets = self._fp_targets()
         if targets:
             self._copy_drawings(targets)
+
+    def _paste_footprint_from_keyboard(self) -> bool:
+        """@brief Ctrl+V: paste the clipboard (drawings and pads alike), whatever is selected.
+
+        @return The result of `_paste_footprint_drawings`; False when the
+            clipboard is empty.
+        @note CONTRACT CHANGED (2026-11-19, item 8): an empty clipboard with
+            pads selected no longer shows the «not yet on pads» toast: Ctrl+C
+            copies pads now, and an empty clipboard is as quiet as for drawings.
+        """
+        return self._paste_footprint_drawings()
 
     def _copy_drawings(self, indices) -> int:
         """@brief Put the drawings at `indices` in the shared clipboard (the next paste restarts one step away).
@@ -28724,36 +33705,113 @@ class MainWindow(QMainWindow):
 
         @return The step the duplicate has always used (`grid_step` of the
             view, scene px, at 20 px per mm; 1 mm when the view reports none).
+        @note `grid_step` is the step of the MAIN grid, the one pads move by
+            (`_nudge_footprint_targets`): a pasted pad lands on a grid node
+            of its source's grid (as many steps away as it needs to keep the
+            copper clearance, `_free_pad_copy_step`), and a pasted drawing on a node of
+            its drawing grid as well (the drawing grid divides the main one).
         """
         step = (self.preview_view.grid_step() or _FP_PREVIEW_MM_TO_PX) / _FP_PREVIEW_MM_TO_PX
         return (step, step)
 
-    def _paste_footprint_drawings(self) -> bool:
-        """@brief Ctrl+V: add the clipboard's drawings one more grid step away than the previous paste.
+    def _translate_clipboard_record(self, record, dx: float, dy: float):
+        """@brief `ElementClipboard` callback: a copy of a clipboard record moved by (dx, dy) mm.
 
-        @return True when the drawings were added (one undo step) and the
+        @param record A drawing record (dict) or a copied pad (`_PadClip`).
+        @param dx Displacement along X, mm (right).
+        @param dy Displacement along Y, mm (down).
+        @return The moved copy: `core.footprint.translate_drawing` for a
+            drawing, a `_PadClip` with its top-view centre moved for a pad.
+        @note One clipboard holds drawings and pads alike (the shared
+            `canvas_menus.ElementClipboard`, whose records are opaque): the
+            records say what they are.
+        """
+        from ..core.footprint import translate_drawing
+        if isinstance(record, _PadClip):
+            return replace(record, x_mm=round(record.x_mm + dx, 6) + 0.0, y_mm=round(record.y_mm + dy, 6) + 0.0)
+        return translate_drawing(record, dx, dy)
+
+    def _paste_footprint_drawings(self) -> bool:
+        """@brief Ctrl+V: add the clipboard's drawings and pads one more grid step away than the previous paste.
+
+        @return True when the records were added (one undo step) and the
             status bar says how many; False with an empty clipboard, or when
-            a pasted drawing would not be valid (beyond the coordinate
-            bound): nothing changes then, a toast says why, and the next
-            paste lands where this one would have.
-        @note The pasted drawings become the selection, as in the symbol editor.
+            a pasted drawing or pad would not be valid (beyond the coordinate
+            bound, overlapping pads): nothing changes then, a toast says
+            why, and the next paste lands where this one would have.
+        @note The pasted drawings become the selection, as in the symbol
+            editor; pasted pads become the selection instead when there are
+            any (pads and drawings are never selected together).
+        @note Pasted pads take new free numbers (`_pads_from_clips`):
+            never the number of a pad that exists. They are refused, with
+            the reason, where pads are not edited one by one
+            (`_pad_edit_refusal`); the drawings of the same paste are then
+            not pasted either, so one Ctrl+V never does half of its work.
+        @note CONTRACT CHANGED (2026-11-20, defect 1): a clipboard holding
+            pads moves by as many whole grid steps along the diagonal as the
+            pads need to touch no copper (`_free_pad_copy_step`; the copied
+            pads' sources and earlier pastes included), and its drawings move
+            with them; the next paste starts from there. A clipboard of
+            drawings only moves by one step, as before.
+        @note CONTRACT CHANGED (review G1 of 2026-11-20, finding 1): the
+            pads keep the copper clearance (`_pad_copy_clearance`) from every
+            pad, and the first place tried moves them past their own group's
+            enclosing box, not the first node where the copper merely does
+            not touch.
         """
         from ..core.footprint import validate_footprint_drawings
         if not self._fp_clipboard:
             return False
         step = self._footprint_paste_step()
+        if (any(isinstance(record, _PadClip) for record in self._fp_clipboard.paste_batch((0.0, 0.0)))
+                and not self._pad_edit_refusal()):
+            free, _pins, reason = self._free_pad_copy_step(
+                lambda dx, dy: [record for record in self._fp_clipboard.paste_batch((dx, dy))
+                                if isinstance(record, _PadClip)])
+            if free is None:
+                self._refuse_pad_copy(reason)
+                return False
+            step = free
         batch = self._fp_clipboard.paste_batch(step)
-        valid = validate_footprint_drawings(batch)
-        if len(valid) != len(batch):
-            refused = next(r for r in batch if not validate_footprint_drawings([r]))
+        clips = [record for record in batch if isinstance(record, _PadClip)]
+        drawings = [record for record in batch if not isinstance(record, _PadClip)]
+        valid = validate_footprint_drawings(drawings)
+        if len(valid) != len(drawings):
+            refused = next(r for r in drawings if not validate_footprint_drawings([r]))
             self._draw_feedback_toast(self.i18n.text("Modifica scartata."),
                                       self._degenerate_drawing_text(refused))
             return False
-        first = len(self.footprint_drawings)
-        added = set(range(first, first + len(valid)))
-        self._commit_drawings(deepcopy(self.footprint_drawings) + valid, carry=(max(added), added))
+        changes = {}
+        added_pads = []
+        if clips:
+            refusal = self._pad_edit_refusal()
+            if refusal:
+                self._draw_feedback_toast(self.i18n.text("Comando non disponibile sui pad."), refusal)
+                return False
+            pins = self._pads_from_clips(clips)
+            if pins is None:
+                return False
+            changes["package_pins"] = pins
+            # The same map `_pads_from_clips` validated with: the pasted pads
+            # are appended, every existing pad keeps its index (M3-L3).
+            changes["package_pin_map"] = append_index_map(len(self.package_geometry.pins))
+            added_pads = list(range(len(self.package_geometry.pins), len(pins)))
+        if not changes:
+            first = len(self.footprint_drawings)
+            added = set(range(first, first + len(valid)))
+            self._commit_drawings(deepcopy(self.footprint_drawings) + valid, carry=(max(added), added))
+        else:
+            if valid:
+                changes["drawings"] = deepcopy(self.footprint_drawings) + valid
+            reference = self._unmoved_pad_position([])
+            if not self._edit_footprint_draft(changes):
+                # Refused, a toast said why (review R1, L4): nothing pasted.
+                return False
+            self._keep_unmoved_pads_on_screen(reference)
+            self._select_pads_after_edit(added_pads)
         self._fp_clipboard.advance(step)
-        self.statusBar().showMessage(self.i18n.text("{count} elementi incollati.").format(count=len(valid)), 4000)
+        self.statusBar().showMessage(self.i18n.text("{count} elementi incollati.").format(
+            count=len(valid) + len(added_pads)), 4000)
         return True
 
     def _duplicate_drawing(self, index: int) -> bool:
@@ -29673,8 +34731,9 @@ class MainWindow(QMainWindow):
             drawings: the layer; the stroke width when none is a text (the
             dialog's rule: a text has no stroke row); the fill when every one
             is fillable; each «(vari)» when they differ. Pads (never selected
-            together with drawings): number, X, Y and size, read-only (pads
-            keep their own dialog in this phase).
+            together with drawings): `_pad_property_specs`, editable for one
+            pad or several (item 9, 2026-11-19), read-only with the reason
+            where the pads are not edited one by one (`_pad_edit_refusal`).
         """
         from .canvas_properties import FieldSpec
         from ..core.footprint import USER_DRAW_FILLABLE
@@ -29738,24 +34797,18 @@ class MainWindow(QMainWindow):
         pads = self._fp_selected_pads()
         package = getattr(self, "package_geometry", None)
         if pads and package is not None:
-            try:
-                seen = package.pins_seen_from_top()
-            except (TypeError, ValueError):
-                seen = list(package.pins)
-            pins = [seen[i] for i in pads if 0 <= i < len(seen)]
-            if len(pins) == 1:
-                pin = pins[0]
-                # From the drawing origin with Y up, as the pad dialog (contract 16, review M10).
-                px, py = self._to_drawing_mm(float(pin.x_mm), float(pin.y_mm))
-                specs = [FieldSpec("number", tx("Numero"), "readonly", str(pin.number)),
-                         FieldSpec("x", "X (mm)", "readonly", round(px, 4) + 0.0, decimals=4),
-                         FieldSpec("y", "Y (mm)", "readonly", round(py, 4) + 0.0, decimals=4),
-                         FieldSpec("size", tx("Dimensione"), "readonly",
-                                   f"{float(pin.pad_length_mm):g} × {float(pin.pad_width_mm):g}", suffix=" mm")]
-                return ("pads", tuple(pads)), specs, tx("Pad {number}").format(number=pin.number)
-            if pins:
-                specs = [FieldSpec("numbers", tx("Pad"), "readonly", ", ".join(str(p.number) for p in pins))]
-                return ("pads", tuple(pads)), specs, tx("{count} elementi").format(count=len(pins))
+            # CONTRACT CHANGED (2026-11-19, item 9): the pad fields are
+            # editable, for one pad and for several («(vari)» where they
+            # differ), except where the pads are not edited one by one (a
+            # part on a strip header): there they stay read-only and say why.
+            specs, title = self._pad_property_specs(pads)
+            refusal = self._pad_edit_refusal()
+            if refusal:
+                # A choice shows its label, not its key, once read-only.
+                specs = [replace(spec, kind="readonly", tooltip=refusal, choices=(),
+                                 value=dict(spec.choices).get(spec.value, spec.value)) for spec in specs]
+            if specs:
+                return ("pads", tuple(pads)), specs, title
         return ("none",), [], ""
 
     def _panel_text_is_lossy(self, record: dict, text: str) -> bool:
@@ -29855,6 +34908,11 @@ class MainWindow(QMainWindow):
                 if tuple(self._fp_selected_indices()) != tuple(subject[1]):
                     return
                 self._set_drawings_properties(subject[1], {key: value})
+            elif subject[0] == "pads":
+                # One commit, one undo step for every selected pad (item 9).
+                if tuple(self._fp_selected_pads()) != tuple(subject[1]):
+                    return
+                self._set_package_pads_fields(subject[1], {key: value})
         finally:
             self._refresh_fp_properties()
 
@@ -30502,6 +35560,9 @@ class MainWindow(QMainWindow):
         # not outlive it (`_refresh_drawing_selection` note).
         self._fp_drawn_drawing_items = []
         self._fp_drawn_pad_items = []
+        # The cross-probe outlines (item 17) die with the scene too; the
+        # drawer's tail draws them again (`_after_preview_drawn`).
+        self._fp_probe_items = []
         # The photo anchor is declared again by the drawer that knows it
         # (the pin header); the others centre the photo on the drawn body.
         self._fp_photo_anchor_mm = None
@@ -30890,7 +35951,8 @@ class MainWindow(QMainWindow):
         pins = [replace(pin, x_mm=round(float(pin.x_mm) + sx, 6) + 0.0,
                         y_mm=round(float(pin.y_mm) + sy, 6) + 0.0) for pin in package.pins]
         try:
-            build_package(replace(package, pins=pins, body_length_mm=body[0], body_width_mm=body[1]))
+            build_package(replace(self._package_with_pins(package, pins, in_place_index_map(len(pins))),
+                                  body_length_mm=body[0], body_width_mm=body[1]))
         except (TypeError, ValueError) as exc:
             self._draw_feedback_toast(self.i18n.text("Quota scartata."), str(exc))
             return False
@@ -30899,15 +35961,20 @@ class MainWindow(QMainWindow):
             changes["package_body"] = body
         moved = (round(cx, 6), round(cy, 6)) != (0.0, 0.0)
         if moved:
-            changes.update({"package_pins": pins,
+            changes.update({"package_pins": pins, "package_pin_map": in_place_index_map(len(pins)),
                             "drawings": _shifted_drawings(self.footprint_drawings, -cx, -cy),
                             "texts": {key: (round(x - cx, 6) + 0.0, round(y - cy, 6) + 0.0)
                                       for key, (x, y) in self.footprint_text_positions.items()}})
         if not changes:
             return False
+        changed = self._edit_footprint_draft(changes)
+        if not changed:
+            # Refused or discarded (review R3, L4): the log never tells a
+            # change the draft did not take.
+            return False
         # Each gesture says what it did (second review 2026-11-03: a drag
         # logged «quota scritta a mano, pad fermi» while the pads' file
-        # coordinates had changed).
+        # coordinates had changed), once the draft has taken it.
         if "package_body" in changes:
             self._append_log(self.i18n.text(
                 "Footprint: corpo portato a {length:.2f} x {width:.2f} mm col mouse.").format(
@@ -30916,8 +35983,7 @@ class MainWindow(QMainWindow):
             self._append_log(self.i18n.text(
                 "Footprint: corpo spostato di {dx:.2f}, {dy:.2f} mm; pad, disegni e testi riferiti "
                 "al nuovo centro del corpo (fermi sullo schermo).").format(dx=cx, dy=-cy))
-        changed = self._edit_footprint_draft(changes)
-        if changed and "package_pins" in changes:
+        if "package_pins" in changes:
             # The origin follows the body centre: scroll by the pads' shift so
             # they stay where they were on screen.
             self._scroll_preview_mm(-cx, -cy)
@@ -31256,8 +36322,13 @@ class MainWindow(QMainWindow):
                 "Si spostano solo i pad del componente: quelli di un pin header seguono passo e "
                 "interasse fra le file."))
             return False
+        package = getattr(self, "package_geometry", None)
         value = self._ask_measure_value(measurement.distance_mm)
         if value is None or abs(value - measurement.distance_mm) < 5e-4:
+            return False
+        # `index` names a pad of the package the question was asked on (review M8, finding 1).
+        if self._package_changed_during_modal(package, self._modal_package_changed_text(
+                self.i18n.text("Modifica quota"))):
             return False
         move = edit_displacement(measurement, value, _FP_PREVIEW_MM_TO_PX)
         if move is None:
@@ -31354,11 +36425,13 @@ class MainWindow(QMainWindow):
             pins[index] = replace(pin, x_mm=round(float(pin.x_mm) + sx, 6) + 0.0,
                                   y_mm=round(float(pin.y_mm) + sy, 6) + 0.0)
         try:
-            replace(package, pins=pins).pins_seen_from_top()
+            # The one check of every pad edit (W5a, M2); a move keeps the
+            # lands' sizes, so the treatments' layout is unchanged by it.
+            self._checked_pad_edit(package, pins, in_place_index_map(len(pins)))
         except (TypeError, ValueError) as exc:
             self._draw_feedback_toast(self.i18n.text("Spostamento scartato."), str(exc))
             return False
-        return self._edit_footprint_draft({"package_pins": pins})
+        return self._edit_footprint_draft({"package_pins": pins, "package_pin_map": in_place_index_map(len(pins))})
 
     def _drop_footprint_text(self, key: str, origin: QPointF, delta: QPointF) -> None:
         """@brief Commit a text drop, unless it is not a move (as the symbol editor's property drop).
@@ -31540,9 +36613,851 @@ class MainWindow(QMainWindow):
         # The per-pin normalisation notes go to the log, the status keeps one
         # summary line (user, 2026-11-13).
         self.symbol_tab.log_message.connect(self._append_log)
+        # The tab title follows the symbol draft (`_refresh_tab_titles`).
+        self.symbol_tab.draft_pending_changed.connect(self._on_symbol_draft_signal)
+        self.symbol_tab.export_enabled_changed.connect(self._on_symbol_apply_state_signal)
+        # Cross-probing (item 17): a pin selection highlights its pads and
+        # terminals; the one pin/pad table (item 19) opens from here too.
+        self.symbol_tab.pins_selection_changed.connect(self._on_symbol_pins_selected)
+        self.symbol_tab.pin_pad_table_requested.connect(self._show_pin_pad_table)
         # «Solo nome principale» (primary name only): an app preference, ON by default.
         self.symbol_tab.set_primary_pin_names(self._primary_pin_names_preference())
         return self.symbol_tab
+
+    # ── Cross-probing pin <-> pad <-> STEP terminal (item 17) ──────────────────
+    #
+    # One probe for the window: (source, numbers). The source is the view
+    # whose SELECTION made it ("symbol" or "footprint"); the other views draw
+    # a highlight on their objects with the same NUMBER (text, as end to end:
+    # «A1», «1»), never matched by name. A highlight is a view state: no
+    # draft, undo step, recovery file or file changes. A view that is not on
+    # screen draws its highlight when it is shown (footprint redraw and 3D
+    # entry), from the probe held here.
+
+    #: How long, ms, the status bar keeps a cross-probe message.
+    PROBE_MESSAGE_MS = 8000
+
+    def _probe_state(self):
+        """The window's probe: (source, numbers tuple) or (None, ())."""
+        return getattr(self, "_cross_probe", None) or (None, ())
+
+    def _probe_view_keys(self, view):
+        """@brief (number, copper identity) of the pads a view numbers its objects for, or None when unknown.
+
+        @param view "symbol" (the pads the editor's rows were last numbered
+            for, `_symbol_tab_pads`), "footprint" (the draft's pads the
+            preview shows) or "step" (the APPLIED pads: a footprint draft
+            never regenerates the STEP scene, whose terminals carry the
+            numbers of the generation, made from the applied footprint).
+        @return A list of keys, or None when unknown. For a pin header or a
+            castellated module (no package) the footprint and STEP views give
+            None (numbers taken as they are), while the symbol view gives the
+            field keys of `_field_pad_keys` (review of H4, finding 1). Those
+            carry their number in the identity, so `pad_renames` never
+            renames one of them and the probe's numbers pass unchanged
+            between the views.
+        @note Review of M12, findings 1-3: the three views number the same
+            physical pads differently while a footprint draft renumbers
+            them; a probe is translated per view (`_probe_numbers_for`)
+            instead of being renamed once, at a moment right for one view only.
+        """
+        if view == "symbol":
+            keys = getattr(self, "_symbol_tab_pads", None)
+        elif view == "footprint":
+            keys = self._draft_pad_keys()
+        else:
+            keys = self._step_scene_keys()
+        return None if keys is None else list(keys)
+
+    def _step_probe_keys_for(self, params):
+        """`_electrical_pad_keys` of the package a STEP is generated from, None for a pin header or castellated module."""
+        return self._electrical_pad_keys(params.pins) if isinstance(params, PackageGeometry) else None
+
+    def _step_scene_keys(self):
+        """@brief The numbering of the STEP scene's terminals, as pad keys; `_STEP_NUMBERING_UNKNOWN` when it cannot be told.
+
+        @return The keys recorded when the STEP was written
+            (`_step_probe_keys`, review of the M12 fixes, finding 1: a pad
+            «Applica» or an undo changes the applied pads without
+            regenerating the scene); without a record, the applied pads (or
+            the draft's) when the STEP on disk was built over the current
+            pads, else `_STEP_NUMBERING_UNKNOWN`: a STEP built over other
+            pads and not recorded (a reopened project) is probed for nothing
+            rather than for a terminal another pad's number names.
+        """
+        package = getattr(self, "package_geometry", None)
+        if package is None and self.__dict__.get("_step_probe_keys") is None:
+            return None
+        if "_step_probe_keys_pending" in self.__dict__:
+            # A STEP was written whose scene is not on screen yet: the scene
+            # shown is numbered neither way for sure (review of the M12
+            # fixes, round 3, finding 1). «Loading» only while that mesh is
+            # really on its way (`_step_scene_on_its_way`: being prepared or
+            # rendered), never «regenerate» then (round 4, finding 2); a
+            # failure, or a data edit that dropped the request, is unknown
+            # (round 6, finding 1). A later render of the mesh still makes
+            # the keys current (`_note_scene_rendered`).
+            if (self.__dict__.get("_step_probe_pending_mesh") is not None
+                    and self._step_scene_on_its_way()):
+                return self._STEP_NUMBERING_LOADING
+            return self._STEP_NUMBERING_UNKNOWN
+        if getattr(self, "_step_source_file", None) is not None and not self._step_file_matches_record():
+            # The STEP on disk is not the file the records describe (a
+            # backup put back, a crash before the autosave): round 3, finding 2.
+            return self._STEP_NUMBERING_UNKNOWN
+        recorded = self.__dict__.get("_step_probe_keys")
+        if recorded is not None:
+            return recorded
+        if package is None:
+            return None
+        if self.__dict__.get("_preview_inputs_memo_depth", 0):
+            memo = self.__dict__.get("_step_keys_memo", _NO_MEMO)
+            if memo is not _NO_MEMO:
+                return memo
+            memo = self._step_scene_keys_unrecorded()
+            self._step_keys_memo = memo
+            return memo
+        return self._step_scene_keys_unrecorded()
+
+    def _step_scene_keys_unrecorded(self):
+        """`_step_scene_keys` without a record: the applied pads only when the STEP's pad records match them, else unknown.
+
+        Decided on the pad records themselves, never on the first code of
+        `_step_alignment_block` (review of the M12 fixes, finding 1: a STEP
+        that can no longer be rebuilt reports `step_unbuildable`, which hid
+        its stale pads). No pad record at all (an older project) is unknown
+        too.
+        """
+        recorded = getattr(self, "_step_source_pads", None)
+        if recorded is None:
+            return self._STEP_NUMBERING_UNKNOWN
+        try:
+            params, _host = self._footprint_inputs_now()
+            stale = self._records_differ_cached(recorded, self._pad_records_of(params))
+        except (ValueError, TypeError, ArithmeticError, KeyError, IndexError):
+            return self._STEP_NUMBERING_UNKNOWN
+        if stale:
+            # The one case whose cause is known: said as such (round 3, finding 4).
+            return self._STEP_NUMBERING_STALE
+        applied = (getattr(self, "_fp_applied", None) or {}).get("package_pins")
+        return self._electrical_pad_keys(applied) if applied is not None else self._draft_pad_keys()
+
+    #: `_step_scene_keys` when the STEP scene's numbering cannot be told.
+    _STEP_NUMBERING_UNKNOWN = ("unknown",)
+    #: `_step_scene_keys` when the STEP on disk was built over other pads (also unknown, with that cause).
+    _STEP_NUMBERING_STALE = ("stale",)
+    #: `_step_scene_keys` while the scene of a STEP just written is being loaded.
+    _STEP_NUMBERING_LOADING = ("loading",)
+
+    def _step_numbering_unknown(self, keys) -> str | None:
+        """`"stale"`, `"loading"` or `"unknown"` when `keys` (`_probe_view_keys("step")`) is one of the markers, else None."""
+        if keys == list(self._STEP_NUMBERING_STALE):
+            return "stale"
+        if keys == list(self._STEP_NUMBERING_LOADING):
+            return "loading"
+        if keys == list(self._STEP_NUMBERING_UNKNOWN):
+            return "unknown"
+        return None
+
+    def _probe_translation(self, view) -> list:
+        """@brief Each probed number with its number in `view`'s numbering, or None when that view has no such pad.
+
+        @param view "symbol", "footprint" or "step" (`_probe_view_keys`).
+        @return [(probed number, view number or None)], in the probe's order.
+            Translated by copper identity from the numbering the numbers were
+            selected in (`_cross_probe_basis`) to `view`'s
+            (`pad_numbering.pad_renames`). A number whose pad was not
+            followed (deleted, or moved and renumbered together) keeps its
+            number only when no OTHER pad was renamed to it; otherwise it
+            maps to None (review of the M12 fixes, finding 2: it ringed the
+            other pad). An unknown numbering on either side keeps the
+            numbers; an unknown STEP numbering maps every number to None.
+        """
+        from ..core.pad_numbering import pad_renames
+        _source, numbers = self._probe_state()
+        if not numbers:
+            return []  # before reading any numbering (review of the M12 fixes, finding 4)
+        basis = getattr(self, "_cross_probe_basis", None)
+        target = self._probe_view_keys(view)
+        if self._step_numbering_unknown(target):
+            return [(number, None) for number in numbers]
+        if not numbers or basis is None or target is None:
+            return [(number, number) for number in numbers]
+        try:
+            renames = {str(old).strip(): str(new).strip() for old, new in pad_renames(basis, target).items()}
+        except (TypeError, ValueError):
+            return [(number, number) for number in numbers]
+        taken = set(renames.values())
+        place_taken = self._scene_place_taken(basis, target) if view == "step" else None
+        pairs = []
+        for number in numbers:
+            if number in renames:
+                pairs.append((number, renames[number]))
+            elif number in taken or (place_taken is not None and place_taken(number)):
+                pairs.append((number, None))
+            else:
+                pairs.append((number, number))
+        return pairs
+
+    @staticmethod
+    def _scene_place_taken(basis, target):
+        """@brief For the STEP view: a test telling whether an unfollowed number's place in the scene now belongs to ANOTHER pin.
+
+        @param basis The pad keys of the numbering the probe was selected in.
+        @param target The STEP scene's pad keys.
+        @return A callable(number) -> True when the scene's lands of that
+            number sit where the selected numbering puts another number's
+            lands, so its terminal is another pin's copper (review of the
+            M12 fixes, round 4: a swap made together with a size change of
+            every pad followed nothing, and number 1 lit the other pin's
+            terminal). False for a pad only resized (same place) or only
+            moved (to a free place): its terminal is still that pin's, in a
+            stale scene (round 5, finding M1). A key that carries no place
+            (not a (x, y, ...) tuple) never refuses.
+        @note A limit of the data, not of the rule (round 6, finding 4): a
+            pad moved onto another pad's exact old place with the same size
+            is the same copper there, so `pad_renames` follows it as a
+            renumbering before this test runs; geometry alone cannot tell
+            the two apart.
+        """
+        from collections import Counter
+        from ..core.pad_numbering import number_text
+
+        def places(keys):
+            """{number: Counter of (x, y) of its lands} of a key list."""
+            found = {}
+            for key_number, key in keys:
+                if isinstance(key, tuple) and len(key) >= 2:
+                    found.setdefault(number_text(key_number), Counter())[tuple(key[:2])] += 1
+            return found
+        before, scene = places(basis), places(target)
+
+        def taken(number) -> bool:
+            """True when `number`'s scene place is held by another number in the selected numbering."""
+            mine = scene.get(number)
+            if mine is None or before.get(number) == mine:
+                return False
+            others = {place for other, held in before.items() if other != number for place in held}
+            return any(place in others for place in mine)
+        return taken
+
+    def _probe_numbers_for(self, view) -> tuple:
+        """@brief The probe's numbers in `view`'s numbering: the same physical pads, whatever each view calls them.
+
+        @param view "symbol", "footprint" or "step" (`_probe_view_keys`).
+        @return The probed numbers translated from the numbering they were
+            selected in (`_cross_probe_basis`, recorded by `_set_cross_probe`)
+            to `view`'s (`_probe_translation`), without the ones `view` has
+            no pad for, each once.
+        """
+        return tuple(dict.fromkeys(new for _old, new in self._probe_translation(view) if new is not None))
+
+    def _set_cross_probe(self, source, numbers, announce: bool = True) -> None:
+        """@brief Make `numbers`, selected in `source`, the window's probe and highlight them in the other views.
+
+        @param source "symbol" or "footprint" (the view whose selection it is).
+        @param numbers Pin/pad numbers; empty clears the probe of that source.
+        @param announce True (a selection the user made) writes the outcome
+            in the status bar; False (a redraw that re-derived the
+            selection) only redraws the highlights.
+        @note A clear from a source that is not the probe's own changes
+            nothing: deselecting in the symbol must not drop the highlight a
+            pad selection put there.
+        @note When the symbol takes the probe the footprint side is armed
+            (`_fp_probe_yielded`, review of W5b, probe 4): the next pad
+            selection the USER makes is told again even with the numbers
+            told last, so re-selecting the same pad takes the probe back. A
+            restyle or a redraw does not consume the arming, so it never
+            steals the probe back from the symbol.
+        """
+        numbers = tuple(str(number).strip() for number in numbers or () if str(number).strip())
+        current_source, _current = self._probe_state()
+        if not numbers:
+            if current_source == source:
+                self._clear_cross_probe()
+            return
+        self._fp_probe_yielded = source == "symbol"
+        self._cross_probe = (source, numbers)
+        # The numbering the numbers were selected in, so every view can
+        # translate them to its own (`_probe_numbers_for`, review of M12).
+        self._cross_probe_basis = self._probe_view_keys(source)
+        self._apply_cross_probe(announce=announce)
+
+    def _footprint_selection_by_user(self) -> bool:
+        """@brief A pad selection command of the user starts: re-arm the telling of its numbers if the symbol took the probe.
+
+        @return True when the symbol had taken the probe since the last pad
+            selection was told (the numbers told are then forgotten, so the
+            selection that follows is told even if unchanged).
+        @note Called by the selection commands only (click, Ctrl+click,
+            rubber band, check row), never by a restyle (review of W5b,
+            probe 4, footprint side; the symbol side arms
+            `SymbolTab.set_probe_pins`).
+        """
+        if not getattr(self, "_fp_probe_yielded", False):
+            return False
+        self._fp_probe_yielded = False
+        self._fp_told_pads = ()
+        return True
+
+    def _clear_cross_probe(self) -> None:
+        """@brief Drop the probe and every highlight it drew (project switch, source deselected).
+
+        @note The STEP viewer always forgets the numbers, so a hidden viewer
+            keeps no stale probe for its next scene; it renders only while it
+            is visible (`Preview3DVtk.set_probe_pins`, review of W5b, probe
+            9), and a clear with nothing drawn is a no-op there.
+        """
+        self._cross_probe = None
+        self._cross_probe_basis = None
+        # Nothing announced is waiting for a scene any more (round 5, L1).
+        self._probe_told_loading = False
+        # The next pad selection is told again, even with the same numbers.
+        self._fp_told_pads = ()
+        self._fp_probe_yielded = False
+        symbol_tab = getattr(self, "symbol_tab", None)
+        if symbol_tab is not None and hasattr(symbol_tab, "set_probe_pins"):
+            symbol_tab.set_probe_pins(())
+        self._draw_footprint_probe()
+        set_probe = self._viewer_tool("set_probe_pins")
+        if set_probe is not None:
+            try:
+                set_probe(())
+            except RuntimeError:
+                pass  # the viewer was destroyed meanwhile
+
+    @_one_preview_inputs_read
+    def _apply_cross_probe(self, announce: bool = False, draw_preview: bool = True) -> dict:
+        """@brief Draw the probe in the views that are not its source and, on request, say what was found.
+
+        @param announce True writes the outcome in the status bar.
+        @param draw_preview False never redraws the footprint preview to look
+            the pads up (a quiet re-send after the symbol editor was
+            renumbered); its outlines are then drawn by the next redraw.
+        @return {"pads": (found, missing), `PROBE_FOOTPRINT_UNBUILT` or None,
+            "pins": (found, missing) or None, "terminals": viewer answer or
+            None} for the views asked.
+        @note Each view gets the probe in its own numbering
+            (`_probe_numbers_for`): a footprint draft that renumbers pads
+            leaves the symbol editor, the preview and the STEP scene with
+            different numbers for the same pads (review of M12, findings
+            1-3; it replaced `_rename_cross_probe`, which renamed the probe
+            once, when the symbol tab was refreshed).
+        """
+        source, numbers = self._probe_state()
+        outcome = {"pads": None, "pins": None, "terminals": None}
+        if source == "symbol" and draw_preview and not self._probe_footprint_drawn():
+            # The preview never drew this project's package (review of W5b,
+            # probe 1; review R1, M2: nor after a project switch): draw it now,
+            # as the pin/pad table does, so the pads are looked up in the
+            # footprint the user will see and not judged missing unseen.
+            self._draw_preview()
+        symbol_tab = getattr(self, "symbol_tab", None)
+        if symbol_tab is not None and hasattr(symbol_tab, "set_probe_pins"):
+            # The source's own selection is its highlight: no ring there.
+            pins = symbol_tab.set_probe_pins(self._probe_numbers_for("symbol") if source == "footprint" else ())
+            if source == "footprint":
+                outcome["pins"] = pins
+        if source == "symbol":
+            outcome["pads"] = self._draw_footprint_probe()
+        else:
+            self._draw_footprint_probe()
+        outcome["terminals"] = self._apply_3d_probe()
+        # How the probed numbers map onto the scene's, for the message: the
+        # scene's answer is read back in the selected numbering, and numbers
+        # with no terminal are said (review of the M12 fixes, finding 2).
+        outcome["step_pairs"] = self._probe_translation("step")
+        outcome["step_unknown"] = self._step_numbering_unknown(self._probe_view_keys("step"))
+        if announce and numbers:
+            message = self._cross_probe_message(source, numbers, outcome)
+            if message:
+                self.statusBar().showMessage(message, self.PROBE_MESSAGE_MS)
+            # Told «loading»: the arrival of the scene tells the outcome again
+            # (`_note_scene_rendered`, review of the M12 fixes, round 4).
+            self._probe_told_loading = outcome.get("step_unknown") == "loading"
+        return outcome
+
+    def _on_symbol_pins_selected(self, numbers) -> None:
+        """@brief The symbol editor's pin selection changed: probe the pads and terminals with those numbers.
+
+        @param numbers The selected pin numbers ([] = nothing selected).
+        """
+        self._set_cross_probe("symbol", numbers)
+
+    def _announce_footprint_pad_selection(self, announce: bool = True) -> None:
+        """@brief The footprint pad selection changed: probe the pins and terminals with those numbers.
+
+        @param announce False for a redraw that re-derives the selection
+            (`_after_preview_drawn`): the highlights follow, the status bar
+            says nothing.
+        @note Called from `_refresh_drawing_selection`, the single hook of
+            every footprint selection change, and after every redraw while
+            the probe is the footprint's; the numbers are compared with the
+            last ones told, so a restyle with the same pads says nothing.
+        @note Only pads that are pins probe (review of W5b, probe 5): a
+            mechanical hole (np_thru_hole) is written without a number and
+            stands for no pin, by the one rule `pin_pad_table.is_electrical_pad`.
+        """
+        from .pin_pad_table import is_electrical_pad
+        package = getattr(self, "package_geometry", None)
+        indices = self._fp_selected_pads() if package is not None else []
+        numbers = tuple(dict.fromkeys(
+            str(package.pins[i].number).strip() for i in indices
+            if 0 <= i < len(package.pins)
+            and is_electrical_pad(package.pins[i].number, getattr(package.pins[i], "pad_type", None))
+        )) if indices else ()
+        if numbers == getattr(self, "_fp_told_pads", ()):
+            return
+        self._fp_told_pads = numbers
+        self._set_cross_probe("footprint", numbers, announce=announce)
+
+    #: `_draw_footprint_probe`'s answer when no footprint was built to look
+    #: the numbers up in (review of W5b, probes 1 and 2): unread pads,
+    #: invalid fields, a geometry the generator refuses. Not «no pad with
+    #: that number», which only a built footprint can tell.
+    PROBE_FOOTPRINT_UNBUILT = "unbuilt"
+
+    def _quiet_preview_params(self):
+        """`_preview_params` without touching the mounting error label: the inputs a redraw would build from now."""
+        self._preview_params_quiet = True
+        try:
+            return self._preview_params()
+        finally:
+            self._preview_params_quiet = False
+
+    @staticmethod
+    def _preview_inputs_snapshot(params):
+        """@brief A typed value key of the parameters a preview redraw builds its footprint from.
+
+        @param params What `_preview_params` returned (a package, castellated
+            module or pin header parameter set), or None.
+        @return An immutable key (`_typed_inputs_key`; None stays None),
+            compared by equality with the current inputs' key in
+            `_probe_footprint_drawn`.
+        @note The built footprint is a pure function of these parameters
+            (`build_package`, `build_castellated_module`, `build_pin_header`)
+            AND of the types of their values: an assumed size (`AssumedSize`,
+            a float subclass) may be reduced where a declared one of the same
+            value may not (review of M12, finding 6), so the key carries each
+            value's type. A key of plain values, so a package edited in place
+            afterwards no longer compares equal to what was drawn.
+        """
+        return None if params is None else _typed_inputs_key(params)
+
+    def _current_preview_inputs_key(self):
+        """@brief The typed key of the inputs a redraw would build from now, computed once per probe operation.
+
+        @return `_preview_inputs_snapshot` of `_quiet_preview_params`.
+        @note Review of M12, finding 7: building and validating the
+            parameters cost ~5 ms on a 400-pad package and one pin click
+            asked for them four to six times. Inside an operation wrapped by
+            `_one_preview_inputs_read` the key is kept for that operation only,
+            so an edit between two operations is always seen.
+        """
+        if self.__dict__.get("_preview_inputs_memo_depth", 0):
+            memo = self.__dict__.get("_preview_inputs_memo", _NO_MEMO)
+            if memo is not _NO_MEMO:
+                return memo
+            memo = self._preview_inputs_snapshot(self._quiet_preview_params())
+            self._preview_inputs_memo = memo
+            return memo
+        return self._preview_inputs_snapshot(self._quiet_preview_params())
+
+    def _probe_footprint_drawn(self) -> bool:
+        """@brief Whether the preview drew a footprint (built or not) from the inputs that would be drawn NOW.
+
+        @return True when `_after_preview_drawn` ran since the last project
+            switch for parameters equal to what `_preview_params` gives now
+            (the package, the castellated module or the pin header of the
+            current fields and draft; None on both sides when the fields make
+            no footprint).
+        @note Review R1, M2: the cross-probe and the pin/pad table read the
+            footprint the preview drew last; after a project switch (the
+            preview tab is redrawn only on entry) or a package replaced
+            without a redraw, that footprint is another part's. The record is
+            forgotten by `_reset_project_runtime_state`.
+        @note Review R3, M1: keyed on the build inputs by value for EVERY
+            kind of footprint. The earlier key, the identity of
+            `package_geometry`, was None for a pin header or a castellated
+            module and always matched, so a field changed in the Project tab
+            (e.g. «Colonne», columns) while the preview was hidden left the
+            table and the probe reading the old pads.
+        """
+        drawn_for = self.__dict__.get("_fp_probe_drawn_for")
+        if drawn_for is None:
+            return False
+        current = self._current_preview_inputs_key()
+        try:
+            return bool(drawn_for[0] == current)
+        except Exception:  # noqa: BLE001 - inputs that cannot be compared are not proven equal
+            return False
+
+    def _probe_footprint(self):
+        """@brief The footprint the cross-probe and the pin/pad table read: the one drawn from the current inputs.
+
+        @return The built `Footprint` the preview showed for the inputs it
+            would draw now (package, castellated module or pin header); None
+            when it did not build, or when the preview has not drawn these
+            inputs yet (`_probe_footprint_drawn` tells the two
+            apart, a caller that needs the footprint draws first).
+        """
+        if not self._probe_footprint_drawn():
+            return None
+        return self.__dict__.get("_fp_probe_footprint")
+
+    def _footprint_probe_pads(self, numbers) -> list:
+        """The electrical pads of the drawn footprint whose number is in `numbers` (`pin_pad_table.electrical_pads`)."""
+        from .pin_pad_table import electrical_pads
+        footprint = self._probe_footprint()
+        if footprint is None:
+            return []
+        wanted = set(numbers)
+        return [pad for pad in electrical_pads(footprint.pads) if str(pad.number).strip() in wanted]
+
+    @_one_preview_inputs_read
+    def _draw_footprint_probe(self):
+        """@brief Draw (again) the cross-probe outlines of the footprint preview for a probe made in the symbol.
+
+        @return (found, missing) pad numbers for a symbol probe;
+            `PROBE_FOOTPRINT_UNBUILT` when the preview has no built footprint
+            (nothing can be found or missing); None when the probe is not
+            the symbol's (nothing drawn).
+        @note The outlines frame the pads of the footprint the preview drew
+            for the open package (`_probe_footprint`, every kind of footprint: package,
+            pin header, castellated module), from the generator's own pads:
+            a number the footprint has no pad for draws nothing and is
+            returned as missing. The items are Python-built, listed in
+            `_fp_probe_items` and forgotten before every scene clear
+            (`_forget_preview_items`); they are no pick target and the camera
+            never frames them (`_preview_framing_rect`).
+        @note An outline belongs to the copper it frames (review of W5b,
+            probe 8): it carries the «pads» view layer, so hiding «Pad
+            (rame)» in the «Layer» panel hides it with its pad, and it is
+            drawn hidden while that layer is off.
+        """
+        from PyQt6 import sip
+        from PyQt6.QtWidgets import QGraphicsPathItem
+        # The probe's role and colour are owned by `canvas_probe`, shared by both canvases (review R2, L6).
+        from .canvas_probe import CROSS_PROBE_COLOR, PROBE_ITEM_ROLE
+        from .footprint_view import LAYER_HIDDEN_ROLE, LAYER_ROLE, PROBE_PAD_MARGIN_MM
+        scene = getattr(self, "preview_scene", None)
+        for item in getattr(self, "_fp_probe_items", ()):
+            if not sip.isdeleted(item) and item.scene() is not None:
+                item.scene().removeItem(item)
+        self._fp_probe_items = []
+        source, _numbers = self._probe_state()
+        if source != "symbol" or scene is None or sip.isdeleted(scene):
+            return None
+        # In the draft's numbering: a pad swapped since the symbol selection
+        # keeps its ring on the same copper (review of M12, finding 1); a pin
+        # whose pad is gone is missing, never another pad's ring (finding 2
+        # of the review of the fixes).
+        translation = self._probe_translation("footprint")
+        numbers = tuple(dict.fromkeys(new for _old, new in translation if new is not None))
+        if self._probe_footprint() is None:
+            return self.PROBE_FOOTPRINT_UNBUILT
+        copper_shown = self._preview_layer_visible("pads")
+        pads = self._footprint_probe_pads(numbers)
+        found = {str(pad.number).strip() for pad in pads}
+        scale = _FP_PREVIEW_MM_TO_PX
+        pen = QPen(QColor(CROSS_PROBE_COLOR), 2.5)
+        pen.setCosmetic(True)
+        for pad in pads:
+            x, y = float(pad.at[0]) * scale, float(pad.at[1]) * scale
+            w = (float(pad.size[0]) + 2 * PROBE_PAD_MARGIN_MM) * scale
+            h = (float(pad.size[1]) + 2 * PROBE_PAD_MARGIN_MM) * scale
+            path = QPainterPath()
+            radius = min(w, h) / 2 if pad.shape in ("circle", "oval") else min(w, h) * 0.15
+            path.addRoundedRect(QRectF(x - w / 2, y - h / 2, w, h), radius, radius)
+            item = QGraphicsPathItem(path)
+            item.setPen(pen)
+            item.setBrush(QBrush())
+            item.setTransformOriginPoint(x, y)
+            item.setRotation(-float(pad.rotation or 0.0))  # KiCad is counter-clockwise, Qt clockwise.
+            item.setZValue(90)
+            item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            item.setAcceptHoverEvents(False)
+            item.setData(PROBE_ITEM_ROLE, str(pad.number))
+            item.setData(LAYER_ROLE, "pads")
+            if not copper_shown:
+                # Hidden as `_apply_preview_layer_visibility` hides: marked,
+                # so showing the layer again brings it back.
+                item.setData(LAYER_HIDDEN_ROLE, True)
+                item.setVisible(False)
+            scene.addItem(item)
+            self._fp_probe_items.append(item)
+        ordered = sorted(found, key=lambda pin: pin_sort_key({"pin": pin}))
+        # Missing in the numbering the user selected in: a pin with no pad
+        # left is named as the user knows it.
+        missing = [old for old, new in translation if new is None or new not in found]
+        return ordered, missing
+
+    @_one_preview_inputs_read
+    def _apply_3d_probe(self):
+        """@brief Give the STEP viewer the probe, only while its tab is on screen; read its answer otherwise.
+
+        @return The viewer's answer (`Preview3DVtk.set_probe_pins` /
+            `probe_answer`): {"found", "hidden", "missing", "declared"}
+            ("hidden" absent from an older viewer's answer); None when the
+            viewer has no scene or cannot answer (the placeholder, a stub).
+        @note An invisible tab is not repainted until shown: the viewer
+            draws the highlight in `_enter_3d_tab`; meanwhile only its
+            declared terminals are read, which needs no render.
+        @note The numbers are the scene's own: those of the applied pads its
+            terminals were generated with, not a footprint draft's (review of
+            M12, finding 3).
+        """
+        numbers = self._probe_numbers_for("step")
+        shown = self.tabs.currentWidget() is getattr(self, "model_3d_page", None) if hasattr(self, "tabs") else False
+        method = self._viewer_tool("set_probe_pins" if shown else "probe_answer")
+        if method is None:
+            return None
+        try:
+            return method(numbers)
+        except RuntimeError:
+            return None  # the viewer was destroyed meanwhile
+
+    def _undeclared_terminals_text(self) -> str:
+        """@brief The probe's sentence for a STEP scene that declares no terminal numbers, with a remedy that works now.
+
+        @return The translated sentence. «rigeneralo (F5)» only while the
+            regeneration can run; without FreeCAD, or with the command off
+            because the body has no documented dimensions
+            (`_missing_body_reason`), the sentence says so and names that
+            reason's own way out instead, as `_step_alignment_block` does.
+        @note Review G1 of 2026-11-20, finding 6: F5 does nothing without
+            FreeCAD or a documented body, so naming it alone was a dead end.
+        """
+        t = self.i18n.text
+        if getattr(self, "_freecad_available", None) is False:
+            return t("Modello STEP: la scena non dichiara il numero dei terminali, nessuno evidenziato. "
+                     "Un modello generato da una versione precedente del programma si rigenera con F5, ma "
+                     "FreeCAD non è installato: installalo e rigenera il modello STEP per evidenziare i "
+                     "terminali.")
+        reason = "" if self._regen_3d_command_enabled() else self._missing_body_reason()
+        if reason:
+            return t("Modello STEP: la scena non dichiara il numero dei terminali, nessuno evidenziato, e "
+                     "ora non si può rigenerare. {reason}").format(reason=reason)
+        return t("Modello STEP: la scena non dichiara il numero dei terminali, nessuno evidenziato. Se il "
+                 "modello è stato generato da una versione precedente del programma, rigeneralo (F5): i "
+                 "modelli nuovi dichiarano i terminali.")
+
+    def _cross_probe_message(self, source, numbers, outcome) -> str:
+        """@brief The status-bar sentence of a probe: what each other view highlights, and what it lacks.
+
+        @param source "symbol" or "footprint".
+        @param numbers The probed numbers.
+        @param outcome `_apply_cross_probe`'s result.
+        @return One line per view, joined; a view that has no counterpart
+            says so (and names «Tabella pin/pad…», where the mismatch is
+            listed) instead of highlighting a wrong object.
+        """
+        t = self.i18n.text
+        parts = []
+        listed = ", ".join(sorted(set(numbers), key=lambda pin: pin_sort_key({"pin": pin})))
+        parts.append(t("Selezionati: {numbers}.").format(numbers=listed))
+        if source == "symbol" and outcome.get("pads") == self.PROBE_FOOTPRINT_UNBUILT:
+            # No footprint to look in: never «no pad numbered N» (review of W5b, probes 1 and 2).
+            parts.append(t("Footprint: non costruito (pad non letti o dati non validi), nessun pad da "
+                           "evidenziare."))
+        elif source == "symbol" and outcome.get("pads") is not None:
+            found, missing = outcome["pads"]
+            if found:
+                parts.append(t("Footprint: pad {pads} evidenziati.").format(pads=", ".join(found)))
+            if missing:
+                parts.append(t("Footprint: nessun pad numerato {pads} (vedi «Tabella pin/pad…»).").format(
+                    pads=", ".join(missing)))
+        if source == "footprint" and outcome.get("pins") is not None:
+            found, missing = outcome["pins"]
+            if found:
+                parts.append(t("Simbolo: pin {pins} evidenziati.").format(pins=", ".join(found)))
+            if missing:
+                parts.append(t("Simbolo: nessun pin numerato {pins} (vedi «Tabella pin/pad…»).").format(
+                    pins=", ".join(missing)))
+        terminals = outcome.get("terminals")
+        pairs = outcome.get("step_pairs") or []
+        # The scene's numbers back in the numbering the user selected in, as
+        # the footprint's missing pads are (review of the M12 fixes, finding 2).
+        selected = {new: old for old, new in pairs if new is not None}
+
+        def as_selected(scene_numbers):
+            return [selected.get(number, number) for number in scene_numbers or ()]
+        dropped = [old for old, new in pairs if new is None]
+        if terminals and outcome.get("step_unknown") == "loading":
+            parts.append(t("Modello STEP in caricamento: i terminali vengono evidenziati quando la scena è pronta."))
+        elif terminals and outcome.get("step_unknown") == "stale":
+            parts.append(t("Modello STEP: numerazione dei terminali della scena non nota (modello generato da "
+                           "altri pad), nessuno evidenziato; rigenera il modello STEP."))
+        elif terminals and outcome.get("step_unknown"):
+            # No known cause (no record, unreadable fields, a scene that
+            # failed to load, a STEP replaced on disk): none named (round 3,
+            # finding 4; a scene still loading has its own sentence above).
+            parts.append(t("Modello STEP: numerazione dei terminali della scena non nota, nessuno "
+                           "evidenziato; rigenera il modello STEP."))
+        elif terminals:
+            terminals = dict(terminals, found=as_selected(terminals.get("found")),
+                             hidden=as_selected(terminals.get("hidden")),
+                             missing=as_selected(terminals.get("missing")) + dropped)
+            if not terminals.get("declared"):
+                # Defect 5 of 2026-11-20: with the remedy. Preview files
+                # written by older versions do not declare which part is the
+                # terminal of which pin; a new build declares them. Said as a
+                # condition: the viewer cannot tell an old file from a scene
+                # that has no terminal at all.
+                parts.append(self._undeclared_terminals_text())
+            else:
+                if terminals.get("found"):
+                    parts.append(t("Modello STEP: terminali {pins} evidenziati.").format(
+                        pins=", ".join(terminals["found"])))
+                # Terminals all hidden by the user are outlined nowhere
+                # (review R2, M1): said apart, never counted as highlighted.
+                # A viewer answering without "hidden" (older shape) still
+                # lists them under "found", the only reading it gives.
+                if terminals.get("hidden"):
+                    parts.append(t("Modello STEP: terminali {pins} nascosti, non evidenziati (clic destro "
+                                   "nella vista: «Mostra tutto»).").format(pins=", ".join(terminals["hidden"])))
+                if terminals.get("missing"):
+                    parts.append(t("Modello STEP: nessun terminale numerato {pins}.").format(
+                        pins=", ".join(terminals["missing"])))
+        return " ".join(parts)
+
+    # ── One pin/pad table (item 19) ──────────────────────────────────────────
+
+    @_one_preview_inputs_read
+    def _pin_pad_table_lists(self):
+        """@brief The two lists of the pin/pad table: the symbol draft's pins and the drawn footprint's pads.
+
+        @return (pin rows, pads, stacks callable) as `pin_pad_table.pin_pad_rows` takes them.
+        @note The footprint is the one the preview draws (the draft); when the
+            preview drew none for the open package yet (or it did not build)
+            it is drawn now, so the table and the preview can never show two
+            different footprints, nor the closed project's (review R1, M2).
+        @note The symbol editor is brought up to date first when it holds no
+            unapplied edit (review of W5b, table 2), as `_component_check_args`
+            does: opened from the Footprint tab the editor may still show the
+            pinout of before a renumbering or an analysis, and the table then
+            listed mismatches the files do not have. Pending edits are the
+            user's draft: they are listed as they are, never reloaded over.
+        """
+        symbol_tab = getattr(self, "symbol_tab", None)
+        # Guarded: the table is read here, so the refresh hooks
+        # (`_refresh_open_pin_pad_table`) must not read it again meanwhile.
+        self._pin_pad_table_reading = True
+        try:
+            if symbol_tab is not None and not symbol_tab.has_pending_edits():
+                self._refresh_symbol_tab()
+            if self._probe_footprint() is None:
+                self._draw_preview()
+        finally:
+            self._pin_pad_table_reading = False
+        footprint = self._probe_footprint()
+        rows = symbol_tab.draft_rows() if symbol_tab is not None else list(self.pinout or [])
+        stacks = symbol_tab.stack_members if symbol_tab is not None else None
+        return rows, (footprint.pads if footprint is not None else []), stacks
+
+    def _pin_pad_edit_refusal(self, number) -> str:
+        """@brief Why the pad `number` cannot be edited from the pin/pad table ('' when it can).
+
+        @param number Pad number.
+        @return '' for a package pad or a pin-header land, else the reason.
+        """
+        params = self._preview_params()
+        if isinstance(params, PackageGeometry):
+            if any(str(pin.number).strip() == str(number) for pin in params.pins):
+                return ""
+            return self.i18n.text("Questo pad non è un pad del package: si modifica nel tab Footprint.")
+        if isinstance(params, PinHeaderParams):
+            return ""
+        return self.i18n.text("I pad di un modulo castellato seguono i lati del modulo: si modificano "
+                              "con i lati, non uno per uno.")
+
+    def _edit_pad_by_number(self, number) -> None:
+        """@brief Open the footprint preview's own pad editor for the pad `number` (the pin/pad table's «Modifica pad…»).
+
+        @param number Pad number.
+        @note The same editors as a click in the preview: `_edit_package_pad`
+            (checked by `_checked_pad_edit`, one undo step) or the pin
+            header's land dialog.
+        """
+        number = str(number).strip()
+        params = self._preview_params()
+        if isinstance(params, PackageGeometry):
+            if self._host_header_lands_apply():
+                self._edit_header_pad(number)
+                return
+            index = next((i for i, pin in enumerate(params.pins) if str(pin.number).strip() == number), None)
+            if index is not None:
+                self._edit_package_pad(index)
+        elif isinstance(params, PinHeaderParams):
+            self._edit_header_pad(number)
+
+    def _show_pin_pad_table(self) -> None:
+        """@brief «Tabella pin/pad»: the symbol pins and the footprint pads side by side, by number (modal)."""
+        from .pin_pad_table import PinPadTableDialog
+        symbol_tab = getattr(self, "symbol_tab", None)
+        if symbol_tab is None:
+            return
+        dialog = PinPadTableDialog(
+            self.i18n.text, self._pin_pad_table_lists,
+            type_choices=symbol_tab.electrical_type_choices, set_name=symbol_tab.set_pin_name,
+            set_type=symbol_tab.set_pin_type, edit_pin=symbol_tab.open_pin_dialog,
+            edit_pad=self._edit_pad_by_number, pad_edit_refusal=self._pin_pad_edit_refusal, parent=self)
+        #: The open pin/pad table (None when closed): the tests read it and
+        #: `_refresh_open_pin_pad_table` keeps it up to date.
+        self._pin_pad_dialog = dialog
+        #: True when a refresh was held back while a cell was being typed in
+        #: (review R1, M3): done when the cell editor closes.
+        self._pin_pad_table_stale = False
+        # Fires after the view closed the editor, committed or reverted; a
+        # commit has already gone through the table's own rename by then.
+        dialog.table.itemDelegate().closeEditor.connect(
+            lambda *_args: self._pin_pad_table_editor_closed())
+        try:
+            self._run_modal(dialog)
+        finally:
+            self._pin_pad_dialog = None
+            self._pin_pad_table_stale = False
+
+    def _refresh_open_pin_pad_table(self) -> None:
+        """@brief Read both lists again into the open pin/pad table, if one is open.
+
+        @note Review of W5b, table 7 (confirmed: a QDialog's `exec` keeps
+            delivering the window's queued signals, so a worker that finishes
+            under the modal table -- an analysis, a footprint rewrite --
+            replaces the pads or the pinout it lists). Called after every
+            footprint redraw and every symbol editor reload; skipped while
+            the table itself is reading the lists (`_pin_pad_table_lists`),
+            which would otherwise recurse into its own refresh.
+        @note Held back while a cell of the table is being typed in (review
+            R1, M3): a rebuild rewrites every item, which drops the text in
+            the open editor, and its rows may then hold other pins, so the
+            typed name would be committed by row onto another pin. The
+            refresh is marked due and done when the editor closes
+            (`_pin_pad_table_editor_closed`); until then the table's rows are
+            the ones the user started typing on, and a commit renames the pin
+            NUMBER shown on that row (`PinPadTableDialog._item_changed`).
+        """
+        dialog = getattr(self, "_pin_pad_dialog", None)
+        if dialog is None or getattr(self, "_pin_pad_table_reading", False):
+            return
+        from PyQt6 import sip
+        if sip.isdeleted(dialog):
+            return
+        from PyQt6.QtWidgets import QAbstractItemView
+        if dialog.table.state() == QAbstractItemView.State.EditingState:
+            self._pin_pad_table_stale = True
+            return
+        self._pin_pad_table_stale = False
+        dialog.refresh()
+
+    def _pin_pad_table_editor_closed(self) -> None:
+        """@brief A cell editor of the open pin/pad table closed: do the refresh held back meanwhile, if any.
+
+        @note A Tab that moves the editor to the next cell leaves the view
+            editing again: the refresh stays due until that editor closes too.
+        """
+        if getattr(self, "_pin_pad_table_stale", False):
+            self._refresh_open_pin_pad_table()
 
     def _primary_pin_names_preference(self) -> bool:
         """@brief The saved «Solo nome principale» choice (config key "pin_primary_names").
@@ -31647,10 +37562,35 @@ class MainWindow(QMainWindow):
                 "Tipi elettrici messi nella bozza insieme alle altre modifiche non applicate: "
                 "premi «Applica» per salvarli nel simbolo."))
 
-    def _symbol_pad_ids(self):
-        """Electrical identities come from the actual footprint, never row indices.
+    @staticmethod
+    def _electrical_record_numbers(records) -> list:
+        """@brief The distinct numbers of the pad records that are pins, by the one pin = pad rule.
 
-        The photo bodies are left out: they never change a pad.
+        @param records Pad records (`footprint_pad_records`,
+            `read_footprint_pad_records`): number first, pad type second.
+        @return Stripped numbers (`pin_pad_table.pin_number_text`) of the
+            records `pin_pad_table.is_electrical_pad` keeps, first occurrence
+            order: several pads with one number are one pin.
+        @note Review R2 of 2026-11-19, L5: the window's pad filters
+            (`_symbol_pad_ids`, `_applied_symbol_pad_ids`, and the written
+            file's pads compared with the symbol's pins) each wrote the rule out
+            again; they all go through the table's one rule now. A record
+            carries no exposed-pad role: a thermal via written with the
+            number of its exposed pad gives that number once more, which the
+            de-duplication absorbs (the same pin), and a paste window is
+            written without a number.
+        """
+        from .pin_pad_table import is_electrical_pad, pin_number_text
+        return list(dict.fromkeys(pin_number_text(record[0]) for record in records or ()
+                                  if is_electrical_pad(record[0], record[1])))
+
+    def _symbol_pad_ids(self):
+        """@brief The electrical pad numbers of the footprint the fields and the draft build now.
+
+        @return Distinct stripped numbers (`_electrical_record_numbers`):
+            electrical identities come from the actual footprint, never row
+            indices.
+        @note The photo bodies are left out: they never change a pad.
         """
         params = (self.package_geometry if self.package_geometry is not None else
                   self._current_castellated_params(photo_components=False)
@@ -31658,9 +37598,7 @@ class MainWindow(QMainWindow):
         params = self._host_footprint_params(params)
         # Through the pad-record cache (review pass 3): the gate and the
         # editor refresh ask for the ids on every refresh of a big package.
-        records = self._pad_records_of(params)
-        return list(dict.fromkeys(record[0] for record in records
-                                 if record[1] != 'np_thru_hole' and record[0].strip()))
+        return self._electrical_record_numbers(self._pad_records_of(params))
 
     def _symbol_recovery_path(self) -> Path | None:
         """@brief The symbol recovery file of the OPEN project.
@@ -31692,12 +37630,69 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001 - unreadable pads: never in sync, refresh decides
             pads = None
         pinout = self.pinout
+        # The renumbered pads the rows follow (`_refresh_symbol_tab`): a swap
+        # of two numbers keeps the same pad set and must still refresh.
+        renames = tuple(sorted(self._fp_pad_renames().items()))
         return (id(pinout), len(pinout) if pinout is not None else -1, self._component_name(),
-                self._effective_reference(), pads)
+                self._effective_reference(), pads, renames)
 
     def _symbol_tab_in_sync(self) -> bool:
         """@brief True when the last `_refresh_symbol_tab` loaded the current pinout and pads."""
         return getattr(self, "_symbol_synced", None) == self._symbol_sync_token()
+
+    def _symbol_draft_held_back(self, target) -> bool:
+        """@brief Renumber a pending symbol draft for the pads it is about to be loaded for; True when it cannot be.
+
+        @param target (number, copper identity) of the pads the editor's rows
+            will be numbered for (`_pinout_rows_shown`, or the applied pads
+            when the footprint cannot be built), None when unknown.
+        @return False when there is nothing to follow (no remembered
+            numbering, no renamed pad, no unapplied edit) or the editor
+            followed it (`SymbolTab.renumber_pins`, then `_symbol_tab_pads`
+            names `target`); True when the editor holds unapplied edits, or
+            offers a recoverable draft, numbered for other pads and could not
+            renumber them (two of its rows would end on one number): the
+            caller then loads nothing.
+        @note Review 2026-11-19, M3, proper fix: `SymbolTab.set_data` rebases
+            a draft by pin NUMBER, so a per-pin edit (type, style, side) of a
+            draft loaded for other pads stayed on a number that names another
+            pad now, and a swap keeps the number set equal, which the editor
+            read as «same pins». Renumbered first, the draft carries the
+            numbers of the pads it will be loaded with and the rebase by
+            number lands on the right pins. The stored pinout keeps the
+            APPLIED numbering (`_rows_in_applied_numbering`, H1).
+        @note The cheap structural test runs first: `has_pending_edits`
+            copies the draft.
+        @note CONTRACT CHANGED (review 2026-11-19 round 4, H1): a draft the
+            editor only OFFERS («Recupera bozza»: a crash draft, not yet
+            recovered) is renumbered too (`SymbolTab.has_recoverable_draft`).
+            It was skipped while the editor had no unapplied edit, so
+            `set_data` then loaded rows numbered for other pads, the offer
+            was dropped as unbound and the next edit overwrote the recovery
+            file: the crash draft was lost after a pad renumbering.
+        """
+        from ..core.pad_numbering import pad_renames
+        tab_pads = getattr(self, "_symbol_tab_pads", None)
+        if tab_pads is None or target is None:
+            return False
+        try:
+            renames = pad_renames(tab_pads, target)
+        except (TypeError, ValueError):
+            return False
+        if not renames or not (self.symbol_tab.has_pending_edits()
+                               or self.symbol_tab.has_recoverable_draft()):
+            return False
+        # The pads go with the renamed rows into the recovery file (open case
+        # of M7): a new process renumbers a crash draft from them.
+        if self.symbol_tab.renumber_pins(renames, pads=target):
+            self._symbol_tab_pads = list(target)
+            # The probe keeps the numbering it was made in and is translated
+            # per view (review of M12, findings 1-3): only the symbol editor's
+            # rings are sent again, in its new numbering, quietly.
+            if self._probe_state()[0] is not None:
+                self._apply_cross_probe(announce=False, draw_preview=False)
+            return False
+        return True
 
     def _retranslate_symbol_block(self) -> None:
         """@brief Rewrite the symbol editor's blocking message in the current language.
@@ -31717,8 +37712,88 @@ class MainWindow(QMainWindow):
         except (ValueError, TypeError) as exc:
             self.symbol_tab.set_error(str(exc))
 
-    def _refresh_symbol_tab(self, force=False):
+    def _refresh_symbol_tab(self, force=False, persist=False):
+        """@brief Load the applied pinout, completed with the footprint pads, into the symbol editor.
+
+        @param force Reload even when the editor's inputs did not change.
+        @param persist True only from a user action that writes the project
+            anyway (a generation's completion, the «Pinout» table's save):
+            the places `_placed_symbol_rows` gives the pins of a fixed body
+            are then stored in the project pinout. False (every read,
+            compare or preview path) shows them without writing.
+        @note The rows carry the numbers of the pads the preview shows: a pad
+            the footprint draft renumbered carries its pin with it
+            (`_pinout_rows_shown`). The pads they were numbered for are
+            remembered (`_symbol_tab_pads`) so what comes back is renumbered
+            for the applied footprint (`_rows_in_applied_numbering`).
+        @note Review 2026-11-19, M3: an unapplied draft numbered for OTHER
+            pads than the ones it is loaded for now (a pad renumbered, a swap,
+            a renumbering applied or discarded since) is renumbered first
+            (`_symbol_draft_held_back`, `SymbolTab.renumber_pins`), so each
+            per-pin edit stays on its pad. Only when the editor cannot
+            renumber it (two of its rows would end on one number) is nothing
+            loaded: the draft keeps its own numbering, «Applica» renumbers it
+            for the applied footprint, and the status says why the numbers
+            are the previous ones.
+        @note An open pin/pad table reads the lists again afterwards
+            (`_refresh_open_pin_pad_table`, review of W5b, table 7).
+        @note Review of H2 (2026-11-20, finding 2): when the pins of a body of
+            fixed size are placed here (`_placed_symbol_rows`), the places are
+            stored in the project pinout (`_persist_symbol_placement`) unless
+            a draft of either editor is pending.
+        @note CONTRACT CHANGED (review of H3, 2026-11-20, finding 6): stored
+            only with `persist`. Every refresh stored them: the read-only
+            paths (the component check, the symbol export's comparison, the
+            pin/pad table, a tab switch, a second window opened with «Apri
+            comunque») wrote the project, and a read-only folder retried and
+            logged the refused write at every refresh. The footprint's
+            «Applica» stores its own placement (`apply_footprint_draft`), the
+            symbol's «Applica» the editor's rows.
+        """
+        try:
+            self._load_symbol_tab(force, persist)
+        finally:
+            self._refresh_open_pin_pad_table()
+
+    def _load_symbol_tab(self, force=False, persist=False):
+        """The body of `_refresh_symbol_tab` (same parameters and contract), without the pin/pad table hook."""
         if not hasattr(self, 'symbol_tab'):
+            return
+        # A package an analysis replaced forgets the editor's numbering.
+        self._sync_footprint_draft_package()
+        try:
+            ids, ids_error = self._symbol_pad_ids(), None
+        except (ValueError, TypeError) as exc:
+            ids, ids_error = None, exc
+        if ids_error is None:
+            # Pads the footprint draft renumbered carry their pin with them
+            # (item 9, `_fp_pad_renames`): the rows follow the pads the editor
+            # is given, so a renumbered pad is not an absent pin plus a new one.
+            shown_rows, shown = self._pinout_rows_shown()
+        else:
+            # No footprint to show: the editor gets the pinout as stored,
+            # in the APPLIED numbering.
+            applied = self._applied_package_pins()
+            shown_rows, shown = None, (None if applied is None else self._electrical_pad_keys(applied))
+        if self._symbol_draft_held_back(shown):
+            if not self.symbol_tab.has_pending_edits():
+                # Only an OFFERED draft could not be renumbered (H1, round
+                # 4): the commands enabled are the offer's own.
+                self.symbol_tab.set_status(self.i18n.text(
+                    "Pad del footprint rinumerati mentre il simbolo offre una bozza da recuperare che non "
+                    "si può rinumerare: il simbolo mostra ancora i numeri precedenti. Premi «Recupera bozza» "
+                    "e poi «Applica» o «Annulla» in questa scheda, oppure «Scarta bozza», per vedere i nuovi "
+                    "numeri."))
+                return
+            # The text names the commands enabled now (item 8): «Applica»
+            # only while the draft is valid, else what makes it so.
+            self.symbol_tab.set_status(self.i18n.text(
+                "Pad del footprint rinumerati mentre il simbolo ha modifiche non applicate: il simbolo "
+                "mostra ancora i numeri precedenti. Premi «Applica» in questa scheda (o «Annulla» per "
+                "scartare le modifiche) per vedere i nuovi numeri." if self.symbol_tab.can_apply() else
+                "Pad del footprint rinumerati mentre il simbolo ha modifiche non applicate e non valide: il "
+                "simbolo mostra ancora i numeri precedenti. Correggi le modifiche e premi «Applica», oppure "
+                "premi «Annulla» per scartarle, per vedere i nuovi numeri."))
             return
         self._symbol_synced = self._symbol_sync_token()
         # The toggle reflects the project opened or refreshed: enabled when
@@ -31732,26 +37807,847 @@ class MainWindow(QMainWindow):
         # files get (user, 2026-10-13: both visible properties are drawn
         # where KiCad will draw them, and can be moved).
         self.symbol_tab.set_reference(self._effective_reference())
-        try:
-            ids = self._symbol_pad_ids()
-        except (ValueError, TypeError) as exc:
+        # The pads the rows are numbered for travel with every recovery file
+        # the editor writes (open case of M7): a new process renumbers a crash
+        # draft made for pads the footprint draft had renumbered.
+        set_pads = getattr(self.symbol_tab, "set_draft_pads", None)
+        if callable(set_pads):
+            set_pads(shown)
+        if ids_error is not None:
             self.symbol_tab.set_data(self._component_name(), self.pinout, pad_ids=[], force=force)
+            # The pinout as it is: the rows carry the applied numbers.
+            self._symbol_tab_pads = None
             # Bind the recovery file on this path too: set_data only shows a
             # carried draft, set_recovery_path settles it (keeps it durable
             # and offerable); without it a kept draft could be lost.
             recovery = self._symbol_recovery_path()
             if recovery is not None:  # no component name yet: no project folder to bind
                 self.symbol_tab.set_recovery_path(recovery)
-            self.symbol_tab.set_error(str(exc))
+            self.symbol_tab.set_error(str(ids_error))
             return
-        rows = deepcopy(self.pinout)
-        existing = {str(row.get('pin', '')).strip() for row in rows}
-        rows.extend({'pin': number, 'name': ''} for number in ids if number not in existing)
+        # Rows an undo kept aside whose very pads are back get their keys
+        # (a name, a type) in the editor too (review of H8, finding 1): when
+        # the footprint's «Applica» could not store them (a growth the fixed
+        # body refused), the remedy the refusal offers («Ripristina
+        # disposizione», then «Applica») stored the pins unnamed and the
+        # names were lost. The same-copper rule is `_returning_pin_rows`'s.
+        rows, placed = self._placed_symbol_rows(shown_rows, ids, shown,
+                                                restored=self._returning_pin_rows(shown))
+        persisted = bool(placed and persist and self._persist_symbol_placement(rows, shown))
+        if persisted:
+            # The stored pinout now holds what the editor is about to show:
+            # the sync token names the pinout object just stored.
+            self._symbol_synced = self._symbol_sync_token()
         self.symbol_tab.set_data(self._component_name(), rows,
             footprint=f'KiCadGen:{self._component_name()}', pad_ids=ids, force=force)
+        self._symbol_tab_pads = shown
+        if not placed or persisted:
+            # The editor draws the STORED rows for these pads (review of H5,
+            # finding 1): remembered, and written with the next project save,
+            # so a restart has the evidence the session had. A placement
+            # shown and not stored records nothing: the stored rows are still
+            # those drawn for the earlier pads. Rows whose drawing the editor
+            # refuses record nothing either (`_note_shown_pinout_drawing`, review of
+            # H7, finding 1).
+            self._note_shown_pinout_drawing(shown)
+        # The editor now draws the rows of THESE pads: the next load reads its
+        # drawing as evidence again (a reset of a new analysis or of an undone
+        # placement concerned the drawing it replaced).
+        self._symbol_drawing_reset = None
         recovery = self._symbol_recovery_path()
         if recovery is not None:  # as above: an unnamed project has no folder
             self.symbol_tab.set_recovery_path(recovery)
+
+    def _placed_symbol_rows(self, rows, ids, shown, restored=None):
+        """@brief Symbol rows completed with a bare row per pad without one, and placed on a body of fixed size.
+
+        @param rows Pinout rows numbered for the pads `shown` (not modified).
+        @param ids Electrical pad numbers (`_symbol_pad_ids`), in pad order.
+        @param shown The pad keys (`_electrical_pad_keys`) the numbers are for;
+            None when unknown.
+        @param restored Optional {pin number: row keys} of rows an undo took
+            away with their pads (`_returning_pin_rows`): a pad without a row
+            that is one of them gets those keys (its name, its type) instead
+            of a bare row. The pin still counts as added for the placement.
+        @return (rows, placed): the completed rows after
+            `symbol.place_added_pins`, and True when the placement changed
+            them (a pin got a place, a kept point, or the body grew) or a
+            row got its keys back from `restored`.
+        @note D1 of 2026-11-20: pins without a place on a body of fixed size
+            are placed when the automatic rows cannot hold them or would move
+            a pin already drawn. Chosen by structure, not by the absence of a
+            row (review of H1, finding 1): pads named in «Pinout» before the
+            symbol was applied have a row and still no place. The editor's
+            drawing tells where each pin stood (`_symbol_drawing_reference`).
+        """
+        from ..generators.symbol import place_added_pins
+        rows = [dict(row) for row in rows or () if isinstance(row, dict)]
+        existing = {str(row.get('pin', '')).strip() for row in rows}
+        added = [number for number in ids if number not in existing]
+        rows.extend({'pin': number, 'name': ''} for number in added)
+        plain = [dict(row) for row in rows]
+        if restored:
+            # A pad an undo took away and a redo brings back gets its row's
+            # keys again (review of H4, finding 4); still an added pin.
+            new = {_pin_key(number) for number in added}
+            for row in rows:
+                keys = restored.get(_pin_key(row.get('pin')))
+                if keys and _pin_key(row.get('pin')) in new:
+                    row.update(deepcopy(keys))
+        previous, same_pins = self._symbol_drawing_reference(shown)
+        placed = place_added_pins(rows, added, previous=previous, same_pins=same_pins)
+        return placed, placed != plain
+
+    def _persist_symbol_placement(self, rows, shown) -> bool:
+        """@brief Store the placed symbol rows in the project pinout, as the symbol editor's «Applica» stores them.
+
+        @param rows The rows `_placed_symbol_rows` placed, numbered for the
+            pads `shown`.
+        @param shown The pad keys the rows are numbered for.
+        @return True when the pinout was replaced and the project file
+            written; False when nothing was stored (the pinout is then
+            exactly as before).
+        @note Coordinator decision of 2026-11-20 (review of H2, finding 2):
+            «pins already in the symbol never move when pads are added». The
+            placement lived only in the editor's baseline, so after a restart
+            or a project switch the automatic pins were placed from scratch
+            and «Aggiorna il file del simbolo» wrote them moved. Stored with
+            the project, the places (and a grown body) survive both, and a
+            name typed later in «Pinout» keeps them (the table keeps every
+            row key).
+        @note Not stored while the symbol editor holds unapplied edits (its
+            «Applica» stores the rows), while a footprint draft is pending
+            (the pads may change again; the footprint's «Applica» places and
+            stores, `apply_footprint_draft`), during a working-folder change
+            (`_symbol_apply_folder`), nor for rows that cannot be numbered for
+            the applied footprint, nor for rows whose drawing the editor
+            refuses (`_drawing_refused`). A refused write puts the pinout back.
+        @note A store that puts in the pinout the pins of rows an undo kept
+            aside (`_dropped_pin_rows`), with their very pads, takes those
+            rows back (`_take_back_stored_pin_rows`, review of H8, finding 1).
+        """
+        tab = getattr(self, "symbol_tab", None)
+        if tab is None or tab.has_pending_edits() or self.has_pending_footprint_edits():
+            return False
+        if getattr(self, "_symbol_apply_folder", None) is not None:
+            return False
+        if self._drawing_refused(rows):
+            # A drawing the editor refused, such as a growth a fixed body had
+            # no room for (review of H7, finding 1):
+            # `place_added_pins` gave up and the rows carry a bare row for
+            # every pad that got no place. Stored, they made a pinout that
+            # could not be drawn, survived a restart and, once the pads were
+            # back, left only «Ripristina disposizione» (restore the layout,
+            # which re-flows every pin). Nothing is stored: the pinout and
+            # its drawing record stay the evidence, and the editor shows the
+            # refusal naming the pin without room.
+            return False
+        applied = self._rows_in_applied_numbering(rows, shown if shown is not None else [])
+        if applied is None or self._draft_only_pin_numbers(applied):
+            return False
+        previous, previous_drawn = self.pinout, getattr(self, "_pinout_drawn_pads", None)
+        self.pinout = applied
+        # The rows stored are the ones drawn for `shown`: said in the same
+        # write (review of H5, finding 1).
+        self._note_shown_pinout_drawing(shown)
+        if not self._save_project_config(force=True):
+            self.pinout, self._pinout_drawn_pads = previous, previous_drawn
+            return False
+        self._take_back_stored_pin_rows(previous, shown)
+        return True
+
+    def _persist_shown_symbol_placement(self) -> bool:
+        """@brief Store in the project pinout the places the symbol editor gives (or would give) the pins now.
+
+        @return True when a placement was stored (`_persist_symbol_placement`,
+            with its guards: no pending symbol or footprint draft, no
+            working-folder change, rows numbered for the applied footprint);
+            False when nothing had to be stored or nothing could be.
+        @note Review of H4 (2026-11-20, finding 2): after a new analysis or an
+            answered question (`_symbol_drawing_reset` «copper») the places
+            kept for the pins lived only in memory until a generation's end
+            stored them; with no generation following (automatic generation
+            off, a held-back question, a cancelled or failed generation) a
+            restart placed the pins again without evidence and they moved.
+            Called only by user actions that write the project anyway: the
+            window writing its OWN symbol file (`_save_applied_electrical_symbol`
+            with no path) and the project save of an analysis or of an
+            answered question. Never from a read, compare or preview path.
+        @note When it matters (review of H5, finding 4): an answered question
+            keeps the pinout (and its fixed body) while its package may add
+            pads, so it stores real placements. A new analysis settles the
+            pinout first (`_settle_pinout_rows`), which keeps a fixed body only
+            for the «keep» answer with the pads exactly the stored pins: no pad
+            is added then, and the call stores nothing unless the editor's
+            drawing put a stored pin elsewhere than the rows' own layout.
+        @note The editor is not reloaded here: the stored pinout is a new
+            object, so the next read refreshes it (`_symbol_tab_in_sync`) and
+            shows exactly these rows (every pin then has its place).
+        """
+        tab = getattr(self, "symbol_tab", None)
+        if tab is None:
+            return False
+        self._sync_footprint_draft_package()
+        try:
+            ids = self._symbol_pad_ids()
+        except (ValueError, TypeError, ArithmeticError):
+            return False
+        shown_rows, shown = self._pinout_rows_shown()
+        # The rows the editor shows, kept-aside keys included (review of H8,
+        # finding 1): a store without them would leave the pins unnamed and
+        # take the kept rows back as if they had been stored.
+        rows, placed = self._placed_symbol_rows(shown_rows, ids, shown,
+                                                restored=self._returning_pin_rows(shown))
+        return bool(placed) and self._persist_symbol_placement(rows, shown)
+
+    def _placed_pinout_for_applied_pads(self):
+        """@brief The pinout with the pins of the applied footprint placed, or None when the placement changes nothing.
+
+        @return (rows, restored): the rows of `_placed_symbol_rows` for the
+            footprint the window holds now, which the caller has just made the
+            applied one (`apply_footprint_draft`), None when the placement
+            changes nothing or the pads cannot be read; and the pin numbers
+            whose rows came back from `_dropped_pin_rows` ([] when none).
+        @note Review of H2, finding 2: the footprint's «Applica» is where pads
+            are added for good, so the placement of their pins is stored in
+            the same project write, and rolled back with it. The rows are the
+            stored pinout (already in the new numbering) plus a row per new
+            pad: bare, or the row an undo took away with that very pad
+            (review of H4, finding 4).
+        @note CONTRACT CHANGED (2026-11-20, review of H7, finding 1): None
+            also when the editor refuses the drawing of the placed rows
+            (`_drawing_refused`). The footprint is applied all the same; the
+            pinout stays as it was (no bare row for a pad that got no place),
+            the rows an undo kept aside stay aside, and the symbol tab shows
+            the refusal with its remedy. Stored, the refused rows outlived
+            the pads and blocked «Applica» of the symbol once they were gone.
+        """
+        try:
+            ids = self._symbol_pad_ids()
+        except (ValueError, TypeError, ArithmeticError):
+            return None, []
+        rows = [row for row in self.pinout or () if isinstance(row, dict)]
+        # The symbol's keys, not the package's (review of 2026-11-21, GB3):
+        # for a field-driven footprint `_draft_pad_keys` is None, so the
+        # placement had no drawing as evidence and a land override applied
+        # moved (and stored moved) the pins a field growth had placed.
+        keys = self._symbol_pad_keys()
+        returning = self._returning_pin_rows(keys)
+        existing = {_pin_key(row.get("pin")) for row in rows}
+        returning = {number: row for number, row in returning.items() if number not in existing}
+        placed, changed = self._placed_symbol_rows(rows, ids, keys, restored=returning)
+        if not changed or self._drawing_refused(placed):
+            # Nothing to store, or a drawing the editor refused: never
+            # stored (review of H7, finding 1).
+            return None, []
+        return placed, sorted(returning, key=lambda pin: pin_sort_key({"pin": pin}))
+
+    def _returning_pin_rows(self, keys) -> dict:
+        """@brief The rows kept aside by an undo (`_dropped_pin_rows`) whose very pads are back.
+
+        @param keys (number, copper identity) of the pads now
+            (`_draft_pad_keys`); None when unknown.
+        @return {pin number: row keys} for each kept row whose number names
+            exactly the same copper again (the same pads, by `Counter` of
+            their keys); {} otherwise. A pad given that number elsewhere, or
+            of another size, is another pad: it gets a bare row.
+        """
+        from collections import Counter
+        store = getattr(self, "_dropped_pin_rows", None) or {}
+        if not store or keys is None:
+            return {}
+        by_number = {}
+        for number, key in keys:
+            by_number.setdefault(_pin_key(number), []).append(key)
+        return {number: deepcopy(extras) for number, (pads, extras) in store.items()
+                if Counter(by_number.get(number, ())) == Counter(pads)}
+
+    def _keep_dropped_pin_rows(self, dropped) -> None:
+        """@brief Keep aside, and say, the rows an undone placement took away with their pads.
+
+        @param dropped [(pin number, pad keys, row keys)] of
+            `_undone_symbol_placement`: the rows the placement had created
+            for pads the undo removed, with what the user gave them since
+            (a name, a type), placement keys left out.
+        @note Review of H4 (2026-11-20, finding 4): a name typed for an added
+            pad was lost without a word when the pads were undone, and the
+            redo brought the pad back unnamed. Kept for this session
+            (`_returning_pin_rows`, forgotten on a project switch and when a
+            new package replaces the pads), and said
+            in the log as `_reconcile_pinout_with_written_footprint` says the
+            pins it drops. Bare rows (no name, nothing typed) are not kept.
+        """
+        kept = []
+        for number, pads, extras in dropped or ():
+            if not any(value not in (None, "", [], {}) for value in extras.values()):
+                continue
+            self.__dict__.setdefault("_dropped_pin_rows", {})[number] = (list(pads), deepcopy(extras))
+            name = _pin_name_text(extras.get("name"))
+            kept.append(f"{number} {name}" if name else number)
+        if kept:
+            self._append_log(tx("Pin tolti dal simbolo insieme ai loro pad annullati: {pins}. I loro dati "
+                                "restano da parte e tornano se tornano gli stessi pad.",
+                                pins=", ".join(kept)))
+
+    def _take_back_dropped_pin_rows(self, numbers) -> None:
+        """@brief Forget the kept rows that came back with their pads (`_returning_pin_rows`), and say so."""
+        for number in numbers:
+            self.__dict__.setdefault("_dropped_pin_rows", {}).pop(number, None)
+        if numbers:
+            self._append_log(tx("Pin dei pad tornati ripresi con i dati che avevano: {pins}.",
+                                pins=", ".join(numbers)))
+
+    def _take_back_stored_pin_rows(self, previous, shown) -> None:
+        """@brief After a successful store of the pinout, forget (and say) the kept rows whose pins it has just added with their very pads.
+
+        @param previous The pinout before the store (rows in the applied
+            numbering).
+        @param shown Pad keys the symbol editor was loaded with (the ones its
+            kept keys were given for, `_load_symbol_tab`); None when unknown,
+            and then no kept row is spent.
+        @note Review of H8 (2026-11-20, finding 1): the footprint's «Applica»
+            takes kept rows back when it stores them
+            (`_placed_pinout_for_applied_pads`); when the fixed body refused
+            the pads it stored nothing, and the pins reached the pinout later
+            through the symbol editor's «Applica» or a stored placement
+            (`_persist_symbol_placement`). Both are fed with the kept keys
+            (`_load_symbol_tab`, `_persist_shown_symbol_placement` pass
+            `_returning_pin_rows` to `_placed_symbol_rows`), so a pin absent
+            from `previous` and present now was shown and stored with them:
+            the kept row is spent. A pin already in `previous` never got the
+            kept keys (they go only to pads without a row) and its kept row
+            stays aside; so does a number the pads now give other copper
+            (`_returning_pin_rows`: the same-copper rule).
+        @note Review of H9 (2026-11-21, finding 1): the editor may have been
+            loaded with a pending footprint draft's pads, where a returning
+            pad moved: it then showed no kept keys for that pin, and spending
+            the row on the applied pads alone lost the name while the log
+            said it was taken back. A row is spent only when its number
+            returns on the same copper both on the applied pads and on the
+            pads the editor was given (`shown`).
+        """
+        if not getattr(self, "_dropped_pin_rows", None) or shown is None:
+            return
+        applied = self._applied_package_pins()
+        returning = self._returning_pin_rows(None if applied is None else self._electrical_pad_keys(applied))
+        # Numbers the editor itself received with their kept keys.
+        given = self._returning_pin_rows(shown)
+        before = {_pin_key(row.get("pin")) for row in previous or () if isinstance(row, dict)}
+        now = {_pin_key(row.get("pin")) for row in self.pinout or () if isinstance(row, dict)}
+        numbers = [number for number in returning
+                   if number in given and number in now and number not in before]
+        self._take_back_dropped_pin_rows(sorted(numbers, key=lambda pin: pin_sort_key({"pin": pin})))
+
+    #: Most entries `_symbol_placement_history` keeps (the oldest go first).
+    #: A declared bound, not a measured one: each entry holds two pinout
+    #: copies, and an undo across more pad applies than this puts back no
+    #: pinout (the rows of removed pads then stay as pins without a pad,
+    #: the behaviour of an undo the symbol was edited after).
+    SYMBOL_PLACEMENT_HISTORY_LIMIT = 64
+
+    #: Row keys `symbol.place_added_pins` writes: where a pin stands and the
+    #: body it stands on. Everything else of a row (its name, type, style)
+    #: is the user's and survives a placement taken back.
+    _PLACED_ROW_KEYS = ('symbol_side', 'symbol_offset', 'symbol_position', 'symbol_angle', 'symbol_body')
+
+    def _symbol_placement_record(self, applied_pins, before, after):
+        """@brief The history entry of a placement the footprint's «Applica» is about to store; None when the pads cannot be read.
+
+        @param applied_pins The applied package pads before this apply.
+        @param before The pinout before the placement (applied numbering).
+        @param after The placed pinout about to be stored.
+        @return {"before_pads", "after_pads", "before", "after"}: the
+            electrical pad keys (`_electrical_pad_keys`) before and after the
+            apply and deep copies of the two pinouts.
+        """
+        try:
+            before_pads = self._electrical_pad_keys(applied_pins)
+            after_pads = self._draft_pad_keys()
+        except (TypeError, ValueError, ArithmeticError):
+            return None
+        if after_pads is None:
+            return None
+        before_rows = deepcopy([row for row in before or () if isinstance(row, dict)])
+        # A pass-through link (the same pinout before and after) holds ONE
+        # copy: entries are read, never modified (`_undone_symbol_placement`).
+        after_rows = (before_rows if after is before
+                      else deepcopy([row for row in after or () if isinstance(row, dict)]))
+        return {"before_pads": before_pads, "after_pads": list(after_pads),
+                "before": before_rows, "after": after_rows}
+
+    def _placed_layout(self, rows) -> dict:
+        """{pin number: values of `_PLACED_ROW_KEYS`} of `rows`: what a placement decides, names left out."""
+        return {_pin_key(row.get("pin")): tuple(repr(row.get(key)) for key in self._PLACED_ROW_KEYS)
+                for row in rows or () if isinstance(row, dict)}
+
+    def _undone_symbol_placement(self, applied_pins):
+        """@brief The pinout before the placements an apply takes back, and how many history entries it spends.
+
+        @param applied_pins The applied package pads before this apply.
+        @return (rows, count, dropped) when the pads being applied (the
+            draft's) are the pads before `count` latest placements of
+            `_symbol_placement_history` (every non-renumbering pad apply is
+            an entry, review of H5, finding 2), chained (each entry's pads after are
+            the next one's pads before) and the pinout's places are still
+            exactly the ones each stored; None otherwise. The rows keep every
+            key the placement does not write (`_PLACED_ROW_KEYS`: a name typed
+            since stays); a row the placement created goes when its pad is
+            gone (the footprint rewrite would drop it), else loses its place.
+            `dropped` lists (pin number, pad keys, row keys without the
+            placement's and the number) of the rows gone that way, for
+            `_keep_dropped_pin_rows`.
+        @note CONTRACT CHANGED (review of H4, 2026-11-20, findings 3 and 4):
+            a pad apply that left the pinout as it was is a pass-through
+            entry of the history (same rows before and after), so an undo
+            across a nudge still finds its chain; and the rows taken away
+            are returned instead of being lost.
+        @note Structural (review of H3, finding 7): the same pads (number and
+            copper) and the same places, never a guess. A symbol edited since
+            (a pin moved, added or removed) breaks the chain: nothing is put
+            back, the rows of removed pads stay pins without a pad.
+        """
+        from collections import Counter
+        history = getattr(self, "_symbol_placement_history", None) or []
+        if not history:
+            return None
+        try:
+            current = Counter(self._electrical_pad_keys(applied_pins))
+            target_keys = self._draft_pad_keys()
+            target = Counter(target_keys or ())
+        except (TypeError, ValueError, ArithmeticError):
+            return None
+        if target_keys is None:
+            return None
+        rows = [dict(row) for row in self.pinout or () if isinstance(row, dict)]
+        remaining = {_pin_key(number) for number, _key in target_keys}
+        count = 0
+        dropped = []
+        for entry in reversed(history):
+            if Counter(entry["after_pads"]) != current or self._placed_layout(rows) != self._placed_layout(entry["after"]):
+                return None
+            earlier = {_pin_key(row.get("pin")): row for row in entry["before"]}
+            merged = []
+            for row in rows:
+                number = _pin_key(row.get("pin"))
+                kept = {key: value for key, value in row.items() if key not in self._PLACED_ROW_KEYS}
+                if number in earlier:
+                    kept.update({key: deepcopy(earlier[number][key])
+                                 for key in self._PLACED_ROW_KEYS if key in earlier[number]})
+                elif number not in remaining:
+                    # A row this placement created, for a pad taken back:
+                    # what the user gave it since is kept aside (finding 4).
+                    pads = [key for pad, key in entry["after_pads"] if _pin_key(pad) == number]
+                    dropped.append((number, pads, {key: deepcopy(value) for key, value in kept.items()
+                                                   if key != "pin"}))
+                    continue
+                merged.append(kept)
+            rows = merged
+            current = Counter(entry["before_pads"])
+            count += 1
+            if current == target:
+                return rows, count, dropped
+        return None
+
+    #: Key of the project file that holds `_pinout_drawn_pads`: the pads the
+    #: stored pinout was last drawn for and the digest of that drawing.
+    PINOUT_DRAWING_KEY = "symbol_pinout_pads"
+
+    #: Row keys that decide where a pin of a fixed body is DRAWN: the keys a
+    #: placement writes (`_PLACED_ROW_KEYS`, the body included) and the pin
+    #: length, which moves the connection point one length out of the edge
+    #: (`symbol._layout_symbol`). A name, a type, a graphic style or a text
+    #: size moves no point of a fixed body, so they are not in the digest.
+    _DRAWING_ROW_KEYS = _PLACED_ROW_KEYS + ('symbol_pin_length',)
+
+    @classmethod
+    def _pinout_digest(cls, rows, pads=()) -> str:
+        """@brief SHA-256 of what positions the pins of a pinout drawn for `pads`: the identity of a drawing.
+
+        @param rows Pinout rows (a list of dicts, or None).
+        @param pads Pad keys ((number, identity) pairs) the rows were drawn
+            for: a pad without a row is drawn as a bare pin, so it counts as a
+            row without any key of `_DRAWING_ROW_KEYS`.
+        @return The hex digest of the sorted (pin number, values of
+            `_DRAWING_ROW_KEYS`) pairs, each value in its JSON form (a tuple
+            and the list it becomes in the project file give one digest).
+        @note CONTRACT CHANGED (review of H6, 2026-11-20, finding 1): the
+            digest covered whole rows, names included, so naming a pin in
+            «Pinout» (a name moves no pin) made the record stale; when the
+            placement could not be stored right then (a pending footprint
+            draft, unapplied symbol edits) the evidence was lost for good and
+            every pin of a fixed body moved at the next opening. It now covers
+            the pin set and the keys that position a pin: the evidence is a
+            fact about where the pins stand, and only a change of that drops it.
+        """
+        def value(item):
+            """A row value in the form the project file gives it back."""
+            return json.dumps(item, sort_keys=True, ensure_ascii=False, default=str)
+        layout = [[_pin_key(row.get("pin")), [value(row.get(key)) for key in cls._DRAWING_ROW_KEYS]]
+                  for row in rows or () if isinstance(row, dict)]
+        present = {number for number, _values in layout}
+        bare = [value(None)] * len(cls._DRAWING_ROW_KEYS)
+        for number, _identity in pads or ():
+            text = _pin_key(number)
+            if text and text not in present:
+                layout.append([text, list(bare)])
+                present.add(text)
+        text = json.dumps(sorted(layout), ensure_ascii=False)
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _legacy_pinout_digest(rows) -> str:
+        """SHA-256 of whole pinout rows (names included): the record's digest before 2026-11-20 (`pinout_sha256`)."""
+        text = json.dumps(list(rows or []), sort_keys=True, ensure_ascii=False, default=str)
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def _rows_of_the_drawing(self, record, rows):
+        """@brief The rows of `rows` that make the drawing `record` describes, completed with a bare row per pad; None when it describes none of them.
+
+        @param record (pad keys, digest) as `_pinout_drawn_pads` holds it.
+        @param rows Pinout rows (the window's or the ones a file is written with).
+        @return The rows the record's digest names (`_pinout_digest`), plus a
+            bare row (`pin`, `name`) for each recorded pad without one: the
+            drawing the symbol editor showed for those pads. None when neither
+            reading below gives the digest.
+        @note Two readings, each checked against the digest, so neither is a
+            guess: the rows as they are; else the rows without those that
+            carry no key of `_DRAWING_ROW_KEYS` and name no recorded pad. The
+            second is the table «Pinout» naming a pad added since the record
+            (a field growth kept only by the autosave, a placement refused
+            because a draft is pending): such a row did not exist when the
+            drawing was made and has no place of its own, so the recorded
+            pins stand where they stood; `symbol.place_added_pins` places it
+            like an added pad. A row the drawing had, taken away or moved
+            since, matches neither reading.
+        """
+        if not record:
+            return None
+        keys, digest = record
+        clean = [dict(row) for row in rows or () if isinstance(row, dict)]
+        recorded = {_pin_key(number) for number, _identity in keys}
+        later = [row for row in clean if _pin_key(row.get("pin")) in recorded
+                 or any(row.get(key) is not None for key in self._DRAWING_ROW_KEYS)]
+        for candidate in ([clean] if len(later) == len(clean) else [clean, later]):
+            if self._pinout_digest(candidate, keys) == digest:
+                present = {_pin_key(row.get("pin")) for row in candidate}
+                drawn = list(candidate)
+                for number, _identity in keys:
+                    text = _pin_key(number)
+                    if text and text not in present:
+                        drawn.append({"pin": text, "name": ""})
+                        present.add(text)
+                return drawn
+        return None
+
+    def _note_shown_pinout_drawing(self, shown) -> None:
+        """@brief Remember that the stored pinout, as it is now, is drawn for the pads `shown`.
+
+        @param shown Pad keys (`_electrical_pad_keys`, `_field_pad_keys`) the
+            rows of `self.pinout` are drawn for; None when unknown.
+        @note Called only where that is a fact: a symbol load that drew the
+            stored rows unchanged (bare rows for pads without one), and the
+            writes that make the drawn rows the stored ones (a placement
+            stored, the symbol's or the footprint's «Applica»). Keys that are
+            not the APPLIED footprint's pads (a pending footprint draft moved
+            or renumbered them) record nothing: the stored rows are numbered
+            for the applied footprint. The record is written with the next
+            project save (`_project_file_state`), never by itself.
+        @note CONTRACT CHANGED (2026-11-20, review of H7, finding 1): a
+            drawing the editor refuses (the stored rows plus a bare row per
+            pad of `shown` without one, `_drawing_refused`: for instance a
+            fixed body with no room for the pads of a growth) is never
+            recorded: it showed an
+            error, not pins. The record in place is kept, so the drawing made
+            before the growth stays the evidence when the pads fit again.
+        """
+        if shown is None:
+            return
+        if getattr(self, "package_geometry", None) is not None:
+            from collections import Counter
+            applied = self._applied_package_pins()
+            try:
+                if applied is None or Counter(self._electrical_pad_keys(applied)) != Counter(shown):
+                    return
+            except (TypeError, ValueError):
+                return
+        rows = [dict(row) for row in self.pinout or () if isinstance(row, dict)]
+        present = {_pin_key(row.get("pin")) for row in rows}
+        try:
+            for number, _identity in shown:
+                text = _pin_key(number)
+                if text and text not in present:
+                    # The editor draws a pad without a row as a bare pin.
+                    rows.append({"pin": text, "name": ""})
+                    present.add(text)
+        except (TypeError, ValueError):
+            return
+        if self._drawing_refused(rows):
+            return
+        self._pinout_drawn_pads = (list(shown), self._pinout_digest(self.pinout, shown))
+
+    def _pinout_drawing_evidence(self):
+        """@brief The stored pinout as it was last drawn, and the pads it was drawn for; None when unknown.
+
+        @return (pad keys, rows): the keys of `_pinout_drawn_pads` and the
+            rows of the drawing (`_rows_of_the_drawing`: the pinout rows plus
+            a bare row (`pin`, `name`) for each of those pads without one, as
+            the symbol editor drew them); None without a record or when the
+            record's digest no longer names the pinout's drawing (a pin moved,
+            taken away, its length or the body changed since: no evidence,
+            never a guess). A name typed since keeps the evidence (review of
+            H6, finding 1).
+        @note Review of H5 (2026-11-20, finding 1): pads added by the fields
+            of a pin header or castellated module, kept only by the autosave,
+            left no evidence after a restart or a project switch, so a fixed
+            symbol body re-flowed every pin. With this record the same pure
+            `symbol.place_added_pins` gives the pins the places they had in
+            the session, and nothing is written to show them.
+        """
+        record = getattr(self, "_pinout_drawn_pads", None)
+        rows = self._rows_of_the_drawing(record, self.pinout)
+        if rows is None:
+            return None
+        return list(record[0]), rows
+
+    #: Field of `symbol_pinout_pads` holding the digest of the drawing
+    #: (`_pinout_digest`). Written since 2026-11-20 (review of H6, finding 1).
+    _DRAWING_DIGEST_FIELD = "layout_sha256"
+    #: Field of the record's first form, the digest of the whole rows
+    #: (`_legacy_pinout_digest`); read only.
+    _LEGACY_DIGEST_FIELD = "pinout_sha256"
+
+    def _saved_pinout_drawing(self, value):
+        """@brief `_pinout_drawn_pads` from the project file's `symbol_pinout_pads`, or None when absent or not trusted.
+
+        @param value The saved value: {"pads": `symbol_draft.pads_json` form,
+            "layout_sha256": hex digest of the drawing} (or the first form,
+            "pinout_sha256": hex digest of the whole rows). Read after
+            `self.pinout`.
+        @return (pad keys, digest of the drawing) when the value has that
+            shape and its digest names the pinout just restored
+            (`_rows_of_the_drawing`); None otherwise (a project saved before
+            the record, a file edited by hand that moved a pin, a pinout
+            rewritten by a program that kept a stale record).
+        @note Decision of the review of H6 (2026-11-20, finding 1): a record of
+            the first form is accepted only when its whole-row digest is the
+            one of the rows restored, i.e. the very rows the drawing was made
+            from (names included); it is then turned into the drawing digest,
+            written in the new form by the next project save. A first-form
+            record whose rows were renamed since is not trusted (the old
+            digest cannot tell a name from a place).
+        """
+        from ..services.symbol_draft import pads_from_json
+        if not isinstance(value, dict):
+            return None
+        keys = pads_from_json(value.get("pads"))
+        if keys is None:
+            return None
+        digest = value.get(self._DRAWING_DIGEST_FIELD)
+        if isinstance(digest, str) and _SHA256_HEX.fullmatch(digest):
+            record = (keys, digest.lower())
+            return record if self._rows_of_the_drawing(record, self.pinout) is not None else None
+        legacy = value.get(self._LEGACY_DIGEST_FIELD)
+        if (isinstance(legacy, str) and _SHA256_HEX.fullmatch(legacy)
+                and legacy.lower() == self._legacy_pinout_digest(self.pinout)):
+            return keys, self._pinout_digest(self.pinout, keys)
+        return None
+
+    def _project_file_state(self, text: str) -> dict:
+        """@brief The state a project file is written with: `text` read back, plus the pads the pinout was drawn for.
+
+        @param text `_project_state_text()` (the comparable settings).
+        @return The settings, with `symbol_pinout_pads` when
+            `_pinout_drawn_pads` names the pinout being written.
+        @note The record is not part of `_project_state`: a symbol load that
+            records it (a read) must never make the project «changed» and
+            have the autosave write the file (review of H3, finding 6). It
+            goes with every write the user's actions cause, and is a fact
+            about the rows written, never a placement.
+        @note CONTRACT CHANGED (review of H6, 2026-11-20, finding 1): the
+            digest is the drawing's (`_pinout_digest`), in the field
+            `layout_sha256`; a pinout renamed since the record still carries it.
+        """
+        from ..services.symbol_draft import pads_json
+        state = json.loads(text)
+        record = getattr(self, "_pinout_drawn_pads", None)
+        if record and self._rows_of_the_drawing(record, state.get("pinout")) is not None:
+            try:
+                pads = pads_json(record[0])
+                json.dumps(pads, allow_nan=False)
+            except (TypeError, ValueError):
+                return state
+            state[self.PINOUT_DRAWING_KEY] = {"pads": pads, self._DRAWING_DIGEST_FIELD: record[1]}
+        return state
+
+    def _symbol_drawing_reference(self, shown):
+        """@brief The symbol as the editor last drew it for THIS project, and the pins of it that still name the same pads.
+
+        @param shown The pad keys (`_electrical_pad_keys`) the editor is about
+            to be loaded for; None when unknown.
+        @return (rows, numbers): the editor's applied rows (`SymbolTab.rows()`)
+            numbered for the pads `shown`, and the pin numbers whose pads are
+            the same copper as in the previous load; (None, None) when the
+            editor holds no drawing of this component (another project, no
+            earlier load, no pads) or its rows cannot be renumbered.
+        @note Evidence for `symbol.place_added_pins`: a pin the editor showed
+            keeps that point when the automatic rows of a fixed body cannot
+            hold the pins any more (review of H1, finding 1). The editor's rows
+            are numbered for `_symbol_tab_pads`, kept aligned with the pads by
+            the renumbering (`SymbolTab.renumber_pins`) and forgotten on a
+            project switch; the editor's footprint names the component.
+        @note CONTRACT CHANGED (review of H2, 2026-11-20, finding 7): a pin
+            follows its pad through a renumbering (after a swap the number 1
+            names the other pad).
+        @note CONTRACT CHANGED (review of H3, 2026-11-20, finding 1): a pin
+            whose pad kept its NUMBER is the same pin, whatever its copper
+            (`_pins_of_the_drawing`): a pad nudged by 0.1 mm or resized is
+            still pin 3, and matched by copper it lost its point and jumped to
+            the other side when pads were added. The copper decides only
+            after a new analysis (`_symbol_drawing_reset` «copper», set where
+            the analysis replaces the package: the same numbers may name
+            other pads); after an undone placement the drawing is no evidence
+            at all («all», `_undone_symbol_placement`).
+        @note CONTRACT CHANGED (review of H5, 2026-11-20, finding 1): when the
+            editor holds no drawing of this project (a restart, a switch back
+            from another project, no earlier load), the stored pinout as it
+            was last drawn (`_pinout_drawing_evidence`, read from the project
+            file) is the evidence. It returned (None, None) and a fixed body
+            re-flowed every pin after the fields of a pin header had added
+            pads that only the autosave had kept.
+        @note CONTRACT CHANGED (review of H6, 2026-11-20, finding 2): rows the
+            editor holds but could not draw (`_drawing_refused`: a drawing
+            the editor refused, such as a fixed body without room for the pads
+            of a growth) are no drawing; the stored
+            pinout's drawing stands in for them. They were preferred, laid out
+            to nothing, and a growth that fitted again after a refused one
+            re-flowed every pin, in the session and after a restart.
+        """
+        previous_pads = getattr(self, "_symbol_tab_pads", None)
+        tab = getattr(self, "symbol_tab", None)
+        if shown is None or tab is None:
+            return None, None
+        reset = getattr(self, "_symbol_drawing_reset", None)
+        if reset == "all":
+            # The drawing shows a state an undo has just taken back
+            # (`_undone_symbol_placement`): it is no evidence of the rows
+            # restored, which the editor drew before that apply.
+            return None, None
+        rows = None
+        if previous_pads is not None and tab.footprint() == f'KiCadGen:{self._component_name()}':
+            rows = [row for row in tab.rows() if isinstance(row, dict)] or None
+            if rows is not None and self._drawing_refused(rows):
+                # The editor holds rows it could not draw (a growth the fixed
+                # body refused: the pins of the earlier drawing kept, the new
+                # ones without a place, an error shown): no drawing was shown,
+                # so the stored pinout's drawing is the evidence (review of
+                # H6, finding 2).
+                rows = None
+        if rows is None:
+            # No drawing of this project in the editor: the stored pinout as
+            # it was drawn, when the project file says for which pads.
+            evidence = self._pinout_drawing_evidence()
+            if evidence is None:
+                return None, None
+            previous_pads, rows = evidence
+        matched = self._pins_of_the_drawing(previous_pads, shown, by_copper=reset == "copper")
+        if matched is None:
+            # Pad keys of another shape (never written so far): no evidence.
+            return None, None
+        renames, same = matched
+        if renames:
+            from ..core.pad_numbering import renamed_rows
+            from ..generators.symbol import pinned_rows
+            # Pinned before the renaming (review of H3, finding 1): the
+            # automatic rows of a side are ordered by number, so a renamed
+            # row laid out again took another pin's point.
+            pinned = pinned_rows(rows)
+            rows = renamed_rows(pinned if pinned is not None else rows, renames)
+            if rows is None:
+                return None, None
+        return rows, same
+
+    @staticmethod
+    def _drawing_refused(rows) -> bool:
+        """@brief Whether the symbol editor refuses to draw symbol rows: it showed an error, not pins.
+
+        @param rows Symbol rows (dicts).
+        @return True when the rows do not lay out as the editor draws them
+            (`symbol.drawing_refused`), on either body kind: no room for a pin
+            on a fixed body, an automatic pin on a placed pin's slot, an
+            illegal stack, inconsistent bodies, an invalid place; False for
+            rows that lay out. An automatic body never lacks room (it grows
+            with the pin count), but its other refusals count.
+        @note CONTRACT CHANGED (re-review of 2026-11-21, R3-L2, in
+            `symbol.drawing_refused`): it answered False for every automatic
+            body, so rows the editor refused there counted as a drawing.
+        @note CONTRACT CHANGED (2026-11-20): judged with the STRICT layout
+            the editor uses (review of H7, finding 2). The lenient reading
+            (`symbol.pinned_rows`) left shared points unjudged, so rows the
+            editor refused (an automatic pin on the slot of a pin with an
+            offset of its own) counted as a drawing.
+        """
+        from ..generators.symbol import drawing_refused
+        return drawing_refused(rows)
+
+    @staticmethod
+    def _pins_of_the_drawing(before, after, by_copper: bool = False):
+        """@brief The renumbering between two pad sets and the pin numbers that are still the drawing's pins.
+
+        @param before (number, copper identity) of the pads a drawing was made for.
+        @param after (number, copper identity) of the pads now.
+        @param by_copper True after a new analysis: a pin is the same only when
+            its pads are exactly the same copper (the analysis may give the
+            same numbers to other pads).
+        @return ({old number: new number}, sorted numbers): `pad_renames`, and
+            the numbers (in the `after` numbering) that exactly ONE number of
+            `before` becomes (itself, or the number a renumbering gives it);
+            with `by_copper`, only those whose copper is also unchanged. None
+            when the keys cannot be compared.
+        @note CONTRACT CHANGED (review of H3, 2026-11-20, finding 1): the pin
+            follows its pad's NUMBER. A pad nudged or resized in the
+            footprint editor keeps its number and is the same pin: matched by
+            copper (H3), it kept no point and its pin jumped to the other side
+            when pads were added, and the jump was stored. The copper still
+            pairs a renumbered pad with its pin (`pad_renames`); a number that
+            a renumbering takes away (old 3 renamed 9, a new pad given 3) or
+            that two old numbers would both become is no pin of the drawing.
+        @note CONTRACT CHANGED (review of H5, 2026-11-20, finding 4):
+            `by_copper` does not apply to the pads of a field-driven footprint
+            (pin header, castellated module: keys of `_field_pad_keys`, whose
+            identity starts with "fields"). The generator numbers them by its
+            own rule, so a field pad is its number: a new analysis that changed
+            the pitch moved every pad's copper and every pin of a fixed body
+            lost its point.
+        """
+        from collections import Counter
+        from ..core.pad_numbering import natural_key, number_text, pad_renames
+        try:
+            renames = pad_renames(before, after)
+            old = {}
+            sources = {}
+            for number, key in before:
+                text = number_text(number)
+                target = renames.get(text, text)
+                old.setdefault(target, []).append(key)
+                sources.setdefault(target, set()).add(text)
+            new = {}
+            for number, key in after:
+                new.setdefault(number_text(number), []).append(key)
+
+            def numbered_by_fields(keys) -> bool:
+                """Whether every key is a field-driven pad's (`_field_pad_keys`): such a pad IS its number."""
+                return bool(keys) and all(isinstance(key, tuple) and key[:1] == ("fields",) for key in keys)
+
+            # A field pad is its number (review of H5, finding 4): the
+            # generator numbers it by its own rule, so even after a new
+            # analysis the copper never decides whether it is the same pin.
+            same = [number for number, keys in new.items()
+                    if number and len(sources.get(number, ())) == 1
+                    and (not by_copper or numbered_by_fields(old[number] + keys)
+                         or Counter(old[number]) == Counter(keys))]
+        except (TypeError, ValueError):
+            return None
+        return renames, sorted(same, key=natural_key)
 
     def _apply_symbol_pinout(self, rows):
         """@brief «Applica» of the symbol editor: save the rows in the project and the .kicad_sym.
@@ -31763,49 +38659,102 @@ class MainWindow(QMainWindow):
             working folder, so the project file and the .kicad_sym are
             written explicitly into the open project, never under the new
             working folder. A refused write keeps the draft (`reject_apply`).
+        @note CONTRACT CHANGED (review 2026-11-19, H1): the rows carry the
+            numbers of the pads the editor was loaded for; they are stored
+            with the APPLIED footprint's numbers
+            (`_rows_in_applied_numbering`). Stored as they came, a pending
+            swap renamed them twice (here, then at the footprint's
+            «Applica») and two pin names ended on each other's pad.
+        @note A successful store takes back the rows an undo kept aside
+            whose pins it adds with their very pads
+            (`_take_back_stored_pin_rows`, review of H8, finding 1).
         """
         folder = getattr(self, "_symbol_apply_folder", None)
+        applied_rows = self._rows_in_applied_numbering(rows)
+        if applied_rows is None:
+            refusal = self._renumbered_rows_conflict_text()
+            self._append_log(refusal)
+            self.symbol_tab.reject_apply(refusal)
+            return
+        # Rows naming a pad only the footprint draft has (renumbered AND
+        # moved, or added) are refused with the remedy that settles them:
+        # the footprint's «Applica» or «Annulla» (review 2026-11-19 round 4, M2).
+        draft_only = self._draft_only_pin_numbers(applied_rows)
+        if draft_only:
+            refusal = self._draft_only_pins_text(draft_only)
+            self._append_log(refusal)
+            self.symbol_tab.reject_apply(refusal)
+            return
         # CONTRACT CHANGED 2026-10-15 (audit H1): rows whose numbers are not
         # the pads of the footprint ON DISK are refused here, the draft kept,
         # instead of being saved with a .kicad_sym that is then not written
         # (or, before, written with pins the footprint does not have).
         mismatch = self._written_footprint_symbol_mismatch(
-            [str(row.get('pin', '')).strip() for row in rows], folder)
+            [str(row.get('pin', '')).strip() for row in applied_rows], folder)
         if mismatch:
             self._append_log(mismatch)
             self.symbol_tab.reject_apply(mismatch)
             return
         previous = self.pinout
         previous_names = dict(self._user_pin_names)
-        self._note_user_pin_names(rows)
-        self.pinout = deepcopy(rows)
+        previous_drawn = getattr(self, "_pinout_drawn_pads", None)
+        self._note_user_pin_names(applied_rows)
+        self.pinout = applied_rows
+        # The editor drew these rows for the pads it was loaded for: said in
+        # the same write (review of H5, finding 1). Pads other than the
+        # applied ones (a pending footprint draft) record nothing.
+        self._note_shown_pinout_drawing(getattr(self, "_symbol_tab_pads", None))
         saved = (self._save_project_config(force=True) if folder is None
                  else self._write_project_config_at(folder))
         if not saved:
             self.pinout = previous
+            self._pinout_drawn_pads = previous_drawn
             self._user_pin_names = previous_names
             self.symbol_tab.reject_apply(self.i18n.text(
                 "Pinout non salvato. Le modifiche non sono state applicate."))
             return
+        # Pins of kept-aside rows the editor showed with their keys are now
+        # stored (review of H8, finding 1): their kept rows are spent, only
+        # those the editor was given on the same copper (review of H9).
+        self._take_back_stored_pin_rows(previous, getattr(self, "_symbol_tab_pads", None))
         self._draw_preview()
         self._sync_3d_pin_functions()
         self.symbol_tab.accept_apply()
         self._save_applied_electrical_symbol(
             None if folder is None else Path(folder) / f'{self._component_name()}.kicad_sym',
             quiet=True)
+        # The file just written (or refused) changes the stale marks of the
+        # tabs and the KiCad gate: read again now, not at the next tab switch
+        # (D1 of 2026-11-20: «⚠» and its tooltip stayed on the old file).
+        # Not during a working-folder change: the window is leaving that
+        # project, and the switch refreshes everything for the next one.
+        if folder is None:
+            self._refresh_output_actions()
 
     def _symbol_pad_mismatch(self) -> str:
         """@brief Why the applied symbol rows do not match the footprint pads, '' when they do.
 
         @return The message to show, or '' when every electrical pad has exactly
             one row and no row is without a pad.
+        @note Judged in the APPLIED footprint's numbering (review 2026-11-19,
+            M1): the rows as the .kicad_sym gets them (`_applied_symbol_rows`)
+            against the pads of the applied footprint
+            (`_applied_symbol_pad_ids`), the pair the files on disk must form.
         """
         try:
-            ids = self._symbol_pad_ids()
-        except (ValueError, TypeError) as exc:
+            ids = self._applied_symbol_pad_ids()
+        except (ValueError, TypeError, ArithmeticError) as exc:
             return str(exc)
-        numbers = [str(row.get('pin', '')).strip() for row in self.symbol_tab.rows()]
-        if len(set(numbers)) != len(numbers) or set(numbers) != set(ids) or not ids:
+        try:
+            rows = self._applied_symbol_rows()
+        except ValueError as exc:
+            return str(exc)
+        numbers = [str(row.get('pin', '')).strip() for row in rows]
+        # The one pin = pad rule, shared with the pin/pad table (review of
+        # W5b, table 4): unique non-empty pin numbers, the same set as the
+        # electrical pads, at least one pad.
+        from .pin_pad_table import match_pins_to_pads
+        if not match_pins_to_pads(numbers, ids).matches:
             return self.i18n.text(
                 "I numeri del simbolo devono corrispondere ai pad elettrici del footprint.")
         return self._written_footprint_symbol_mismatch(numbers)
@@ -31824,19 +38773,78 @@ class MainWindow(QMainWindow):
             that is on disk. After a «No» to the overwrite question the two
             differ, and a .kicad_sym with 12 pins beside a .kicad_mod with
             8 pads is a broken component in KiCad.
+        @note `numbers` are the APPLIED footprint's (`self.pinout`'s). Equal
+            number sets are not enough: a pad of the file found at the place
+            of an applied pad that carries another number (a swap written by
+            neither side) is refused too (`_written_footprint_renumbered`).
         """
         written = self._written_footprint_pads(folder)
         if written is None:
             return ""
-        pads = list(dict.fromkeys(record[0] for record in written
-                                  if record[1] != "np_thru_hole" and record[0].strip()))
+        pads = self._electrical_record_numbers(written)
         if set(pads) == set(numbers):
-            return ""
+            moved = self._written_footprint_renumbered(written)
+            if not moved:
+                return ""
+            # Same numbers, other pads (a swap): a set comparison passes, yet
+            # every pin name would land on the other pad (review 2026-11-19, H1).
+            return self.i18n.text(
+                "Il footprint su disco numera i pad diversamente dal footprint applicato ({pairs}): "
+                "i nomi dei pin finirebbero su altri pad. Rigenera il footprint («Applica ai file» o "
+                "una nuova generazione) prima di applicare o esportare il simbolo.").format(
+                    pairs=", ".join(f"{disk} → {applied}" for disk, applied in moved))
         return self.i18n.text(
             "Il footprint su disco ha {pads} pad elettrici, il simbolo {pins} pin con numeri "
             "diversi: il footprint non è stato rigenerato con i parametri attuali. Rigenera il "
             "footprint («Applica ai file» o una nuova generazione) prima di applicare o "
             "esportare il simbolo.").format(pads=len(pads), pins=len(numbers))
+
+    def _written_footprint_renumbered(self, written) -> list:
+        """@brief Pads of the .kicad_mod on disk whose place the APPLIED footprint gives another number.
+
+        @param written Pad records of the file (`_written_footprint_pads`).
+        @return Sorted [(number in the file, applied number)] of the electrical
+            pads found, by type and centre within `PAD_COMPARE_TOLERANCE`, at
+            the place of applied pads that all carry ONE other number; [] when
+            the numbering agrees, or when the applied footprint cannot be built
+            (the alignment block names that).
+        @note The applied footprint is built exactly as the alignment gate
+            builds it (`_footprint_alignment_block`: applied drawings and
+            anchor), so its pad centres are the file's when it is current. A
+            pad without a counterpart at its place (moved) says nothing about
+            numbering: the alignment gate reports moved pads.
+        """
+        try:
+            _params, host = self._footprint_inputs_now()
+            expected, _extents = self._footprint_signature_of(
+                host, self._applied_drawings_now(), self.applied_footprint_anchor())
+        except (ValueError, TypeError, ArithmeticError, KeyError, IndexError):
+            return []
+        expected = [record for record in expected if record[1] != "np_thru_hole"]
+        moved = set()
+        for record in written:
+            if record[1] == "np_thru_hole" or not str(record[0]).strip():
+                continue
+            here = {str(other[0]).strip() for other in expected
+                    if other[1] == record[1] and abs(other[2] - record[2]) <= PAD_COMPARE_TOLERANCE
+                    and abs(other[3] - record[3]) <= PAD_COMPARE_TOLERANCE}
+            number = str(record[0]).strip()
+            if len(here) == 1 and number not in here:
+                moved.add((number, here.pop()))
+        from ..core.pad_numbering import natural_key
+        return sorted(moved, key=lambda pair: (natural_key(pair[0]), natural_key(pair[1])))
+
+    def _applied_symbol_pad_ids(self) -> list:
+        """@brief Electrical pad numbers of the APPLIED footprint: the ones the .kicad_mod on disk must carry.
+
+        @return Like `_symbol_pad_ids`, read from the applied inputs
+            (`_footprint_inputs_now`): an unapplied footprint draft never
+            changes the pins the symbol file is written with.
+        @throws ValueError, TypeError, ArithmeticError When the applied inputs
+            cannot build a footprint.
+        """
+        _params, host = self._footprint_inputs_now()
+        return self._electrical_record_numbers(self._pad_records_of(host))
 
     def _applied_symbol_export_args(self):
         """@brief Name, pins and keyword arguments of the applied symbol as the exporter writes it.
@@ -31858,16 +38866,24 @@ class MainWindow(QMainWindow):
             # when the pinout object or the pads changed since the last
             # refresh (`_symbol_tab_in_sync`), never over a pending draft.
             self._refresh_symbol_tab()
-        rows = self.symbol_tab.rows()
+        # The applied footprint's numbers (review 2026-11-19, M1): the file
+        # pairs with the .kicad_mod on disk, never with an unapplied draft.
+        rows = self._applied_symbol_rows()
         mismatch = self._symbol_pad_mismatch()
         if mismatch:
             raise ValueError(mismatch)
         pins, body = symbol_inputs(rows)
-        from ..generators.symbol import symbol_pin_names_hidden
+        from ..generators.symbol import symbol_fields, symbol_pin_names_hidden
+        # The user's own fields («Campi», item 15) are part of the file: the
+        # project file, the preview, the installs and every comparison of a
+        # file with the applied symbol come from this one builder, so a file
+        # without them would look current. Malformed or inconsistent stored
+        # fields raise SymbolError (a ValueError), which every caller already
+        # reports as «symbol not written».
         return self._component_name(), pins, dict(
             footprint=self.symbol_tab.footprint(), body=body, graphics=self._logged_symbol_graphics(rows),
             metadata=self._symbol_metadata(), properties=symbol_property_positions(rows),
-            pin_names_hidden=symbol_pin_names_hidden(rows))
+            pin_names_hidden=symbol_pin_names_hidden(rows), fields=symbol_fields(rows))
 
     def _save_applied_electrical_symbol(self, path=None, *, quiet=False):
         """@brief Write the applied electrical symbol beside the component artifacts.
@@ -31879,6 +38895,10 @@ class MainWindow(QMainWindow):
             recorded (`_note_symbol_save`): a draft or an error leaves the
             metadata of the file old, and the install block names that cause
             and its remedy (review 2026-11-15, round 2, R3).
+        @note For the project's own file the places the pins get on a fixed
+            body are stored in the project pinout first
+            (`_persist_shown_symbol_placement`, review of H4, finding 2): a
+            copy written elsewhere (`path` given) writes no project.
         """
         from ..generators.symbol import export_symbol
         # A write of ours is coming: never serve a cached read of the old file (L3).
@@ -31888,6 +38908,11 @@ class MainWindow(QMainWindow):
             if own_file:
                 self._note_symbol_save(self.SYMBOL_SKIP_DRAFT)
             return None
+        if own_file:
+            # The project's own symbol file is a write the user asked for: the
+            # places the pins get here go into the project with it (review of
+            # H4, finding 2), so the file and a restart draw the same pins.
+            self._persist_shown_symbol_placement()
         try:
             name, pins, kwargs = self._applied_symbol_export_args()
             target = Path(path) if path else (
@@ -32005,8 +39030,16 @@ class MainWindow(QMainWindow):
             pad set, the pinout as it is.
         @note Review 2026-11-03: the table listed only named rows, so an
             unnamed pad (A1/A2 of the relay) could not even be named there.
+        @note The rows carry the numbers of the pads the preview shows, as
+            the symbol editor's (`_pinout_rows_shown`): a pad the
+            footprint draft renumbered is listed once, under its new number.
+            `_show_pinout_dialog` brings the edited rows back to the applied
+            numbers (review 2026-11-19, H1).
+        @note Review of 2026-11-21, GB2: a pad only the footprint draft has
+            comes back with what the user typed for it earlier
+            (`_pending_draft_pin_rows`), never as a proposal of the drawing.
         """
-        rows = [dict(row) for row in self.pinout or () if isinstance(row, dict)]
+        rows, shown = self._pinout_rows_shown()
         try:
             pads = self._settle_pad_ids()
         except Exception:  # noqa: BLE001 - unreadable pads: the pinout as it is
@@ -32015,15 +39048,96 @@ class MainWindow(QMainWindow):
             return rows
         known = {_pin_key(row.get("pin")) for row in rows}
         extra = [{"pin": pad, "name": ""} for pad in pads if _pin_key(pad) not in known]
+        # Rows the user typed earlier for pads only the footprint draft had
+        # come back as typed, while the very same pads stand under that
+        # number (review of 2026-11-21, GB2): the user's own, not a proposal.
+        typed = self._pending_draft_pin_rows(shown)
+        extra = [dict(typed[_pin_key(row.get("pin"))], pin=row["pin"]) if _pin_key(row.get("pin")) in typed
+                 else row for row in extra]
+        if typed:
+            # After the footprint's «Applica» such a pad may already have a
+            # bare row (its place on a fixed body): the typed keys fill what
+            # that row leaves empty, its place stays.
+            rows = [dict(row) for row in rows]
+            for row in rows:
+                kept = typed.get(_pin_key(row.get("pin")))
+                if kept and not _pin_name_text(row.get("name")):
+                    row.update({key: deepcopy(value) for key, value in kept.items()
+                                if key != "pin" and not row.get(key)})
         # A name proposed by the pad drawing is marked: the dialog applies it
         # only when the user changes it (second review 2026-11-03, B3/U2: an
         # untouched OK recorded the drawing's names as the user's).
         from .pinout_dialog import PREFILLED_KEY
-        filled = set(self._name_pads_from_geometry(extra, log=False))
-        for row in extra:
+        unnamed = [row for row in extra if not _pin_name_text(row.get("name"))]
+        filled = set(self._name_pads_from_geometry(unnamed, log=False))
+        for row in unnamed:
             if _pin_key(row.get("pin")) in filled:
                 row[PREFILLED_KEY] = True
         return rows + extra
+
+    @staticmethod
+    def _identities_of(keys, number) -> list:
+        """The copper identities of the pads `keys` ((number, identity) pairs) number `number`, in their order."""
+        return [identity for pad, identity in keys or () if _pin_key(pad) == _pin_key(number)]
+
+    def _pending_draft_pin_rows(self, shown) -> dict:
+        """@brief The rows typed in «Pinout» for draft-only pads whose very pads still carry their number.
+
+        @param shown Pad keys the table's numbers are for (`_pinout_rows_shown`).
+        @return {pin number: row} of `_draft_pin_rows_pending` whose number
+            names exactly the same copper in `shown` (the same pads, by
+            `Counter` of their identities) and whose pin the pinout does not
+            name yet; {} when none or the pads are unknown. A pad given that
+            number elsewhere, or resized, is another pad: its row is not
+            offered.
+        """
+        from collections import Counter
+        store = getattr(self, "_draft_pin_rows_pending", None) or {}
+        if not store or shown is None:
+            return {}
+        named = {_pin_key(row.get("pin")) for row in self.pinout or ()
+                 if isinstance(row, dict) and _pin_name_text(row.get("name"))}
+        found = {}
+        for number, (identities, row) in store.items():
+            here = self._identities_of(shown, number)
+            if here and number not in named and Counter(here) == Counter(identities):
+                found[number] = deepcopy(row)
+        return found
+
+    def _draft_only_shown_numbers(self, shown) -> set:
+        """@brief The numbers of the pads `shown` that only the unapplied footprint draft has.
+
+        @param shown Pad keys the pinout table's numbers are for.
+        @return Numbers of `shown` that name no applied pad: neither renamed
+            back to one (`pad_renames`, the same copper at the same place)
+            nor carried by an applied pad that kept its number. An applied
+            number whose pad the draft renumbered, given by the draft to
+            another pad, is draft-only too (the collision of
+            `_rows_in_applied_numbering`). Empty without a package, a draft
+            or keys.
+        @note Review of 2026-11-21, GB2: the table offered a row for every
+            draft pad, then refused the whole table when one of them was
+            named, so every other name typed was lost.
+        """
+        from ..core.pad_numbering import pad_renames
+        applied = self._applied_package_pins()
+        if shown is None or applied is None:
+            return set()
+        applied_keys = self._electrical_pad_keys(applied)
+        try:
+            renames = pad_renames(shown, applied_keys)
+        except (TypeError, ValueError):
+            renames = {}
+        applied_numbers = {_pin_key(number) for number, _key in applied_keys}
+        renamed_away = {_pin_key(number) for number in renames.values()}
+        result = set()
+        for number, _key in shown:
+            text = _pin_key(number)
+            if not text or text in renames:
+                continue
+            if text not in applied_numbers or text in renamed_away:
+                result.add(text)
+        return result
 
     def _logged_symbol_graphics(self, rows) -> list:
         """@brief The symbol's graphic records for the file, logging any record dropped or converted on load.
@@ -32041,26 +39155,121 @@ class MainWindow(QMainWindow):
         return graphics
 
     def _show_pinout_dialog(self) -> None:
-        """@brief Edit the pinout table in a modal dialog and apply the accepted rows."""
+        """@brief Edit the pinout table in a modal dialog and apply the accepted rows.
+
+        @note Review of 2026-11-21, GB2: rows of pads that only the unapplied
+            footprint draft has cannot enter `self.pinout` (keyed by the
+            applied footprint, review 2026-11-19 round 4, M2). They no longer
+            refuse the whole table: the other rows are stored, and what was
+            typed for those pads is kept aside (`_draft_pin_rows_pending`) and
+            offered again by the table, to be stored by its OK after the
+            footprint's «Applica»; a message says so.
+        @note Review of 2026-11-21, GB6: Qt delivers worker signals while the
+            table is open (a STEP generation that ends reconciles the
+            pinout, an analysis replaces the pads). The rows typed were
+            numbered for the pinout and pads of the opening: when either
+            changed meanwhile nothing is stored and a message says why, as
+            `_package_changed_during_modal` does for the pad dialogs.
+        @note CONTRACT CHANGED (re-review of 2026-11-21, R1-F9): what was
+            typed is no longer lost then. The rows the user changed are kept
+            aside with the copper identities of their pads
+            (`_pinout_rows_interrupted`) and the next opening of the table
+            shows them again where the same pads still carry the number; the
+            message names the pads that changed, whose names are not offered.
+        @note CONTRACT CHANGED (review of the third round, 2026-11-21,
+            M3-L4): the kept rows were forgotten when the table OPENED, so a
+            table cancelled with «Annulla» or Escape lost them. They are
+            forgotten only when the table is confirmed.
+        @note Re-review of 2026-11-21, R1-F6: a row whose number had a name
+            kept aside for a draft-only pad, and whose pad is no longer
+            draft-only, spends that kept name on a successful OK whatever it
+            holds: a name the user cleared does not come back.
+        """
         primary = self._primary_pin_names_preference()
-        dialog = PinoutDialog(self._pinout_rows_for_dialog(), self._component_name(), self,
+        # The pads the table's numbers are for (the preview's, `_pinout_rows_shown`).
+        _rows, shown = self._pinout_rows_shown()
+        # What the table is built on, compared again after the modal (GB6).
+        pinout_at_open = deepcopy(self.pinout)
+        # The rows as the program proposes them, and the same rows with what
+        # an interrupted table had typed put back (R1-F9): an edit is judged
+        # against the former, so a name put back is kept again if the table
+        # is interrupted once more.
+        baseline = self._pinout_rows_for_dialog()
+        opened_rows = self._with_interrupted_pin_rows(baseline, shown)
+        dialog = PinoutDialog(opened_rows, self._component_name(), self,
                               primary_names=primary)
         self.i18n.retranslate_widgets(dialog)
         if self._run_modal(dialog) != QDialog.DialogCode.Accepted:
+            # Cancel or Escape: the names put back stay kept for the next
+            # opening (review of the third round, M3-L4); only an OK spends
+            # them.
             return
+        # The table was confirmed: the names put back were shown and are
+        # handled by this OK (stored, or kept again below when the pinout or
+        # the pads changed meanwhile, `_keep_interrupted_pin_rows`).
+        self._pinout_rows_interrupted = {}
         # Toggling only «Solo nome principale» is a real change: applied before
-        # the «nothing edited» return below, and the preview redrawn.
+        # the «nothing edited» return below, and the preview redrawn. A
+        # preference of the window, never numbered for pads: it stands also
+        # when the rows are refused below.
         chosen_primary = bool(dialog.primary_names())
         if chosen_primary != primary:
             self._set_primary_pin_names_preference(chosen_primary)
+        shown_now = self._pinout_rows_shown()[1]
+        if self.pinout != pinout_at_open or shown_now != shown:
+            changed = self._keep_interrupted_pin_rows(dialog.edited_pinout(), baseline, shown, shown_now)
+            text = self.i18n.text(
+                "Il pinout o i pad sono cambiati mentre era aperta la tabella del pinout (una nuova "
+                "analisi, un modello STEP terminato o un'altra modifica): i nomi scritti non sono stati "
+                "salvati. Riapri la tabella: ripropone i nomi scritti per i pad rimasti uguali; "
+                "controllali e conferma.")
+            if changed:
+                text += "\n\n" + self.i18n.text(
+                    "I nomi scritti per i pad {pins} non vengono riproposti: quei pad sono cambiati.").format(
+                        pins=", ".join(changed))
+            QMessageBox.warning(self, self.i18n.text("Errore"), text)
+            if chosen_primary != primary:
+                self._draw_preview()
+            return
         # A pad row added only for the table and still without a name is not
         # a pinout entry: «no name» is what the pinout already says for it.
         known = {_pin_key(row.get("pin")) for row in self.pinout or () if isinstance(row, dict)}
-        edited = [row for row in dialog.edited_pinout()
+        # Rows of pads only the footprint draft has are set apart BEFORE the
+        # renumbering (GB2): one of them may carry an applied number the
+        # draft gave to another pad, and would make the whole table collide.
+        draft_only_numbers = self._draft_only_shown_numbers(shown)
+        table_rows = [row for row in dialog.edited_pinout() if isinstance(row, dict)]
+        held = [row for row in table_rows if _pin_key(row.get("pin")) in draft_only_numbers]
+        # Back to the applied footprint's numbers (review 2026-11-19, H1),
+        # the ones `self.pinout` is keyed by.
+        edited = self._rows_in_applied_numbering(
+            [row for row in table_rows if _pin_key(row.get("pin")) not in draft_only_numbers],
+            shown if shown is not None else [])
+        if edited is None:
+            QMessageBox.warning(self, self.i18n.text("Errore"), self._renumbered_rows_conflict_text())
+            return
+        edited = [row for row in edited
                   if _pin_key(row.get("pin")) in known or _pin_name_text(row.get("name"))]
+        # As the symbol editor's «Applica» (review 2026-11-19 round 4, M2):
+        # a pad only the footprint draft has never enters the stored pinout.
+        # Any such number left (a draft pad carries the same number in both
+        # numberings: it was not renamed) is set apart as well.
+        leftover = set(self._draft_only_pin_numbers(edited))
+        held += [row for row in edited if _pin_key(row.get("pin")) in leftover]
+        edited = [row for row in edited if _pin_key(row.get("pin")) not in leftover]
+        kept_aside = self._keep_draft_pin_rows(held, shown)
+        # Kept names of numbers whose pads are applied now are spent by this
+        # OK, named or cleared (R1-F6): the empty row is filtered out above,
+        # so popping only the stored rows let a cleared name come back.
+        held_numbers = {_pin_key(row.get("pin")) for row in held}
+        spent = {_pin_key(row.get("pin")) for row in table_rows} - held_numbers
         if edited == self.pinout:
+            self._spend_draft_pin_rows(spent)
             if chosen_primary != primary:
                 self._draw_preview()
+            if kept_aside:
+                QMessageBox.information(self, self.i18n.text("Pinout"),
+                                        self._draft_pin_rows_kept_text(kept_aside))
             return
         previous = self.pinout
         previous_names = dict(self._user_pin_names)
@@ -32077,9 +39286,199 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, self.i18n.text("Errore"), self.i18n.text(
                 "Pinout non salvato. Le modifiche non sono state applicate."))
             return
+        # Rows kept aside for draft pads are spent once their pin is stored
+        # (the table's OK after the footprint's «Applica», GB2), and so is a
+        # kept name the user cleared in a row of an applied pad (R1-F6).
+        self._spend_draft_pin_rows(spent | {_pin_key(row.get("pin")) for row in edited})
         self._draw_preview()
         self._sync_3d_pin_functions()
-        self._refresh_symbol_tab()
+        # The table's save writes the project: the places of the pins it
+        # named on a fixed body are stored with it (review of H3, finding 6).
+        self._refresh_symbol_tab(persist=True)
+        if kept_aside:
+            QMessageBox.information(self, self.i18n.text("Pinout"), self._draft_pin_rows_kept_text(kept_aside))
+
+    def _keep_draft_pin_rows(self, rows, shown) -> list:
+        """@brief Keep aside the rows typed in «Pinout» for pads only the footprint draft has.
+
+        @param rows Table rows of those pads (in the table's numbering, which
+            for such a pad is also the number it will carry once applied).
+        @param shown Pad keys the table's numbers are for.
+        @return The numbers kept aside, in natural order. A row carrying no
+            value of the user (`_row_has_user_value`) forgets what was kept
+            for its number (the user cleared it).
+        @note Review of 2026-11-21, GB2. Kept with the pads' copper
+            identities, so the table offers the row again only to the very
+            same pads (`_pending_draft_pin_rows`).
+        @note CONTRACT CHANGED (re-review of 2026-11-21, R1-F5): a row was
+            kept only with a name, so a row carrying another of the user's
+            values (a pin type of a pinout row whose number the draft gave to
+            a new pad) was dropped silently. Any user value keeps it now.
+        """
+        from ..core.pad_numbering import natural_key
+        from .pinout_dialog import PREFILLED_KEY
+        if not isinstance(getattr(self, "_draft_pin_rows_pending", None), dict):
+            self._draft_pin_rows_pending = {}
+        store = self._draft_pin_rows_pending
+        kept = []
+        for row in rows or ():
+            number = _pin_key(row.get("pin"))
+            if not number:
+                continue
+            identities = self._identities_of(shown, number)
+            if not self._row_has_user_value(row) or not identities:
+                store.pop(number, None)
+                continue
+            clean = {key: deepcopy(value) for key, value in row.items() if key != PREFILLED_KEY}
+            clean["pin"] = number
+            store[number] = (identities, clean)
+            kept.append(number)
+        return sorted(set(kept), key=natural_key)
+
+    @staticmethod
+    def _row_has_user_value(row) -> bool:
+        """@brief True when a pinout table row carries a value of the user beyond its number.
+
+        @param row A row of the pinout table.
+        @return True when any key other than the pin number and the
+            «proposed name» flag holds a value: a name (stripped), a pin type,
+            any field a pinout row carries (re-review of 2026-11-21, R1-F5).
+        """
+        from .pinout_dialog import PREFILLED_KEY
+        for key, value in (row or {}).items():
+            if key in ("pin", PREFILLED_KEY):
+                continue
+            if isinstance(value, str):
+                value = value.strip()
+            if value not in (None, "", [], {}, ()):
+                return True
+        return False
+
+    def _spend_draft_pin_rows(self, numbers) -> None:
+        """Forget the rows kept aside for draft-only pads under `numbers` (table numbering): stored or cleared by the user."""
+        pending = getattr(self, "_draft_pin_rows_pending", None)
+        if pending:
+            for number in numbers:
+                pending.pop(_pin_key(number), None)
+
+    def _fold_draft_pin_rows(self) -> list:
+        """@brief At the footprint's «Applica», put into `self.pinout` the rows kept aside for the pads it applies unchanged.
+
+        @return The pin numbers folded in, in natural order; [] when none.
+        @note Re-review of 2026-11-21, R1-F5: the rows typed in «Pinout» for
+            pads only the draft had waited for the user to open the table
+            again after «Applica» and confirm; until then a restart lost
+            them. Called by `apply_footprint_draft` once the draft is the
+            applied state and before its project write: a row is folded in
+            only where its number names exactly the same copper among the
+            applied pads (`_pending_draft_pin_rows`, the copper test of
+            GB2) and the pinout does not name the pin yet; it fills the empty
+            keys of the pin's row (its place from the placement stays) or is
+            added. The caller rolls `self.pinout` and the user's names back
+            when the write fails and spends the store when it succeeds.
+        """
+        from ..core.pad_numbering import natural_key
+        if not getattr(self, "_draft_pin_rows_pending", None):
+            return []
+        typed = self._pending_draft_pin_rows(self._pinout_rows_shown()[1])
+        if not typed:
+            return []
+        rows = [dict(row) for row in self.pinout or () if isinstance(row, dict)]
+        by_pin = {_pin_key(row.get("pin")): row for row in rows}
+        added = []
+        for number, kept in typed.items():
+            row = by_pin.get(number)
+            if row is None:
+                rows.append(dict(kept, pin=number))
+            else:
+                row.update({key: deepcopy(value) for key, value in kept.items()
+                            if key != "pin" and not row.get(key)})
+            added.append(dict(kept, pin=number))
+        self._note_user_pin_names(added)
+        self.pinout = rows
+        return sorted(typed, key=natural_key)
+
+    def _draft_pin_rows_kept_text(self, numbers) -> str:
+        """The message of the rows `_keep_draft_pin_rows` set aside: why they are not stored yet, how they are, and for how long they wait."""
+        # CONTRACT CHANGED (re-review of 2026-11-21, R1-F5): the footprint's
+        # «Applica» folds them in (`_fold_draft_pin_rows`), and the message
+        # says they live only while the program stays on this project.
+        return self.i18n.text(
+            "I pad {pins} esistono solo nella bozza del footprint non ancora applicata: i nomi scritti per "
+            "loro non entrano ancora nel pinout. Entrano nel pinout con «Applica» nella scheda Footprint, "
+            "se quei pad restano uguali; fino ad allora restano da parte solo finché il programma resta "
+            "aperto su questo progetto.").format(pins=", ".join(numbers))
+
+    def _with_interrupted_pin_rows(self, rows, shown) -> list:
+        """@brief The rows of the pinout table with what an interrupted table had typed put back.
+
+        @param rows The rows `_pinout_rows_for_dialog` proposes.
+        @param shown Pad keys the table's numbers are for now.
+        @return A copy of `rows` where each row whose number is kept in
+            `_pinout_rows_interrupted` with the same copper identities as in
+            `shown` (`Counter` of the identities, a pin without pad matching
+            a pin without pad) takes the typed values back, no longer a
+            proposal (R1-F9).
+        @note CONTRACT CHANGED (review of the third round, 2026-11-21,
+            M3-L4): the store is no longer emptied here, when the table
+            opens: `_show_pinout_dialog` empties it only when the table is
+            confirmed, so a cancelled table offers the names again.
+        """
+        from collections import Counter
+        from .pinout_dialog import PREFILLED_KEY
+        store = getattr(self, "_pinout_rows_interrupted", None) or {}
+        result = deepcopy(list(rows or ()))
+        if not store or shown is None:
+            return result
+        for row in result:
+            number = _pin_key(row.get("pin"))
+            entry = store.get(number)
+            if entry is None or Counter(self._identities_of(shown, number)) != Counter(entry[0]):
+                continue
+            row.update({key: deepcopy(value) for key, value in entry[1].items() if key != "pin"})
+            row.pop(PREFILLED_KEY, None)
+        return result
+
+    def _keep_interrupted_pin_rows(self, edited, baseline, shown, shown_now) -> list:
+        """@brief Keep aside the rows typed in a pinout table whose pinout or pads changed while it was open.
+
+        @param edited `PinoutDialog.edited_pinout()` of the interrupted table.
+        @param baseline The rows the table was opened with, as the program
+            proposed them (before anything typed earlier was put back).
+        @param shown Pad keys the table's numbers were for at the opening.
+        @param shown_now Pad keys they are for now.
+        @return The numbers kept whose pads changed since the opening (their
+            names will not be offered again), in natural order.
+        @note Re-review of 2026-11-21, R1-F9. A row is kept when its values
+            differ from the baseline's row of its number (or it had none);
+            it is stored with its pads' identities at the opening, so the
+            next table offers it only to the very same pads
+            (`_with_interrupted_pin_rows`).
+        """
+        from collections import Counter
+        from ..core.pad_numbering import natural_key
+        from .pinout_dialog import PREFILLED_KEY
+        before = {_pin_key(row.get("pin")): row for row in baseline or () if isinstance(row, dict)}
+        store = {}
+        changed = []
+        for row in edited or ():
+            if not isinstance(row, dict):
+                continue
+            number = _pin_key(row.get("pin"))
+            if not number:
+                continue
+            old = before.get(number)
+            clean = {key: deepcopy(value) for key, value in row.items() if key != PREFILLED_KEY}
+            unchanged = (old is not None and not old.get(PREFILLED_KEY)
+                         and {key: value for key, value in old.items() if key != PREFILLED_KEY} == clean)
+            if unchanged:
+                continue
+            identities = self._identities_of(shown, number)
+            store[number] = (identities, clean)
+            if shown_now is None or Counter(self._identities_of(shown_now, number)) != Counter(identities):
+                changed.append(number)
+        self._pinout_rows_interrupted = store
+        return sorted(changed, key=natural_key)
 
     # ── Tab 5: Modello 3D (3D model) ───────────────────────────────
 
@@ -32119,18 +39518,72 @@ class MainWindow(QMainWindow):
             checkable=True)
         self.chk_pin_numbers.setChecked(bool(self._config.get("show_pin_numbers_3d", True)))
         self.chk_pin_numbers.toggled.connect(self._on_pin_numbers_toggled)
-        toolbar.addWidget(self.chk_pin_numbers)
         # Always available: in the bar an icon that appears and disappears
         # would move the others under the mouse.
         self.btn_pinout_3d = self._view_tool_button(
             "pinout-table.svg", "Tabella pinout: numero, nome e funzione di ogni piedino.")
         self.btn_pinout_3d.clicked.connect(self._show_pinout_dialog)
-        toolbar.addWidget(self.btn_pinout_3d)
         # «Inquadra» (fit view) is next to the navigation cube, with the other view
         # commands (user, 27/09), no longer in the bar.
         self.btn_open_3dshapes = self._view_tool_button(
             "folder-3d.svg", "Apri la cartella 3dshapes con i file STEP generati.")
         self.btn_open_3dshapes.clicked.connect(self._open_3dshapes_dir)
+        # Item 6: the buttons go into the bar in the footprint bar's grouping
+        # order -- view, measure, tables, files -- after all are built
+        # (see below). CONTRACT CHANGED: pin numbers, pinout and folder were
+        # the first three.
+        # Orthographic view: a display choice like the pin numbers, kept in
+        # the same preferences file. The viewer receives it when the tab is
+        # entered (`_apply_projection_choice`), never while it is being built.
+        self.chk_ortho_3d = self._view_tool_button(
+            "view-ortho.svg",
+            "Vista ortografica: le linee parallele restano parallele e le dimensioni non "
+            "cambiano con la distanza. Spenta: vista prospettica.",
+            checkable=True)
+        self.chk_ortho_3d.setChecked(bool(self._config.get(self.PARALLEL_PROJECTION_KEY, False)))
+        self.chk_ortho_3d.toggled.connect(self._on_ortho_toggled)
+        # View group first, as the footprint bar's zoom and fit.
+        toolbar.addWidget(self.chk_ortho_3d)
+        # Always in the bar (an icon that comes and goes moves the others),
+        # enabled only while a part is hidden or translucent: whoever hid
+        # the board always has a way back.
+        self.btn_show_all_3d = self._view_tool_button(
+            "eye.svg",
+            "Mostra tutto: rimette in vista le parti nascoste e toglie la trasparenza.")
+        self.btn_show_all_3d.setEnabled(False)
+        self.btn_show_all_3d.clicked.connect(self._show_all_3d_parts)
+        toolbar.addWidget(self.btn_show_all_3d)
+        # Item 18: the footprint drawn flat under the model, a display choice
+        # remembered like the projection; built from the applied .kicad_mod
+        # (`_refresh_3d_footprint_overlay`).
+        self.chk_footprint_overlay_3d = self._view_tool_button(
+            "footprint-under.svg",
+            "Footprint sotto il modello: pad, fori e courtyard del footprint disegnati sul piano della "
+            "scheda, per vedere se i terminali del modello STEP cadono sui pad.",
+            checkable=True)
+        self.chk_footprint_overlay_3d.setChecked(bool(self._config.get(self.FOOTPRINT_OVERLAY_KEY, False)))
+        self.chk_footprint_overlay_3d.toggled.connect(self._on_footprint_overlay_toggled)
+        toolbar.addWidget(self.chk_footprint_overlay_3d)
+        toolbar.addWidget(self.chk_pin_numbers)
+        # Item 16: the two-point measure on the model, the same ruler icon as
+        # the 2D canvases' «Misura»; the snap is meaningful only while it is on.
+        self.chk_measure_3d = self._view_tool_button(
+            "measure-ruler.svg",
+            "Misura: clic su due punti del modello per leggere distanza e ΔX/ΔY/ΔZ. Esc toglie la misura, "
+            "un secondo Esc esce dallo strumento.",
+            checkable=True)
+        self.chk_measure_3d.toggled.connect(self._on_measure_3d_toggled)
+        toolbar.addWidget(self.chk_measure_3d)
+        self.chk_measure_snap_3d = self._view_tool_button(
+            "snap-vertex.svg",
+            "Aggancia ai vertici: il punto misurato è il vertice del modello più vicino al clic (uno "
+            "spigolo, la punta di un terminale).",
+            checkable=True)
+        self.chk_measure_snap_3d.setEnabled(False)
+        self.chk_measure_snap_3d.toggled.connect(self._on_measure_snap_3d_toggled)
+        toolbar.addWidget(self.chk_measure_snap_3d)
+        # Then the table and the files, as the footprint bar's pinout table.
+        toolbar.addWidget(self.btn_pinout_3d)
         toolbar.addWidget(self.btn_open_3dshapes)
 
         # Vertical divider between the view (changes nothing) and the workflow
@@ -32335,7 +39788,14 @@ class MainWindow(QMainWindow):
         # test stub, or the module imported earlier); otherwise the tab
         # starts with a placeholder and the viewer arrives with
         # `_ensure_preview_3d` (first entry in the tab, or the preload).
-        self._preview_3d_layout = outer
+        # The viewer and, at its right, the non-modal panel of one body's
+        # properties (item 16, hidden until asked): a row layout of `tab`, so
+        # the viewer keeps `tab` as its parent widget.
+        viewer_row = QHBoxLayout()
+        viewer_row.setContentsMargins(0, 0, 0, 0)
+        viewer_row.setSpacing(6)
+        outer.addLayout(viewer_row, 1)
+        self._preview_3d_layout = viewer_row
         self._preview_3d_preloader = None
         #: Reason of a failed import of the viewer's libraries; set once, after
         #: which no entry in the 3D tab tries again (review, 2026-10-12).
@@ -32343,7 +39803,8 @@ class MainWindow(QMainWindow):
         self.preview_3d = Preview3DVtk() if Preview3DVtk is not None else Preview3DPending()
         self._wire_preview_3d()
         self.preview_3d.setMinimumHeight(120)
-        outer.addWidget(self.preview_3d, 1)
+        viewer_row.addWidget(self.preview_3d, 1)
+        viewer_row.addWidget(self._build_3d_part_panel(), 0)
         # The standard views are chosen from the cube inside the preview, which
         # took the place of the «Vista: Iso, Sopra, …» (view: iso, top, …) row.
         self._apply_view_cube_labels()
@@ -32353,7 +39814,38 @@ class MainWindow(QMainWindow):
         # do not take up the space below the model. See `_set_3d_status`.
         self.label_3d_status = QLabel()
         self.label_3d_status.setWordWrap(True)
-        outer.addWidget(self.label_3d_status)
+        # Beside the status, on the same row: the overall envelope of the
+        # model on screen. One text line when there is a model, nothing
+        # otherwise, so the view keeps its height.
+        status_row = QHBoxLayout()
+        status_row.setContentsMargins(0, 0, 0, 0)
+        status_row.setSpacing(12)
+        status_row.addWidget(self.label_3d_status, 1)
+        # The reading of the two-point measure (item 16): composed at run
+        # time (`_refresh_3d_measure_line`), shown only while measuring.
+        self.label_3d_measure = QLabel()
+        self.label_3d_measure.setProperty("i18n_skip", True)
+        self.label_3d_measure.setWordWrap(True)
+        self.label_3d_measure.hide()
+        status_row.addWidget(self.label_3d_measure, 1)
+        self.label_3d_envelope = QLabel()
+        # Composed at run time: `_refresh_3d_scene_info` re-composes it on a
+        # language change, the generic pass must not take it as a key.
+        self.label_3d_envelope.setProperty("i18n_skip", True)
+        self.label_3d_envelope.setStyleSheet(f"color: {SUBTEXT};")
+        self.label_3d_envelope.hide()
+        status_row.addStretch(0)
+        status_row.addWidget(self.label_3d_envelope, 0, Qt.AlignmentFlag.AlignRight
+                             | Qt.AlignmentFlag.AlignTop)
+        outer.addLayout(status_row)
+        # Why a body is magenta, and what to do: shown only while the model
+        # on screen holds such bodies (`_refresh_3d_scene_info`).
+        self.label_3d_magenta_notice = QLabel()
+        self.label_3d_magenta_notice.setWordWrap(True)
+        self.label_3d_magenta_notice.setProperty("i18n_skip", True)
+        self.label_3d_magenta_notice.setStyleSheet(f"color: {YELLOW};")
+        self.label_3d_magenta_notice.hide()
+        outer.addWidget(self.label_3d_magenta_notice)
         self._set_3d_status(*self._no_3d_status())
 
         container = QWidget()
@@ -32377,9 +39869,11 @@ class MainWindow(QMainWindow):
         @note Icon-only, so the tooltip is also the accessible name: a screen
             reader and the i18n catalogue both see the same text.
         """
+        from .footprint_view import TOOL_ICON_PX
         button = QToolButton()
         button.setIcon(QIcon(str(Path(__file__).parent / "assets" / asset)))
-        button.setIconSize(QSize(22, 22))
+        # The icon size of the three tab bars (item 6), one constant.
+        button.setIconSize(QSize(TOOL_ICON_PX, TOOL_ICON_PX))
         button.setAutoRaise(True)
         button.setCheckable(checkable)
         button.setToolTip(tooltip)
@@ -32663,6 +40157,24 @@ class MainWindow(QMainWindow):
         self._set_workflow_detail(button, self.REGEN_3D_NO_BODY_TOOLTIP if reason and not askable
                                   else idle)
 
+    def _regen_3d_command_enabled(self) -> bool:
+        """@brief Whether «Rigenera modello STEP con queste annotazioni» can be pressed now.
+
+        @return The button's OWN enabled state after its availability was
+            brought up to date (`_refresh_regen_3d_availability`; a running
+            generation keeps it off through `_set_regen_busy`); False when the
+            window has no such button. Not the state of the tab around it,
+            which follows whether a model is on screen.
+        @note For a message that would name the command: it names it only
+            when this is True.
+        """
+        button = getattr(self, "btn_regen_3d", None)
+        if button is None:
+            return False
+        self._refresh_regen_3d_availability()
+        parent = button.parentWidget()
+        return button.isEnabledTo(parent) if parent is not None else button.isEnabled()
+
     def _set_translated_tooltip(self, widget, source: str) -> None:
         """@brief Set a translated tooltip that later language switches keep translating.
 
@@ -32687,8 +40199,8 @@ class MainWindow(QMainWindow):
         """
         viewer = self.preview_3d
         if hasattr(viewer, 'component_requested'):
-            viewer.component_requested.connect(
-                lambda row: QTimer.singleShot(0, lambda: self._show_photo_comparison(component_row=row)))
+            # The announced key is the scene's row; resolved by identity there.
+            viewer.component_requested.connect(self._on_3d_component_requested)
         if hasattr(viewer, 'component_menu_requested'):
             viewer.component_menu_requested.connect(self._show_component_menu)
         if hasattr(viewer, 'component_clicked'):
@@ -32697,6 +40209,28 @@ class MainWindow(QMainWindow):
             viewer.mesh_prepared.connect(self._on_mesh_prepared)
             viewer.mesh_prepare_failed.connect(self._on_mesh_prepare_failed)
         viewer.show_pin_numbers = self.chk_pin_numbers.isChecked()
+        # View tools (projection, hidden and translucent parts): absent on
+        # the placeholder and on the test stubs.
+        if hasattr(viewer, 'projection_changed'):
+            viewer.projection_changed.connect(self._on_projection_changed)
+        if hasattr(viewer, 'part_states_changed'):
+            viewer.part_states_changed.connect(self._refresh_3d_view_tools)
+        # The two-point measure (item 16): its reading on the status line, and
+        # the toolbar toggle kept in step when the viewer leaves the mode
+        # (second Escape).
+        if hasattr(viewer, 'measure_changed'):
+            viewer.measure_changed.connect(self._refresh_3d_measure_line)
+        if hasattr(viewer, 'measure_mode_changed'):
+            viewer.measure_mode_changed.connect(self._on_measure_mode_changed)
+        self._apply_measure_choice()
+        if callable(getattr(viewer, 'part_at', None)):
+            # Kept on the viewer (its Qt parent): it goes with it.
+            pointer_filter = _Viewer3DPointerFilter(
+                self._on_viewer_right_click, self._on_viewer_tooltip,
+                lambda: self._component_menu_stamp, viewer)
+            viewer.installEventFilter(pointer_filter)
+        self._claim_3d_scene_owner()
+        self._refresh_3d_scene_info()
 
     def preview_3d_loaded(self) -> bool:
         """@brief Tell whether the real 3D viewer is in place.
@@ -32895,9 +40429,14 @@ class MainWindow(QMainWindow):
             return
         try:
             self.preview_3d.render_mesh(current)
-            return
         except Exception as exc:  # noqa: BLE001 - it falls back on the parametric preview
+            self._pending_scene_failed(current)
             self._append_log(tx("Anteprima mesh non disponibile: {exc}", exc=exc))
+        else:
+            # Outside the render's `try` (review of the M12 fixes, round 5, L2).
+            self._note_scene_rendered(current)
+            self._refresh_3d_scene_info()
+            return
         self._draw_preview_3d()
 
     def _open_3dshapes_dir(self) -> None:
@@ -33198,6 +40737,7 @@ class MainWindow(QMainWindow):
         self._cad3d_worker._model_revision = self._model_revision
         # Recorded by `_on_regen_3d_done` when the STEP is written (H1).
         self._cad3d_worker.step_source_pads = self._step_pads_for(params)
+        self._cad3d_worker.step_probe_keys = self._step_probe_keys_for(params)
         self._cad3d_worker.step_source_body = self._step_body_fingerprint(body)
         self._cad3d_worker.photo_scale_px_per_mm = self._photo_scale_px_per_mm()
         self._cad3d_worker.done.connect(self._on_regen_3d_done)
@@ -33231,9 +40771,12 @@ class MainWindow(QMainWindow):
             self.analysis_overlay.set_steps(("Corpo e terminali FreeCAD",))
             self._generation_step_of = {"freecad": 0}
         else:
-            self.analysis_overlay.set_steps(GENERATION_STEPS[1:])
             self._generation_step_of = {tool: index - 1 for tool, index in GENERATION_STEP_OF.items()
                                         if index > 0}
+            # The consolidated comparison's count line is reserved from the start (review V8).
+            consolidated = self._generation_step_of.get("consolidated")
+            self.analysis_overlay.set_steps(GENERATION_STEPS[1:],
+                                            results=() if consolidated is None else (consolidated,))
         self._cad3d_worker.start()
         # The «Strumenti» entries stay reachable while the tabs are off: the
         # STEP being rebuilt must not be previewed or installed (M3).
@@ -33400,6 +40943,10 @@ class MainWindow(QMainWindow):
             mesh_path = step_path.parent / f"{step_path.stem}.preview.json"
         if not mesh_path.is_file():
             return
+        if "_step_probe_keys_pending" in self.__dict__:
+            # The pending numbering belongs to THIS mesh: whichever render
+            # shows it first makes it current (`_note_scene_rendered`).
+            self._step_probe_pending_mesh = mesh_path
         previous = self._last_mesh_path
         if self._prepare_mesh_then(mesh_path, partial(self._apply_generated_mesh, mesh_path),
                                    partial(self._generated_mesh_unavailable, mesh_path, previous)):
@@ -33408,6 +40955,36 @@ class MainWindow(QMainWindow):
             self._last_mesh_path = mesh_path
             return
         self._apply_generated_mesh(mesh_path)
+
+    def _note_scene_rendered(self, path) -> bool:
+        """@brief A scene was rendered from `path`: the pending numbering of a written STEP whose mesh it is becomes current.
+
+        @param path The mesh just rendered.
+        @return True when the pending keys were made current (the probe is
+            then sent again in the new numbering); False otherwise.
+        @note Every successful render calls it (generation, display toggle,
+            tab entry, castellated scene), so the scene on screen and its
+            numbering never part (review of the M12 fixes, round 3, finding
+            1: a toggle that replaced the generated mesh's preparation left
+            the old numbering on the new scene).
+        """
+        pending_mesh = self.__dict__.get("_step_probe_pending_mesh")
+        if "_step_probe_keys_pending" not in self.__dict__ or pending_mesh is None:
+            return False
+        try:
+            if Path(path) != Path(pending_mesh):
+                return False
+        except TypeError:
+            return False
+        self._step_probe_keys = self.__dict__.pop("_step_probe_keys_pending")
+        self.__dict__.pop("_step_probe_pending_mesh", None)
+        if self._probe_state()[0] is not None:
+            if self.__dict__.pop("_probe_told_loading", False):
+                # The status bar said «loading»: it now says what is lit.
+                self._apply_cross_probe(announce=True, draw_preview=False)
+            else:
+                self._apply_3d_probe()
+        return True
 
     def _apply_generated_mesh(self, mesh_path: Path) -> None:
         """@brief Draw the generated mesh and say so on the 3D status line.
@@ -33425,7 +41002,17 @@ class MainWindow(QMainWindow):
                 + self.i18n.text(
                     "Anteprima aggiornata con la geometria reale esportata (fillet e testo inclusi)."), STATUS_INFO)
         except Exception as exc:  # noqa: BLE001 - non-critical preview
+            self._pending_scene_failed(mesh_path)
             self._append_log(tx("Anteprima mesh non disponibile: {exc}", exc=exc))
+        else:
+            # The new scene is on screen: its numbering becomes current and
+            # the probe is sent again in it (review of the M12 fixes, finding 1).
+            # Outside the render's `try`: a probe error is never taken for a
+            # failed render (round 5, L2).
+            if not self._note_scene_rendered(mesh_path) and self._probe_state()[0] is not None:
+                self._apply_3d_probe()
+        finally:
+            self._refresh_3d_scene_info()
 
     def _generated_mesh_unavailable(self, mesh_path: Path, previous, error: str) -> None:
         """@brief Off-thread preparation of a generated mesh failed: log it, as the render did.
@@ -33436,7 +41023,46 @@ class MainWindow(QMainWindow):
         """
         if self._last_mesh_path == mesh_path:
             self._last_mesh_path = previous
+        self._pending_scene_failed(mesh_path)
         self._append_log(tx("Anteprima mesh non disponibile: {exc}", exc=error))
+
+    def _pending_scene_failed(self, mesh_path) -> None:
+        """@brief A scene failed to prepare or render: a probe told «loading» is told again, now as unknown.
+
+        @param mesh_path The mesh that failed.
+        @note The pending keys and their mesh stay (round 6, finding 2): a
+            later successful render of that mesh still makes them current.
+            «Loading» ends by itself, since nothing is on its way any more
+            (`_step_scene_keys`); the status line that said it is corrected
+            here (round 6, finding 3).
+        """
+        pending_mesh = self.__dict__.get("_step_probe_pending_mesh")
+        try:
+            ours = pending_mesh is not None and Path(pending_mesh) == Path(mesh_path)
+        except TypeError:
+            ours = False
+        if ours:
+            self._retell_probe_told_loading()
+
+    def _retell_probe_told_loading(self) -> None:
+        """@brief A STEP job or scene failed: a probe announced as «loading» is announced again, on the next event-loop turn.
+
+        @note Deferred, so the failing slot has cleared its request flags and
+            the new announcement says what is true now (review of the M12
+            fixes, final round: also a tab-entry or toggle preparation
+            failing). Accepted gap: a STEP WORKER failing without writing is
+            not re-told -- at its error signal the thread still runs, so a
+            re-announcement would say «loading» again; the line expires
+            after `PROBE_MESSAGE_MS`.
+        """
+        if not self.__dict__.pop("_probe_told_loading", False) or self._probe_state()[0] is None:
+            return
+        QTimer.singleShot(0, self._announce_probe_again)
+
+    def _announce_probe_again(self) -> None:
+        """Tell the held probe's outcome again in the status bar (quiet when there is none)."""
+        if self._probe_state()[0] is not None:
+            self._apply_cross_probe(announce=True, draw_preview=False)
 
     def _on_regen_3d_error(self, message: str) -> None:
         """@brief Write in the log and on the 3D bar why the STEP is missing.
@@ -33519,6 +41145,10 @@ class MainWindow(QMainWindow):
             render_3d_override=(c.get("render_3d_override")
                                 if isinstance(c.get("render_3d_override"), bool) else None),
             model_rotation_delta_deg=float(c.get("model_rotation_delta_deg") or 0.0),
+            # Stable identity and declared height provenance of the row: they
+            # reach the STEP payload and the preview so that per-body view
+            # states follow the body and an estimated height is told apart.
+            **component_box_provenance(c),
         )
 
     @staticmethod
@@ -33575,15 +41205,21 @@ class MainWindow(QMainWindow):
         return row
 
     def _set_photo_components(self, components: list[dict], *,
-                              replace_excluded: bool = False) -> None:
+                              replace_excluded: bool = False) -> list[dict]:
         """@brief Replace the photo components, keeping unknown metadata beside each one.
 
-        @param components Photo component dicts.
+        @param components Photo component dicts, NEVER modified (the list
+            and its rows may be an analysis result or a dialog's rows).
         @param replace_excluded True when `components` is a whole new
             inventory (extraction, relaunch, project restore): the AI-only
             bodies set aside before are dropped and replaced by those in
             `components`. False (default) for an edit of the current table:
             the bodies already set aside stay.
+        @return New rows, one per entry of `components` in the same order,
+            each carrying its stable uid (`with_component_uids`), the AI-only
+            excluded ones included: what a caller saves beside the table (the
+            KiCad choices) so the saved rows carry the same identities as the
+            table's.
         @throws KeyError When a component misses a geometry key; nothing is replaced then.
         @note Bodies marked `_ai_only_excluded` True (added by the vision model
             alone and not kept, HANDOFF 141) never enter the table nor the 3D:
@@ -33591,6 +41227,12 @@ class MainWindow(QMainWindow):
             offers them again. A whole new inventory that sets some aside says
             so in the log, because nothing on screen would show them.
         """
+        # Every row gets its identity here, the one entry of all rows into the
+        # table (analysis, review, hand editor, project load). On copies: the
+        # caller's rows (an analysis result, a dialog's rows) stay as they
+        # were; a caller that saves rows beside the table uses the returned
+        # ones, which carry the same uids as the table.
+        components = with_component_uids(components)
         kept = [c for c in components if not ai_only_excluded(c)]
         excluded = [deepcopy(c) for c in components if ai_only_excluded(c)]
         boxes = [self._component_from_photo(c) for c in kept]
@@ -33607,6 +41249,7 @@ class MainWindow(QMainWindow):
         else:
             self._photo_excluded_rows = list(getattr(self, "_photo_excluded_rows", [])) + excluded
         self._refresh_components_editor_button()
+        return components
 
     def _log_excluded_ai_only(self) -> None:
         """@brief One log line: how many AI-only bodies are set aside, and how to keep them.
@@ -33701,11 +41344,17 @@ class MainWindow(QMainWindow):
     def _on_format_painter_click(self, row: int) -> None:
         """@brief Copy the format of the first component clicked, paste it on the next ones.
 
-        @param row Index in `_photo_rows` of the component under the click.
+        @param row Part key the viewer announced for the component under the
+            click: the row index the scene was written with, resolved to the
+            table row that carries the same uid (`_action_row_for_scene_key`);
+            a body no table row carries is neither copied nor pasted on.
         """
         from ..services.component_format import copy_format, paste_format
         button = getattr(self, "btn_format_painter_3d", None)
-        if button is None or not button.isChecked() or not 0 <= row < len(self._photo_rows):
+        if button is None or not button.isChecked():
+            return
+        row = self._action_row_for_scene_key(row)
+        if row is None:
             return
         name = str(self._photo_rows[row].get("name") or "").strip() or str(row + 1)
         if self._format_source is None:
@@ -33776,7 +41425,12 @@ class MainWindow(QMainWindow):
         preview = getattr(self, "preview_3d", None)
         highlight = getattr(preview, "highlight_format_rows", None)
         if callable(highlight):
-            highlight(self._format_source_row, list(self._format_target_rows))
+            # The viewer outlines SCENE keys; the painter remembers table rows.
+            # A row the scene does not draw gets no outline.
+            source = self._scene_key_for_row(self._format_source_row)
+            targets = [key for key in map(self._scene_key_for_row, self._format_target_rows)
+                       if key is not None]
+            highlight(source, targets)
 
     #: Orientation corrections offered by the context menu. Only multiples
     #: of a quarter turn: the models of the KiCad library follow the
@@ -33784,16 +41438,184 @@ class MainWindow(QMainWindow):
     #: 90, 180 or 270 degrees, never by an arbitrary angle.
     MENU_ROTATIONS_DEG = (90, 180, 270)
 
+    #: How `_component_row_for_scene_key` found the row of a scene body.
+    #: «same»: the scene's uid is the table row's at that index; «moved»: the
+    #: uid is carried by ANOTHER table row (the scene was written from other
+    #: rows); «unknown»: no table row carries the scene's uid (a body the
+    #: data no longer holds); «fallback»: the scene declares no identity (a
+    #: preview file written before uids existed) and the index is trusted.
+    SCENE_ROW_SAME = "same"
+    SCENE_ROW_MOVED = "moved"
+    SCENE_ROW_UNKNOWN = "unknown"
+    SCENE_ROW_FALLBACK = "fallback"
+
+    def _component_row_for_scene_key(self, key) -> tuple:
+        """@brief The table row a component body of the 3D scene stands for, found by its identity.
+
+        @param key Part key the viewer announced for a mounted component: the
+            row index the SCENE was written with, which is the table's only
+            while the preview file and the table describe the same rows.
+        @return (row, how): `row` is an index of `_photo_rows` or None, `how`
+            one of the `SCENE_ROW_*` values -- (key, «same»), (another index,
+            «moved»), (None, «unknown»), or (key when it is a table index
+            else None, «fallback»).
+        @note The identity is the uid the preview file declares for the part
+            (`Preview3DVtk.part_uid`) compared with the rows' own
+            (`component_state.component_uid`); a declared attribute, never a
+            name, a class or a position. After a project is reopened with a
+            preview file older than the last component edit, the index alone
+            could name and EDIT another body.
+        @note FALLBACK, declared: a scene without identities (a preview file
+            from before uids, a viewer without `part_uid`) keeps the index,
+            the behaviour that existed before; every edit of the components
+            within a session clears the generated scene
+            (`_invalidate_generated_mesh`), so such a scene and the table agree
+            except across a reopened project.
+        """
+        rows = self._photo_rows or []
+        in_table = type(key) is int and 0 <= key < len(rows)
+        part_uid = self._viewer_tool("part_uid")
+        uid = ""
+        if part_uid is not None and type(key) is int:
+            try:
+                uid = valid_component_uid(part_uid(key))
+            except RuntimeError:
+                uid = ""  # the viewer was destroyed meanwhile
+        if not uid:
+            return (key if in_table else None), self.SCENE_ROW_FALLBACK
+        if in_table and component_uid(rows[key]) == uid:
+            return key, self.SCENE_ROW_SAME
+        for index, row in enumerate(rows):
+            if component_uid(row) == uid:
+                return index, self.SCENE_ROW_MOVED
+        return None, self.SCENE_ROW_UNKNOWN
+
+    def _scene_declares_component_uids(self) -> bool:
+        """@brief Whether the scene on screen identifies its mounted components by uid.
+
+        @return True when at least one component part declares a uid: the
+            viewer gives uids to every component of a scene or to none
+            (`Preview3DVtk._scene_uids`). False on a viewer without the
+            identity readers and on a scene from an older preview file.
+        """
+        keys = self._viewer_tool("part_keys")
+        part_uid = self._viewer_tool("part_uid")
+        if keys is None or part_uid is None:
+            return False
+        try:
+            return any(type(key) is int and valid_component_uid(part_uid(key))
+                       for key in (keys() or ()))
+        except RuntimeError:
+            return False  # the viewer was destroyed meanwhile
+
+    def _scene_key_for_row(self, row):
+        """@brief The part key of the scene on screen that draws a table row, the inverse of the lookup above.
+
+        @param row Index of `_photo_rows`.
+        @return The int part key of the body carrying the row's uid; None
+            when the scene identifies its components and none carries it, or
+            `row` is no table index; `row` itself when the scene declares no
+            identity (the same declared FALLBACK as
+            `_component_row_for_scene_key`).
+        """
+        rows = self._photo_rows or []
+        if type(row) is not int or not 0 <= row < len(rows):
+            return None
+        if not self._scene_declares_component_uids():
+            return row
+        key_for_uid = self._viewer_tool("part_key_for_uid")
+        uid = component_uid(rows[row])
+        try:
+            key = key_for_uid(uid) if key_for_uid is not None and uid else None
+        except RuntimeError:
+            key = None
+        return key if type(key) is int else None
+
+    def _stale_scene_body_text(self) -> str:
+        """@brief Why a body of the 3D view has no component command: the data no longer hold it.
+
+        @return Translated sentence. It names «Rigenera modello STEP con
+            queste annotazioni» only while that command is enabled
+            (`_regen_3d_command_enabled`), otherwise it says what is true.
+        """
+        if self._regen_3d_command_enabled():
+            return self.i18n.text(
+                "Questo corpo non è più tra i componenti del progetto: il modello STEP sullo "
+                "schermo è più vecchio dei dati. Usa «Rigenera modello STEP con queste "
+                "annotazioni» per aggiornarlo.")
+        return self.i18n.text(
+            "Questo corpo non è più tra i componenti del progetto: il modello STEP sullo "
+            "schermo è più vecchio dei dati e va rigenerato.")
+
+    def _announce_stale_scene_body(self) -> str:
+        """@brief Say in the 3D status line that the body under the pointer is not in the data.
+
+        @return The sentence shown (`_stale_scene_body_text`), for a menu line.
+        """
+        text = self._stale_scene_body_text()
+        self._set_3d_status(text, STATUS_WARNING)
+        return text
+
+    def _action_row_for_scene_key(self, key):
+        """@brief The table row a component ACTION from the 3D view must change, or None.
+
+        @param key Part key the viewer announced (double click, «copia
+            formato» click).
+        @return `_component_row_for_scene_key`'s row; None, with the 3D status
+            line saying why (`_announce_stale_scene_body`), for a body no
+            table row carries.
+        """
+        row, how = self._component_row_for_scene_key(key)
+        if how == self.SCENE_ROW_UNKNOWN:
+            self._announce_stale_scene_body()
+        return row
+
+    def _on_3d_component_requested(self, key) -> None:
+        """@brief Double click on a component of the 3D view: open the model choice of ITS row.
+
+        @param key Part key the viewer announced.
+        @note Resolved by identity (`_action_row_for_scene_key`): a scene
+            written from other rows opens the row that really is that body,
+            and a body the table does not hold opens nothing.
+        """
+        row = self._action_row_for_scene_key(key)
+        if row is not None:
+            QTimer.singleShot(0, lambda: self._show_photo_comparison(component_row=row))
+
     def _show_component_menu(self, row: int, position) -> None:
         """@brief Right-click menu on a component of the 3D view.
 
-        The 3D view only serves to indicate which row: the entries act on the
+        The 3D view only serves to indicate which body: the entries act on the
         metadata of the saved components (`_photo_rows`), which stay the
         source of truth. Every choice is written into the choices JSON and
         takes effect from the next FreeCAD regeneration, without going
-        through the AI model again.
+        through the AI model again. A body the table does not hold (a scene
+        drawn from other rows) gets the view entries only (`_show_part_menu`).
+
+        @param row Part key the viewer announced: the row index the scene was
+            written with (see `_component_row_for_scene_key`).
+        @param position Screen position of the menu.
+        @note The table row is found by the uid the scene declares: the same
+            uid at `row` gives the usual menu, the uid at another row gives
+            the menu of THAT row, a uid no row carries gives the view entries
+            plus a line saying the model on screen is older than the data. The
+            size, magenta and view entries always describe the body ON SCREEN
+            (the scene key); the component commands change the resolved row.
         """
-        if not 0 <= row < len(self._photo_rows):
+        # Said before anything else: the deferred look of the window at the
+        # same right click (`_on_viewer_right_click`) must find it served.
+        self._component_menu_stamp += 1
+        key = row
+        row, how = self._component_row_for_scene_key(key)
+        if how == self.SCENE_ROW_UNKNOWN:
+            # The scene names a component the data no longer hold: the view
+            # entries still act on the body, no component command can.
+            self._show_part_menu(key, position, note=self._announce_stale_scene_body())
+            return
+        if row is None:
+            # A body of the scene that the table does not hold: no component
+            # command can act on it, the view entries still can.
+            self._show_part_menu(key, position)
             return
         metadata = self._photo_rows[row]
         name = str(metadata.get("name") or "").strip() or "?"
@@ -33803,6 +41625,9 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         header = menu.addAction(name)
         header.setEnabled(False)
+        # Under the name, still as disabled lines: the size of the body and,
+        # for a magenta one, why it is magenta -- of the body ON SCREEN.
+        self._add_part_header_lines(menu, key)
         menu.addSeparator()
 
         if hidden:
@@ -33828,12 +41653,987 @@ class MainWindow(QMainWindow):
         change = menu.addAction(self.i18n.text("Cambia modello KiCad..."))
         change.triggered.connect(
             lambda: QTimer.singleShot(0, lambda: self._show_photo_comparison(component_row=row)))
+        # View-only entries, after the ones that change the model; they act
+        # on the body on screen (the scene key), never on a table row.
+        self._add_part_view_actions(menu, key)
         try:
             menu.exec(position)
         finally:
             # Each right click built a new child menu kept until the window
             # closed (review 2026-10-29, B3); the entries only schedule work.
             menu.deleteLater()
+
+    #: Opacity factor of a part made «Trasparente» from the menu. One fixed
+    #: ghost value: low enough to see what lies behind the part, high enough
+    #: to keep its outline readable on the dark background.
+    GHOST_OPACITY_3D = 0.35
+    #: Preferences key of the orthographic view (same store as the pin
+    #: numbers of the 3D view, `show_pin_numbers_3d`).
+    PARALLEL_PROJECTION_KEY = "parallel_projection_3d"
+    #: Changes each time the viewer's own component menu is opened.
+    _component_menu_stamp = 0
+    #: Value of `model_match["status"]` for a body no KiCad library model was
+    #: found for (kicadgen/cad3d/kicad_models.py draws it magenta).
+    MODEL_MATCH_UNRESOLVED = "unresolved"
+    #: Why a body is magenta, as the two causes the generation has.
+    MAGENTA_NO_MODEL = "no_model"
+    MAGENTA_IMPORT_FAILED = "import_failed"
+
+    def _viewer_tool(self, name: str):
+        """The viewer's method `name`, or None on the placeholder and on older viewers."""
+        method = getattr(getattr(self, "preview_3d", None), name, None)
+        return method if callable(method) else None
+
+    def _claim_3d_scene_owner(self) -> None:
+        """@brief Tell the viewer whose model the next scenes are: this project's folder, or none.
+
+        @note Contract of `Preview3DVtk.set_scene_owner`: a different token
+            forgets every hidden and translucent part. Called on every project
+            switch (open, create, close) before its first scene, and when the
+            real viewer replaces the placeholder.
+        @note Also clears the footprint overlay (item 18), the measure and
+            the body panel (item 16): they belong to the project left.
+        """
+        # The footprint overlay, the measure and the body panel describe the
+        # project being left (items 16 and 18): dropped here, rebuilt for the
+        # next scene by `_refresh_3d_scene_info`.
+        self._3d_overlay_memo = None
+        set_overlay = self._viewer_tool("set_footprint_overlay")
+        if set_overlay is not None:
+            set_overlay(None)
+        clear_measure = self._viewer_tool("clear_measure")
+        if clear_measure is not None:
+            clear_measure()
+        self._hide_3d_part_panel()
+        set_owner = self._viewer_tool("set_scene_owner")
+        if set_owner is None or not hasattr(self, "field_name"):
+            return
+        folder = self._project_dir_or_none()
+        set_owner(None if folder is None else str(folder))
+
+    def _on_ortho_toggled(self, checked: bool) -> None:
+        """@brief «Vista ortografica»: remember the choice and apply it to the viewer.
+
+        @param checked True for the orthographic projection.
+        """
+        if self._config.get(self.PARALLEL_PROJECTION_KEY, False) != checked:
+            self._config[self.PARALLEL_PROJECTION_KEY] = checked
+            self._save_config_safely()
+        self._apply_projection_choice()
+
+    def _apply_projection_choice(self) -> None:
+        """@brief Give the viewer the projection the toolbar button shows, if it differs."""
+        set_projection = self._viewer_tool("set_parallel_projection")
+        current = self._viewer_tool("is_parallel_projection")
+        if set_projection is None or current is None:
+            return
+        wanted = self.chk_ortho_3d.isChecked()
+        if bool(current()) != wanted:
+            set_projection(wanted)
+
+    def _on_projection_changed(self, parallel: bool) -> None:
+        """@brief Slot of `projection_changed`: the button follows a change made in the viewer.
+
+        @param parallel True when the viewer is now orthographic.
+        """
+        if self.chk_ortho_3d.isChecked() != bool(parallel):
+            # Through the toggle: the choice is remembered wherever it came from.
+            self.chk_ortho_3d.setChecked(bool(parallel))
+
+    def _3d_parts_altered(self) -> bool:
+        """@brief Whether a part of the scene on screen is hidden or translucent.
+
+        @return False on a viewer without the view tools and on an empty scene.
+        """
+        keys = self._viewer_tool("part_keys")
+        hidden = self._viewer_tool("hidden_parts")
+        opacity = self._viewer_tool("part_opacity")
+        if keys is None or hidden is None or opacity is None:
+            return False
+        if hidden():
+            return True
+        # A stand-in that answers None to everything has no part and no factor.
+        factors = (opacity(key) for key in (keys() or ()))
+        return any(isinstance(value, (int, float)) and value < 1.0 for value in factors)
+
+    def _show_all_3d_parts(self) -> None:
+        """@brief «Mostra tutto»: every part back in view and opaque as drawn."""
+        reset = self._viewer_tool("reset_part_states")
+        if reset is not None:
+            reset()
+        self._refresh_3d_view_tools()
+
+    def _refresh_3d_view_tools(self) -> None:
+        """@brief Enable «Mostra tutto» only while a part is hidden or translucent."""
+        button = getattr(self, "btn_show_all_3d", None)
+        if button is not None:
+            button.setEnabled(self._3d_parts_altered())
+        # The body panel shows the part's visibility and opacity (item 16).
+        self._refresh_3d_part_panel()
+
+    # ── Footprint under the model (item 18) ─────────────────────────────────
+
+    #: Preferences key of «Footprint sotto il modello» (same store as the
+    #: projection, `PARALLEL_PROJECTION_KEY`); off by default, as the projection.
+    FOOTPRINT_OVERLAY_KEY = "footprint_overlay_3d"
+
+    def _on_footprint_overlay_toggled(self, checked: bool) -> None:
+        """@brief «Footprint sotto il modello»: remember the choice and apply it to the viewer.
+
+        @param checked True to draw the footprint under the model.
+        """
+        if self._config.get(self.FOOTPRINT_OVERLAY_KEY, False) != checked:
+            self._config[self.FOOTPRINT_OVERLAY_KEY] = checked
+            self._save_config_safely()
+        self._apply_footprint_overlay_choice()
+
+    def _apply_footprint_overlay_choice(self) -> None:
+        """@brief Give the viewer the overlay visibility the toolbar shows, and the overlay when shown."""
+        button = getattr(self, "chk_footprint_overlay_3d", None)
+        set_visible = self._viewer_tool("set_footprint_overlay_visible")
+        is_visible = self._viewer_tool("is_footprint_overlay_visible")
+        if button is None or set_visible is None or is_visible is None:
+            return
+        wanted = button.isChecked()
+        if bool(is_visible()) != wanted:
+            set_visible(wanted)
+        self._refresh_3d_footprint_overlay()
+
+    def _footprint_overlay_source(self):
+        """@brief What the footprint overlay is drawn from now.
+
+        @return ("file", path, model offset) for the applied .kicad_mod on
+            disk, read with the anchor offset its model carries
+            (`_kicad_model_offset`); ("package", geometry) for a package with
+            no file yet, or whose file is behind the applied state;
+            ("params", parameters) for a pin header or a castellated module
+            whose file is behind: the applied footprint rebuilt in memory
+            (`_footprint_inputs_now`, the generator's own parameters); None
+            otherwise (a pin header or a module before its generation, an
+            unnamed project).
+        @throws ValueError When a header or module file is behind and its
+            applied parameters do not form a footprint: the message says
+            both, and the caller shows no overlay and logs it (review M8,
+            finding 3: the stale file was read with the CURRENT anchor's
+            offset, a shifted overlay).
+        @note The FILE first: it is what KiCad will place under the model,
+            applied state included; the package is drawn before any file
+            exists (`core.footprint_overlay.overlay_from_package`).
+        @note A file BEHIND the applied state (`_footprint_file_behind`: a
+            rewrite still to come, or one that failed) was written with an
+            older anchor, while `_kicad_model_offset` reads the applied one:
+            read together they shifted the overlay (review W5a, L4). The
+            APPLIED package is drawn then (`_applied_package_geometry`, never
+            the draft): its overlay does not depend on the anchor.
+        """
+        path = self._footprint_file() if self._component_name() else None
+        file_there = path is not None and path.is_file()
+        if file_there and not self._footprint_file_behind():
+            return ("file", path, self._kicad_model_offset())
+        package = self._applied_package_geometry()
+        if package is not None:
+            return ("package", package)
+        if not file_there:
+            return None
+        # A pin header or a module whose file is behind: the applied
+        # footprint rebuilt in memory, never the file with the applied
+        # anchor's offset (review M8, finding 3). Same reasoning as the
+        # package: the generator's own coordinates are the model frame, so
+        # no offset is taken.
+        try:
+            params, host = self._footprint_inputs_now()
+        except (TypeError, ValueError, ArithmeticError) as exc:
+            raise ValueError(self._overlay_rebuild_failed_text(exc)) from exc
+        return ("params", host if host is not None else params)
+
+    def _overlay_rebuild_failed_text(self, reason) -> str:
+        """The reason of no overlay: the file is behind and the applied header/module footprint does not build."""
+        return self.i18n.text(
+            "il file del footprint non contiene ancora le ultime modifiche applicate e il footprint "
+            "non si ricostruisce dai parametri attuali ({reason}). Correggi i parametri indicati, poi "
+            "rigenera il footprint per vederlo sotto il modello.").format(reason=reason)
+
+    def _footprint_file_behind(self) -> bool:
+        """@brief Whether the .kicad_mod on disk does not hold the applied footprint yet.
+
+        @return True while an applied edit waits for its rewrite
+            (`_fp_rewrite_dirty`, `_fp_rewrite_pending`), while that rewrite
+            runs (`_fp_rewrite_in_flight`: `_flush_footprint_rewrite`
+            consumed the flags before the worker wrote, review M8 finding 3)
+            or after a rewrite that could not start (`_fp_file_stale`).
+        """
+        return bool(getattr(self, "_fp_rewrite_dirty", False) or getattr(self, "_fp_rewrite_pending", False)
+                    or getattr(self, "_fp_rewrite_in_flight", False) or getattr(self, "_fp_file_stale", False))
+
+    def _applied_package_geometry(self):
+        """@brief The package as APPLIED: the draft package with the applied pads, treatments and body.
+
+        @return A `PackageGeometry` (the package object itself when no draft
+            is pending), or None without a package.
+        @note The same fields `_project_state` saves as applied: a draft
+            never reaches the file, nor what is drawn as the file.
+        """
+        package = getattr(self, "package_geometry", None)
+        if package is None or getattr(self, "_fp_applied", None) is None:
+            return package
+        applied = self._applied_footprint_state()
+        changes = {}
+        if applied.get("package_pins") is not None and list(applied["package_pins"]) != list(package.pins):
+            changes["pins"] = list(applied["package_pins"])
+        if "package_exposed_pads" in applied and applied["package_exposed_pads"] != package.exposed_pads:
+            changes["exposed_pads"] = applied["package_exposed_pads"]
+        body = applied.get("package_body")
+        if body is not None and body != _package_body(package):
+            changes["body_length_mm"], changes["body_width_mm"] = float(body[0]), float(body[1])
+        return replace(package, **changes) if changes else package
+
+    def _refresh_3d_footprint_overlay(self) -> None:
+        """@brief Set the footprint overlay of the scene on screen, or remove it.
+
+        @note Built only while «Footprint sotto il modello» is checked, and
+            only for a scene that holds parts (an empty viewer gets no
+            footprint alone). Memoised on its source (the file's path, size,
+            content digest and offset, or the package's value) and on the
+            overlay the viewer still holds: `clear_preview` and another scene
+            owner drop it, and it is then rebuilt. A footprint that cannot be
+            read removes the overlay and says why in the log once.
+        """
+        button = getattr(self, "chk_footprint_overlay_3d", None)
+        set_overlay = self._viewer_tool("set_footprint_overlay")
+        held = self._viewer_tool("footprint_overlay")
+        if button is None or set_overlay is None or held is None or not button.isChecked():
+            return
+        keys = self._viewer_tool("part_keys")
+        if keys is None or not (keys() or ()):
+            self._3d_overlay_memo = None
+            if held() is not None:
+                set_overlay(None)
+            return
+        try:
+            source = self._footprint_overlay_source()
+        except (OSError, TypeError, ValueError) as exc:
+            # The applied anchor cannot give an offset: no overlay, said once.
+            source, error = None, str(exc)
+        else:
+            error = ""
+        data = None
+        if source is None:
+            key = ("none", error)
+        elif source[0] == "file":
+            try:
+                # Keyed on the CONTENT (review W5a, L10): size and mtime
+                # alone missed a rewrite of the same size within the
+                # timestamp resolution of the drive (FAT, network shares).
+                data = source[1].read_bytes()
+                key = ("file", str(source[1]), len(data), hashlib.blake2b(data, digest_size=16).hexdigest(),
+                       tuple(source[2]))
+            except OSError as exc:
+                source, key, error = None, ("none", str(exc)), str(exc)
+        else:
+            # Compared by value: the applied package (or the applied header /
+            # module parameters, review M8 finding 3) is rebuilt at each call
+            # while a draft is pending (`_applied_package_geometry`).
+            key = (source[0],)
+        by_value = key[0] in ("package", "params")
+        memo = getattr(self, "_3d_overlay_memo", None)
+        if memo is not None and memo[0] == key and (memo[1] is None or held() is memo[1]) \
+                and (not by_value or memo[2] is source[1] or memo[2] == source[1]):
+            return
+        from ..core.footprint_overlay import OverlayError, overlay_from_footprint_text, overlay_from_package
+        overlay = None
+        if source is not None:
+            try:
+                if source[0] == "file":
+                    overlay = overlay_from_footprint_text(data.decode("utf-8"), source[2])
+                elif source[0] == "package":
+                    overlay = overlay_from_package(source[1])
+                else:
+                    # The header or module footprint as the generator builds
+                    # it, in its own coordinates: no offset, as for a package.
+                    try:
+                        text = self._build_footprint(source[1]).render()
+                    except (TypeError, ValueError, ArithmeticError) as exc:
+                        raise ValueError(self._overlay_rebuild_failed_text(exc)) from exc
+                    overlay = overlay_from_footprint_text(text, (0.0, 0.0, 0.0))
+            except (OSError, UnicodeError, TypeError, ValueError, ArithmeticError, OverlayError) as exc:
+                overlay, error = None, str(exc)
+        if error and (memo is None or memo[0] != key):
+            self._append_log(self.i18n.text("Footprint sotto il modello non disponibile: {reason}").format(
+                reason=error))
+        set_overlay(overlay)
+        self._3d_overlay_memo = (key, overlay, source[1] if source is not None and by_value else None)
+
+    # ── Two-point measure (item 16) ─────────────────────────────────────────
+
+    def _apply_measure_choice(self) -> None:
+        """@brief Give the viewer the measure mode and the snapping the toolbar shows."""
+        measure = getattr(self, "chk_measure_3d", None)
+        snap = getattr(self, "chk_measure_snap_3d", None)
+        set_mode = self._viewer_tool("set_measure_mode")
+        set_snap = self._viewer_tool("set_measure_snap")
+        if measure is not None and set_mode is not None:
+            set_mode(measure.isChecked())
+        if snap is not None and set_snap is not None:
+            set_snap(snap.isChecked())
+        if measure is not None and snap is not None:
+            snap.setEnabled(measure.isChecked() and set_mode is not None)
+
+    def _on_measure_3d_toggled(self, checked: bool) -> None:
+        """@brief «Misura»: switch the viewer's two-point measure on or off.
+
+        @param checked True to measure.
+        @note A viewer without the tool (the placeholder, a stub) leaves the
+            toggle as the user set it and nothing is measured: the line says
+            nothing then.
+        """
+        self._apply_measure_choice()
+        self._refresh_3d_measure_line()
+
+    def _on_measure_mode_changed(self, enabled: bool) -> None:
+        """@brief Slot of `measure_mode_changed`: the toggle follows the viewer (a second Escape).
+
+        @param enabled True when the viewer measures now.
+        """
+        button = getattr(self, "chk_measure_3d", None)
+        if button is not None and button.isChecked() != bool(enabled):
+            button.setChecked(bool(enabled))
+
+    def _on_measure_snap_3d_toggled(self, checked: bool) -> None:
+        """@brief «Aggancia ai vertici»: the next measure points snap to the nearest mesh vertex.
+
+        @param checked True to snap.
+        """
+        set_snap = self._viewer_tool("set_measure_snap")
+        if set_snap is not None:
+            set_snap(bool(checked))
+
+    def _measure_text(self, reading) -> str:
+        """@brief The status-line text of a measure.
+
+        @param reading `Preview3DVtk.measure()`, or None without a point.
+        @return With two points: the distance, ΔX/ΔY/ΔZ and both heights
+            above the reference (the board's top face, or the seating plane
+            when the model holds no board); with one: its height and
+            «scegli il secondo punto»; with none, while measuring: how to
+            pick; '' otherwise.
+        """
+        measuring = self._viewer_tool("is_measure_mode")
+        if not isinstance(reading, dict) or not reading.get("points"):
+            on = measuring is not None and bool(measuring())
+            return self.i18n.text("Misura: clic su un punto del modello (Esc toglie la misura, un secondo Esc "
+                                  "esce dallo strumento).") if on else ""
+        board = reading.get("z_reference") == "board_top"
+        heights = [self._mm(value) for value in reading.get("heights_mm") or ()]
+        if not reading.get("complete"):
+            template = ("Misura: primo punto a {h} mm sopra la faccia superiore della scheda; scegli il "
+                        "secondo punto." if board else
+                        "Misura: primo punto a {h} mm sopra il piano di appoggio; scegli il secondo punto.")
+            return (self.i18n.text(template).format(h=heights[0] if heights else "?")
+                    + self._measure_estimate_suffix(reading))
+        template = ("Misura: distanza {d} mm · ΔX {dx} · ΔY {dy} · ΔZ {dz} mm · punti a {h1} e {h2} mm "
+                    "sopra la faccia superiore della scheda" if board else
+                    "Misura: distanza {d} mm · ΔX {dx} · ΔY {dy} · ΔZ {dz} mm · punti a {h1} e {h2} mm "
+                    "sopra il piano di appoggio")
+        text = self.i18n.text(template).format(
+            d=self._mm(reading["distance_mm"]), dx=self._mm(reading["dx_mm"]), dy=self._mm(reading["dy_mm"]),
+            dz=self._mm(reading["dz_mm"]), h1=heights[0] if heights else "?",
+            h2=heights[1] if len(heights) > 1 else "?")
+        return text + self._measure_estimate_suffix(reading)
+
+    def _measure_estimate_suffix(self, reading) -> str:
+        """@brief « · ≈ valori stimati: …» when a measured point lies on a body whose dimensions are estimated, else ''.
+
+        @param reading `Preview3DVtk.measure()`: `estimated_any` is True only
+            when the viewer knows one point's body carries estimated
+            dimensions (review 2026-11-21, D4-4). A point on a body read from
+            the documents, or of unknown provenance, adds nothing.
+        """
+        if not (isinstance(reading, dict) and reading.get("estimated_any") is True):
+            return ""
+        return " · " + self.i18n.text("≈ valori stimati: un punto è su un corpo con dimensioni stimate")
+
+    _NO_READING = object()
+
+    def _refresh_3d_measure_line(self, reading=_NO_READING) -> None:
+        """@brief Show the measure on the 3D status line, or hide the line.
+
+        @param reading The reading `measure_changed` carried; omitted, the
+            viewer's current `measure()` (a language change, a new scene).
+        """
+        label = getattr(self, "label_3d_measure", None)
+        if label is None:
+            return
+        if reading is self._NO_READING:
+            current = self._viewer_tool("measure")
+            reading = current() if current is not None else None
+        text = self._measure_text(reading)
+        label.setText(text)
+        label.setVisible(bool(text))
+
+    # ── Properties of one body (item 16) ────────────────────────────────────
+
+    #: Width, px, of the body panel beside the viewer: the footprint tab's
+    #: side column (`_build_footprint_side_panel`), one constant for the
+    #: three tabs since item 6 (`footprint_view.SIDE_PANEL_WIDTH_PX`).
+    PART_PANEL_WIDTH_3D = _SIDE_PANEL_WIDTH_PX
+
+    def _build_3d_part_panel(self) -> QWidget:
+        """@brief Build the non-modal panel of one body's properties, hidden until a body is asked for.
+
+        @return The panel: a title row with its close button and the shared
+            read-only `canvas_properties.PropertiesPanel` of the 2D canvases.
+        """
+        from .canvas_properties import EMPTY_TEXT, MIXED_PLACEHOLDER, PropertiesPanel
+        panel = QFrame()
+        panel.setFixedWidth(self.PART_PANEL_WIDTH_3D)
+        column = QVBoxLayout(panel)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(4)
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.addStretch(1)
+        close = QToolButton()
+        close.setIcon(self._asset_icon("cancel.svg"))
+        close.setAutoRaise(True)
+        close.setToolTip("Chiudi il pannello")
+        close.clicked.connect(self._hide_3d_part_panel)
+        header.addWidget(close)
+        column.addLayout(header)
+        # «Proprietà» as the footprint side panel's group (item 6): a
+        # collapsible group box, open, instead of a bold label.
+        from .collapsible_group import CollapsibleGroupBox
+        self.part_panel_3d_group = CollapsibleGroupBox("Proprietà", expanded=True)
+        group_column = QVBoxLayout(self.part_panel_3d_group.body)
+        group_column.setContentsMargins(0, 4, 0, 0)
+        self.part_panel_3d_fields = PropertiesPanel(mixed_placeholder=self.i18n.text(MIXED_PLACEHOLDER))
+        self.part_panel_3d_fields.set_empty(self.i18n.text(EMPTY_TEXT))
+        group_column.addWidget(self.part_panel_3d_fields)
+        column.addWidget(self.part_panel_3d_group)
+        column.addStretch(1)
+        panel.hide()
+        self.part_panel_3d = panel
+        #: Part key the panel describes (`Preview3DVtk.part_keys`), or None.
+        self._part_panel_3d_key = None
+        return panel
+
+    def _show_3d_part_panel(self, key) -> None:
+        """@brief Show the panel for one body of the scene («Proprietà elemento…» of its menu).
+
+        @param key Part key of the viewer.
+        """
+        panel = getattr(self, "part_panel_3d", None)
+        if panel is None:
+            return
+        self._part_panel_3d_key = key
+        #: The component uid of the body shown (`Preview3DVtk.part_uid`), ""
+        #: for a named part or a scene without identities: the row key alone
+        #: may name ANOTHER body after a regeneration (review W5a, L9).
+        self._part_panel_3d_uid = self._3d_part_uid(key)
+        panel.show()
+        self._refresh_3d_part_panel()
+
+    def _3d_part_uid(self, key) -> str:
+        """The valid component uid the scene declares for part `key`, or '' (named part, no identities, closed viewer)."""
+        part_uid = self._viewer_tool("part_uid")
+        if part_uid is None or type(key) is not int:
+            return ""
+        try:
+            return valid_component_uid(part_uid(key))
+        except RuntimeError:
+            return ""  # the viewer was destroyed meanwhile
+
+    def _3d_scene_identities(self):
+        """@brief Whether the scene on screen can say that a component uid is gone.
+
+        @return None when there is nothing to judge: no part at all (a
+            cleared or empty scene, a closed viewer) or no way to list the
+            parts; True when the scene identifies its components -- some row
+            declares a uid (the viewer declares all or none,
+            `Preview3DVtk._scene_uids`), or the scene holds no component row
+            at all, so no uid can be in it; False when its component rows
+            carry no uid (an older preview file), or when the viewer has no
+            `part_keys`/`part_uid` tool to ask (a stub, an older viewer): the
+            row key is all there is.
+        @note Review R1, L5: the docstring said None for a viewer without
+            those tools while the code answered False; the code is the
+            contract (a viewer that cannot name uids keeps the row-key
+            fallback, as an older preview file does).
+        @note Review M8, finding 2: `clear_preview` empties the identities at
+            every parameter edit; read as «uid gone», it closed the body
+            panel each time. Asked through the public viewer API only.
+        """
+        keys_tool = self._viewer_tool("part_keys")
+        part_uid = self._viewer_tool("part_uid")
+        if keys_tool is None or part_uid is None:
+            return False
+        try:
+            keys = tuple(keys_tool() or ())
+            if not keys:
+                return None
+            rows = [key for key in keys if type(key) is int]
+            return not rows or any(part_uid(key) for key in rows)
+        except RuntimeError:
+            return None  # the viewer was destroyed meanwhile
+
+    def _hide_3d_part_panel(self) -> None:
+        """@brief Close the body panel (its close button, a project switch)."""
+        panel = getattr(self, "part_panel_3d", None)
+        self._part_panel_3d_key = None
+        self._part_panel_3d_uid = ""
+        if panel is not None:
+            panel.hide()
+
+    def _3d_part_name(self, key) -> str:
+        """@brief The name a part is shown with: its component's name, the object name, or «?».
+
+        @param key Part key of the viewer.
+        """
+        if type(key) is int:
+            row, how = self._component_row_for_scene_key(key)
+            if row is not None and how != self.SCENE_ROW_UNKNOWN:
+                return str(self._photo_rows[row].get("name") or "").strip() or "?"
+            return "?"
+        return str(key)
+
+    def _3d_part_fields(self, key, summary) -> list:
+        """@brief The read-only fields of the body panel for one `part_summary`.
+
+        @param key Part key of the viewer.
+        @param summary `Preview3DVtk.part_summary(key)`.
+        @return `FieldSpec` list: sizes, height span with its reference, where
+            the solid comes from, the model file, the height's status
+            («stimata» when the project calls it an estimate), the view state
+            and, for a magenta body, why. The uid is never shown.
+        """
+        from .canvas_properties import FieldSpec
+        tx = self.i18n.text
+        fields = []
+
+        def line(field: str, label: str, value) -> None:
+            """Append one read-only row; a value of None is left out."""
+            if value not in (None, ""):
+                fields.append(FieldSpec(field, tx(label), "readonly", str(value)))
+
+        if summary.get("size_x_mm") is not None:
+            line("size", "Dimensioni", f"{self._mm(summary['size_x_mm'])} × {self._mm(summary['size_y_mm'])} × "
+                                       f"{self._mm(summary['size_z_mm'])} mm")
+            board = summary.get("z_reference") == "board_top"
+            line("heights", "Altezze", tx("da {low} a {high} mm dalla faccia superiore della scheda" if board else
+                                        "da {low} a {high} mm dal piano di appoggio").format(
+                low=self._mm(summary["z_min_mm"]), high=self._mm(summary["z_max_mm"])))
+        provenance = summary.get("provenance") or {}
+        sources = {"kicad_library": "Modello della libreria KiCad",
+                   "approximation": "Forma ricavata dall'ingombro misurato",
+                   "parametric_preview": "Anteprima approssimata (prima della generazione)"}
+        source = provenance.get("source")
+        line("source", "Provenienza", tx(sources[source]) if source in sources else None)
+        model = provenance.get("model_path")
+        line("model", "File del modello", Path(str(model)).name if model else None)
+        estimated = provenance.get("height_estimated")
+        if estimated is not None:
+            status = tx("stimata") if estimated else tx("dichiarata")
+            origin = provenance.get("height_source")
+            line("height", "Altezza", f"{status} ({origin})" if origin else status)
+        if summary.get("visible") is False:
+            state = tx("nascosto")
+        elif isinstance(summary.get("opacity"), (int, float)) and summary["opacity"] < 1.0:
+            state = tx("trasparente")
+        else:
+            state = tx("visibile")
+        line("state", "Vista", state)
+        line("magenta", "Nota", self._magenta_reason_text(key))
+        return fields
+
+    def _step_scene_on_its_way(self) -> bool:
+        """@brief Whether a new STEP scene is being produced now: a generation or STEP worker runs, or a mesh is being prepared or drawn.
+
+        @return True while the generation worker or the STEP regeneration
+            worker runs, or a generated mesh is being prepared off the GUI
+            thread (`_mesh_request`) or rendered (`_pending_3d_render`,
+            `_rendering_3d`); False otherwise.
+        @note Review R3, L3: the body panel says «Modello STEP in
+            aggiornamento» (STEP model updating) only while this is True.
+            When the worker ends, failed or not, `_track_background_work`
+            refreshes the panel; when the mesh preparation and the render
+            end (also a failed render, a stale answer dropped, a queued
+            render discarded), `_show_3d_loading(False)` does (review of M12,
+            finding 4), so the text never outlives the job.
+        """
+        cad3d = getattr(self, "_cad3d_worker", None)
+        if cad3d is not None and cad3d.isRunning():
+            return True
+        # A generation counts only when it will produce a STEP: with the STEP
+        # deferred (`body` None) it writes the footprint alone (review of
+        # M12, finding 4).
+        worker = getattr(self, "_worker", None)
+        if worker is not None and worker.isRunning() and getattr(worker, "body", True) is not None:
+            return True
+        return (getattr(self, "_mesh_request", None) is not None
+                or getattr(self, "_pending_3d_render", None) is not None
+                or bool(getattr(self, "_rendering_3d", False)))
+
+    def _3d_viewer_closed(self) -> bool:
+        """@brief Whether the STEP viewer is closed or destroyed, so it will show no scene again.
+
+        @return True for a viewer whose `is_closed` says so, or whose Qt
+            object was deleted; False for an open viewer, the placeholder and
+            a stand-in without `is_closed`.
+        """
+        from PyQt6 import sip
+        viewer = getattr(self, "preview_3d", None)
+        if isinstance(viewer, sip.simplewrapper) and sip.isdeleted(viewer):
+            return True
+        is_closed = self._viewer_tool("is_closed")
+        if is_closed is None:
+            return False
+        try:
+            return bool(is_closed())
+        except RuntimeError:
+            return True  # the viewer was destroyed meanwhile
+
+    def _refresh_3d_part_panel_soon(self) -> None:
+        """Refresh the body panel on the next event-loop turn (a worker ended: `isRunning()` is false by then)."""
+        QTimer.singleShot(0, self._refresh_3d_part_panel)
+
+    def _refresh_3d_part_panel(self) -> None:
+        """@brief Bring the body panel in line with the scene: the part's values, or why there are none.
+
+        @note A body shown by its uid is followed by it: after a regeneration
+            that deleted or reordered rows its new row key is looked up
+            (`Preview3DVtk.part_key_for_uid`), and when a scene that
+            IDENTIFIES its components no longer has it the panel closes with
+            a line in the log (review W5a, L9).
+        @note Review M8, finding 2: a scene with nothing to judge -- empty or
+            just cleared (`clear_preview` at every parameter edit drops the
+            identities until the next scene) -- keeps the uid and shows the
+            panel's empty text; the same body coming back is shown again. A
+            scene whose components carry no uid (an older preview file) keeps
+            the row-key fallback (`_3d_scene_identities`).
+        """
+        panel = getattr(self, "part_panel_3d", None)
+        fields = getattr(self, "part_panel_3d_fields", None)
+        key = getattr(self, "_part_panel_3d_key", None)
+        if panel is None or fields is None or panel.isHidden() or key is None:
+            return
+        if self._3d_viewer_closed():
+            # A closed viewer shows no scene again: nothing to wait for (review
+            # R3, L3), whatever the part -- also one without a uid, a named
+            # part or an older scene (review of M12, finding 5).
+            self._hide_3d_part_panel()
+            return
+        uid = getattr(self, "_part_panel_3d_uid", "")
+        identities = self._3d_scene_identities() if uid else False
+        if identities is None:
+            # Nothing to judge (a scene being regenerated, or none yet): the
+            # body is not said gone, the panel waits for the next scene
+            # (review R1, L5).
+            if self._step_scene_on_its_way():
+                fields.set_empty(self.i18n.text(
+                    "Modello STEP in aggiornamento: i valori del corpo scelto tornano quando il modello è di "
+                    "nuovo sullo schermo."))
+            else:
+                # No update running (a failed regeneration, an edit that only
+                # cleared the scene): the plain empty text, never a promise
+                # that nothing keeps (review R3, L3). The uid is kept, so the
+                # same body coming back is shown again.
+                from .canvas_properties import EMPTY_TEXT
+                fields.set_empty(self.i18n.text(EMPTY_TEXT))
+            return
+        if identities:
+            key_for_uid = self._viewer_tool("part_key_for_uid")
+            try:
+                found = key_for_uid(uid) if key_for_uid is not None else None
+            except RuntimeError:
+                found = None
+            if type(found) is not int:
+                self._hide_3d_part_panel()
+                self._append_log(self.i18n.text("Il corpo scelto non è più nel modello sullo schermo."))
+                return
+            key = self._part_panel_3d_key = found
+        summarize = self._viewer_tool("part_summary")
+        summary = summarize(key) if summarize is not None else None
+        if not summary:
+            fields.set_empty(self.i18n.text("Il corpo scelto non è più nel modello sullo schermo."))
+            return
+        fields.set_fields(self._3d_part_fields(key, summary), self._3d_part_name(key), subject=("part", key))
+
+    @staticmethod
+    def _mm(value: float) -> str:
+        """A length in mm with two decimals; a rounded «-0.00» is written «0.00»."""
+        text = f"{float(value):.2f}"
+        return "0.00" if text == "-0.00" else text
+
+    def _envelope_text(self, bounds) -> str:
+        """@brief The line that tells the overall envelope of the model on screen.
+
+        @param bounds `PartBounds` of `Preview3DVtk.model_bounds`.
+        @return Translated sentence: sizes along X, Y, Z and the height above
+            the board's top face, or above the seating plane (the model's
+            Z=0) when the model holds no board.
+        """
+        # Compared by value: the constants live in the viewer module, which
+        # loads VTK and is not imported for a label.
+        template = ("Ingombro del modello: {x} × {y} × {z} mm · {h} mm sopra la faccia "
+                    "superiore della scheda"
+                    if bounds.z_reference == "board_top" else
+                    "Ingombro del modello: {x} × {y} × {z} mm · {h} mm sopra il piano di appoggio")
+        return self.i18n.text(template).format(
+            x=self._mm(bounds.size_x_mm), y=self._mm(bounds.size_y_mm),
+            z=self._mm(bounds.size_z_mm), h=self._mm(max(0.0, bounds.z_max_mm)))
+
+    def _part_size_text(self, key) -> str:
+        """@brief Size and height span of one part, for its menu header.
+
+        @param key Part key of the viewer (component row or object name).
+        @return Translated line, empty when the viewer cannot measure the part.
+        """
+        measure = self._viewer_tool("part_bounds")
+        bounds = measure(key) if measure is not None else None
+        if bounds is None:
+            return ""
+        template = ("{x} × {y} × {z} mm · da {low} a {high} mm dalla faccia superiore della scheda"
+                    if bounds.z_reference == "board_top" else
+                    "{x} × {y} × {z} mm · da {low} a {high} mm dal piano di appoggio")
+        return self.i18n.text(template).format(
+            x=self._mm(bounds.size_x_mm), y=self._mm(bounds.size_y_mm),
+            z=self._mm(bounds.size_z_mm), low=self._mm(bounds.z_min_mm),
+            high=self._mm(bounds.z_max_mm))
+
+    def _magenta_cause(self, key):
+        """@brief Why the body of a component row is drawn magenta, if it is.
+
+        @param key Part key of the viewer; only an int (a component row) can
+            be a magenta body.
+        @return `MAGENTA_IMPORT_FAILED` (the chosen model could not be
+            imported: declared by the viewer's provenance), `MAGENTA_NO_MODEL`
+            (no KiCad library model was found, read only while the body on
+            screen is not a library model), or None.
+        @note The status of the library model match is the one the SCENE was
+            written with (`part_provenance(key)["model_status"]`): after a
+            project is reopened with an older preview file, the rows can
+            describe another set of bodies than the scene on screen. Only a
+            preview file written before that field existed (`model_status`
+            None, «not told») falls back to `model_match.status` of the row;
+            every edit of the components clears the generated scene
+            (`_invalidate_generated_mesh`), so within one session the rows
+            and such a scene agree.
+        @note Declared attributes only, never the name, the kind or the
+            colour of the component.
+        """
+        provenance_of = self._viewer_tool("part_provenance")
+        if type(key) is not int or provenance_of is None:
+            return None
+        provenance = provenance_of(key)
+        if not provenance:
+            return None
+        if provenance.get("model_import_failed"):
+            return self.MAGENTA_IMPORT_FAILED
+        status = provenance.get("model_status")
+        if status is None:
+            # FALLBACK for a preview file without the declared status.
+            rows = getattr(self, "_photo_rows", None) or []
+            match = rows[key].get("model_match") if 0 <= key < len(rows) else None
+            status = match.get("status") if isinstance(match, dict) else None
+        if (status == self.MODEL_MATCH_UNRESOLVED
+                and provenance.get("source") != "kicad_library"):
+            return self.MAGENTA_NO_MODEL
+        return None
+
+    def _magenta_reason_text(self, key) -> str:
+        """@brief The sentence that says why one body is magenta.
+
+        @param key Part key of the viewer.
+        @return Translated sentence, empty for a body that is not magenta.
+        """
+        cause = self._magenta_cause(key)
+        if cause == self.MAGENTA_NO_MODEL:
+            return self.i18n.text(
+                "Corpo magenta: nessun modello della libreria KiCad trovato per questo componente.")
+        if cause == self.MAGENTA_IMPORT_FAILED:
+            error = (self._viewer_tool("part_provenance")(key) or {}).get("model_import_error")
+            text = self.i18n.text("Corpo magenta: il modello KiCad scelto non è stato importato.")
+            # FreeCAD's own words (English), when it gave any.
+            return f"{text} ({error})" if error else text
+        return ""
+
+    def _refresh_3d_scene_info(self) -> None:
+        """@brief Bring the lines that describe the scene on screen in line with it.
+
+        @note Envelope of the model, notice about magenta bodies and the
+            «Mostra tutto» button. Called after every scene change (the viewer
+            has no signal for it), on `part_states_changed` for the button, and
+            on a language change: both texts are composed here.
+        """
+        self._refresh_3d_view_tools()
+        # Items 16 and 18: the overlay follows the scene, the measure line and
+        # the body panel are composed texts (language change).
+        self._refresh_3d_footprint_overlay()
+        self._refresh_3d_measure_line()
+        envelope = getattr(self, "label_3d_envelope", None)
+        notice = getattr(self, "label_3d_magenta_notice", None)
+        if envelope is None or notice is None:
+            return  # the tab is still being built
+        measure = self._viewer_tool("model_bounds")
+        bounds = measure() if measure is not None else None
+        envelope.setText("" if bounds is None else self._envelope_text(bounds))
+        envelope.setVisible(bounds is not None)
+        keys = self._viewer_tool("part_keys")
+        causes = [self._magenta_cause(key) for key in ((keys() if keys is not None else ()) or ())]
+        no_model = causes.count(self.MAGENTA_NO_MODEL)
+        failed = causes.count(self.MAGENTA_IMPORT_FAILED)
+        if not no_model and not failed:
+            notice.setText("")
+            notice.hide()
+            return
+        parts = [self.i18n.text("Corpi disegnati in magenta: {count}.").format(count=no_model + failed)]
+        if no_model:
+            parts.append(self.i18n.text(
+                "Nessun modello della libreria KiCad trovato: {count}.").format(count=no_model))
+        if failed:
+            parts.append(self.i18n.text(
+                "Modello KiCad scelto ma non importabile: {count}.").format(count=failed))
+        parts.append(self.i18n.text(
+            "Clic destro sul corpo e «Cambia modello KiCad...» per sceglierne un altro, poi "
+            "rigenera il modello STEP."))
+        notice.setText(" ".join(parts))
+        notice.show()
+
+    def _add_part_header_lines(self, menu, key) -> None:
+        """@brief Add the disabled lines under a part menu's name: size, magenta reason.
+
+        @param menu The menu being built.
+        @param key Part key of the viewer.
+        """
+        for text in (self._part_size_text(key), self._magenta_reason_text(key)):
+            if text:
+                line = menu.addAction(text)
+                line.setEnabled(False)
+
+    def _add_part_view_actions(self, menu, key) -> bool:
+        """@brief Add «Nascondi», «Isola», «Trasparente» and «Mostra tutto» for one part.
+
+        @param menu The menu being built.
+        @param key Part key of the viewer (component row or object name).
+        @return False, with nothing added, when the viewer has no view tools
+            or the part is not in the scene on screen.
+        @note They change the view only, never the model: «Elimina dal
+            modello STEP» of a component is another command.
+        """
+        keys = self._viewer_tool("part_keys")
+        if (keys is None or key not in (keys() or ())
+                or self._viewer_tool("set_part_visible") is None):
+            return False
+        viewer = self.preview_3d
+        if menu.actions():
+            menu.addSeparator()
+        hide = menu.addAction(self.i18n.text("Nascondi"))
+        hide.triggered.connect(lambda: viewer.set_part_visible(key, False))
+        isolate = menu.addAction(self.i18n.text("Isola"))
+        isolate.triggered.connect(lambda: viewer.isolate_part(key))
+        ghost = menu.addAction(self.i18n.text("Trasparente"))
+        ghost.setCheckable(True)
+        ghost.setChecked(float(viewer.part_opacity(key) or 1.0) < 1.0)
+        ghost.triggered.connect(lambda checked: viewer.set_part_opacity(
+            key, self.GHOST_OPACITY_3D if checked else 1.0))
+        show_all = menu.addAction(self.i18n.text("Mostra tutto"))
+        show_all.setEnabled(self._3d_parts_altered())
+        show_all.triggered.connect(self._show_all_3d_parts)
+        # Item 16: sizes, heights and provenance in the side panel, with the
+        # 2D canvases' own words for an element's properties.
+        if self._viewer_tool("part_summary") is not None:
+            menu.addSeparator()
+            properties = menu.addAction(self.i18n.text("Proprietà elemento…"))
+            properties.triggered.connect(lambda: self._show_3d_part_panel(key))
+        return True
+
+    def _show_part_menu(self, key, position, note: str = "") -> None:
+        """@brief Right-click menu on a part that is no table row: board, contact, text.
+
+        @param key Object name of the part (a str key of the viewer), or the
+            int key of a component body the table does not hold (a scene
+            drawn from other rows than the current ones).
+        @param position Screen position of the menu.
+        @param note Translated sentence shown as a disabled line under the
+            header (why the component commands are missing), or "".
+        @note Only the view entries: a body without a table row has no
+            metadata for the component commands to act on. Such a body has
+            no name either, so its header is «?», as a nameless component's.
+        """
+        menu = QMenu(self)
+        header = menu.addAction("?" if type(key) is int else str(key))
+        header.setEnabled(False)
+        if note:
+            line = menu.addAction(note)
+            line.setEnabled(False)
+        self._add_part_header_lines(menu, key)
+        try:
+            if self._add_part_view_actions(menu, key):
+                menu.exec(position)
+        finally:
+            menu.deleteLater()
+
+    def _show_3d_background_menu(self, position) -> None:
+        """@brief Right click on the empty background: «Mostra tutto», only when it has work to do.
+
+        @param position Screen position of the menu.
+        """
+        if not self._3d_parts_altered():
+            return  # as before: the right button stays VTK's
+        menu = QMenu(self)
+        show_all = menu.addAction(self.i18n.text("Mostra tutto"))
+        show_all.triggered.connect(self._show_all_3d_parts)
+        try:
+            menu.exec(position)
+        finally:
+            menu.deleteLater()
+
+    def _on_viewer_right_click(self, position, global_position, stamp) -> None:
+        """@brief A still right click reached the viewer: serve what its own menu does not.
+
+        @param position Pointer position in the viewer, widget coordinates.
+        @param global_position The same point on the screen.
+        @param stamp `_component_menu_stamp` before the viewer saw the click.
+        @note The viewer opens the component menu by itself; when it did
+            (the stamp moved) nothing is left to do. Otherwise the part under
+            the pointer decides: a component the viewer did not announce still
+            gets its menu, any other part the part menu, the background
+            «Mostra tutto» when something is hidden or translucent.
+        """
+        if stamp != self._component_menu_stamp:
+            return
+        part_at = self._viewer_tool("part_at")
+        if part_at is None:
+            return
+        try:
+            key = part_at(position.x(), position.y())
+        except RuntimeError:
+            return  # the viewer was destroyed meanwhile
+        if type(key) is int:
+            self._show_component_menu(key, global_position)
+        elif isinstance(key, str):
+            self._show_part_menu(key, global_position)
+        else:
+            self._show_3d_background_menu(global_position)
+
+    def _on_viewer_tooltip(self, position, global_position) -> bool:
+        """@brief Tooltip request over the viewer: say why the body under the pointer is magenta.
+
+        @param position Pointer position in the viewer, widget coordinates.
+        @param global_position The same point on the screen.
+        @return True when a tooltip was shown; False leaves the request to Qt.
+        """
+        part_at = self._viewer_tool("part_at")
+        if part_at is None:
+            return False
+        try:
+            text = self._magenta_reason_text(part_at(position.x(), position.y()))
+        except RuntimeError:
+            return False  # the viewer was destroyed meanwhile
+        if not text:
+            return False
+        from PyQt6.QtWidgets import QToolTip
+        QToolTip.showText(global_position, text, self.preview_3d)
+        return True
 
     def _set_component_visibility(self, row: int, visible: bool) -> None:
         """@brief Include or exclude a component from the solid, without losing it.
@@ -34099,18 +42899,17 @@ class MainWindow(QMainWindow):
             items, so switching it on and off cannot change the framing.
             Shared by `_fit_preview` and by the view's resize refit
             (`FootprintView.set_framing_provider`).
+        @note The items framed are the ones of THE framing rule of both
+            canvases, `canvas_measure.bounds_without_measures` (review R2 of
+            2026-11-19, L6: this method wrote the «measures and cross-probe
+            outlines are never framed» rule out a second time). CONTRACT
+            CHANGED: a scene holding only those overlay items frames nothing
+            (None), where the old fallback to `itemsBoundingRect` framed the
+            overlay itself.
         """
-        from .canvas_measure import MEASURE_ITEM_ROLE
-        rect = None
-        for item in self.preview_scene.items():
-            # The measures (an overlay) never change the framing.
-            if item.data(MEASURE_ITEM_ROLE):
-                continue
-            bounds = item.sceneBoundingRect()
-            rect = bounds if rect is None else rect.united(bounds)
-        if rect is None or rect.isEmpty():
-            rect = self.preview_scene.itemsBoundingRect()
-        if rect.isEmpty():
+        from .canvas_measure import bounds_without_measures
+        rect = bounds_without_measures(self.preview_scene)
+        if rect.isNull() or rect.isEmpty():
             return None
         return rect.adjusted(-12, -12, 12, 12)
 
@@ -34190,8 +42989,15 @@ class MainWindow(QMainWindow):
         """
         key = str(number).strip()
         text = tx("Pin {number}", number=key)
-        for entry in self.pinout or ():
-            if isinstance(entry, dict) and str(entry.get("pin", "")).strip() == key:
+        # The pinout is keyed by the APPLIED numbers, the preview draws the
+        # draft's (review 2026-11-19, H1): a pad renumbered by the draft is
+        # looked up under its applied number, and a number the draft moved
+        # to another pad names no pinout row for this one.
+        renames = self._fp_pad_renames()
+        applied = {new: old for old, new in renames.items()}
+        lookup = applied.get(key, None if key in renames else key)
+        for entry in self.pinout or () if lookup is not None else ():
+            if isinstance(entry, dict) and str(entry.get("pin", "")).strip() == lookup:
                 name = str(entry.get("name") or "").strip()
                 if name:
                     text = tx("Pin {number}: {name}", number=key, name=name)
@@ -34358,8 +43164,11 @@ class MainWindow(QMainWindow):
             tip = self._pad_tooltip(placement.number)
             if copper is not None:
                 copper.setToolTip(tip)
+                # Not a pick target: only lets a click say why (defect 6).
+                copper.setData(self._FP_GENERATED_PAD_ROLE, str(placement.number))
 
             number = self.preview_scene.addSimpleText(placement.number)
+            number.setData(self._FP_GENERATED_PAD_ROLE, str(placement.number))
             number.setToolTip(tip)
             number.setBrush(QBrush(QColor(BASE)))
             font = number.font()
@@ -34477,6 +43286,10 @@ class MainWindow(QMainWindow):
             chosen and validated like the footprint part of «Generate»
             (package, castellated module or pin header); None when the fields
             do not make a valid footprint.
+        @note The outcome is written in the mounting error label, except
+            inside `_quiet_preview_params` (a reader that only compares the
+            inputs): a build error the drawer reported is not wiped by a
+            lookup (review R3, M1).
         @note User, 2026-09-25: reopening a generated project showed an empty
             preview, because only a generation of THIS session set
             `_last_params`. The fields restored with the project are the ones
@@ -34494,6 +43307,7 @@ class MainWindow(QMainWindow):
         """
         if self._unread_pads_block():
             return None
+        quiet = self.__dict__.get("_preview_params_quiet", False)
         try:
             params = (
                 self.package_geometry if self.package_geometry is not None else
@@ -34503,9 +43317,10 @@ class MainWindow(QMainWindow):
             )
             params.validate()
             params = self._host_footprint_params(params)
-            self._set_mounting_error("")
+            if not quiet:
+                self._set_mounting_error("")
         except (ValueError, TypeError) as exc:
-            if self.combo_mounting.currentData() in {"headers", "headers_square"}:
+            if not quiet and self.combo_mounting.currentData() in {"headers", "headers_square"}:
                 self._set_mounting_error(str(exc))
             # Incomplete fields or inconsistent project state: no
             # drawing, never an exception out of a Qt handler.
@@ -34543,6 +43358,14 @@ class MainWindow(QMainWindow):
     def _draw_preview_scene(self) -> None:
         """@brief The body of `_draw_preview`: clear and draw the scene for the current parameters."""
         params = self._preview_params()
+        # A redraw inside a memoised probe operation: the inputs are read
+        # again afterwards, never from before the redraw (review of M12, 7).
+        self._preview_inputs_memo = _NO_MEMO
+        # The inputs this redraw builds from, as a value snapshot: the record
+        # `_after_preview_drawn` keeps for `_probe_footprint_drawn` (review
+        # R3, M1). A copy, so a package or draft edited in place afterwards
+        # no longer compares equal to what was drawn.
+        self._fp_drawing_inputs = self._preview_inputs_snapshot(params)
         block_label = getattr(self, "label_preview_footprint_block", None)
         if block_label is not None:
             # Unread pad positions (PADNULL H1): `_preview_params` drew
@@ -34882,6 +43705,12 @@ class MainWindow(QMainWindow):
         value = self._ask_measure_value(current)
         if value is None or abs(value - current) < 5e-4:
             return False
+        # The other body side and the orientation were read from the package
+        # the question was asked on; an analysis may replace it while the
+        # modal runs (review R1, M1): the answer is dropped, never merged.
+        if self._package_changed_during_modal(package, self._modal_package_changed_text(
+                self.i18n.text("Modifica quota"))):
+            return False
         value = round(float(value), 6)
         if not MIN_LENGTH_MM <= value <= MAX_LENGTH_MM:
             self._draw_feedback_toast(self.i18n.text("Quota scartata."), self.i18n.text(
@@ -34893,10 +43722,85 @@ class MainWindow(QMainWindow):
         except (TypeError, ValueError) as exc:
             self._draw_feedback_toast(self.i18n.text("Quota scartata."), str(exc))
             return False
+        if not self._edit_footprint_draft({"package_body": body}):
+            # Refused or discarded (review R3, L4): the log never tells a
+            # change the draft did not take.
+            return False
         self._append_log(self.i18n.text("Footprint: corpo portato a {length:.2f} x {width:.2f} mm "
                                         "(quota scritta a mano, pad fermi).").format(
                                             length=body[0], width=body[1]))
-        return self._edit_footprint_draft({"package_body": body})
+        return True
+
+    #: Preview z of the thermal vias and of the paste windows: above the
+    #: land they sit in (pads 0, hole outlines 1), under the numbers (5).
+    _FP_VIA_Z = 1.2
+    _FP_PASTE_Z = 1.4
+
+    def _draw_exposed_pad_pads(self, built, pin_count: int, mm_to_px: float) -> None:
+        """@brief Draw the paste windows and thermal vias the exposed-pad writer added, on their layers.
+
+        @param built The footprint `build_package` built for this preview, or None.
+        @param pin_count Number of package pins: the writer adds its pads
+            after them (`fp.pads[i]` is pin i below this index).
+        @param mm_to_px Scene scale.
+        @note Paste windows (F.Paste only, unnumbered) are drawn in the paste
+            colour on the «F.Paste» layer, translucent so the land's copper
+            shows under them; vias as copper discs with their hole on the
+            «Pad (rame)» and «Fori» layers. The back copy of a land (B.Cu)
+            lies exactly under the front land and is not drawn. None of these
+            items is a pick target (no `PAD_KEY_ROLE`): a click reaches the
+            land under them, which carries the treatment.
+        """
+        if built is None:
+            return
+        extras = [pad for pad in built.pads[pin_count:] if getattr(pad, "exposed_pad_role", None)]
+        if not extras:
+            return
+        from PyQt6.QtWidgets import QGraphicsPathItem
+        from .footprint_view import HoledEllipseItem, add_hole_outline
+        self._begin_preview_layer("pads")
+        for pad in extras:
+            if pad.exposed_pad_role[0] != "thermal_via":
+                continue
+            x, y = pad.at[0] * mm_to_px, pad.at[1] * mm_to_px
+            size = float(pad.size[0]) * mm_to_px
+            item = HoledEllipseItem(x - size / 2, y - size / 2, size, size)
+            self.preview_scene.addItem(item)
+            item.setPen(self._fp_pad_pen(False))
+            item.setBrush(QBrush(QColor(BLUE)))
+            item.setZValue(self._FP_VIA_Z)
+            drill = float(pad.drill or 0.0) * mm_to_px
+            tip = self.i18n.text("Via termica del pad esposto {number}: foro {drill} mm, diametro {diameter} mm.").format(
+                number=pad.exposed_pad_role[1], drill=self._mm(pad.drill or 0.0), diameter=self._mm(pad.size[0]))
+            item.setToolTip(tip)
+            if drill > 0:
+                item.set_hole(QPointF(x, y), (drill, drill))
+                hole = add_hole_outline(self.preview_scene, QPointF(x, y), (drill, drill),
+                                        QPen(QColor(SURFACE1)), self._FP_VIA_Z + 0.05)
+                hole.setToolTip(tip)
+        self._end_preview_layer()
+        self._begin_preview_layer("F.Paste")
+        paste = QColor(_PASTE_COLOUR)
+        paste.setAlphaF(_PASTE_ALPHA)
+        for pad in extras:
+            if pad.exposed_pad_role[0] != "paste_window":
+                continue
+            x, y = pad.at[0] * mm_to_px, pad.at[1] * mm_to_px
+            w, h = float(pad.size[0]) * mm_to_px, float(pad.size[1]) * mm_to_px
+            radius = min(w, h) * float(pad.roundrect_rratio or 0.0)
+            path = QPainterPath()
+            path.addRoundedRect(QRectF(x - w / 2, y - h / 2, w, h), radius, radius)
+            # Built in Python, never by `scene.addPath` (stale-wrapper rule).
+            item = QGraphicsPathItem(path)
+            self.preview_scene.addItem(item)
+            item.setTransformOriginPoint(x, y)
+            item.setRotation(-float(pad.rotation or 0.0))  # KiCad is counter-clockwise, Qt clockwise.
+            item.setPen(QPen(Qt.PenStyle.NoPen))
+            item.setBrush(QBrush(paste))
+            item.setZValue(self._FP_PASTE_Z)
+            item.setToolTip(self.i18n.text("Finestra di pasta del pad esposto {number}: {x} × {y} mm.").format(
+                number=pad.exposed_pad_role[1], x=self._mm(pad.size[0]), y=self._mm(pad.size[1])))
+        self._end_preview_layer()
 
     def _draw_preview_package(self, package: PackageGeometry) -> None:
         """@brief Draw package copper shapes and drill openings as exported to KiCad."""
@@ -35041,6 +43945,9 @@ class MainWindow(QMainWindow):
                 if label is not None:
                     label.setData(PAD_PART_ROLE, pad_index)
         self._end_preview_layer()
+        # The pads an exposed-pad treatment adds (item 11), drawn on their
+        # own layers: paste windows as paste, never as copper.
+        self._draw_exposed_pad_pads(built, len(pins), mm_to_px)
         left, top, right, bottom = [value * mm_to_px for value in extent]
         self._draw_grid(mm_to_px, body_l, body_w, margin,
                         x0=-body_l / 2, y0=-body_w / 2,
@@ -35067,6 +43974,12 @@ class MainWindow(QMainWindow):
 
         @param token "header:<number>" or "package:<index>:<number>"; a
             package pad of a header-mounted part edits the header pad.
+        @note CONTRACT CHANGED (2026-11-19, item 8): a package pad opens its
+            context menu (`_footprint_pad_context_menu`: properties first,
+            then turn, duplicate, copy, delete, «Crea serie…», «Rinumera
+            pad…»), as a drawing does; before, the pad dialog opened at once.
+            A pin-header pad and a header-mounted part's land still open
+            their own dialog: they have no list to add to or delete from.
         """
         parts = str(token).split(":", 2)
         if parts[0] == "header" and len(parts) == 2:
@@ -35075,7 +43988,7 @@ class MainWindow(QMainWindow):
             if self._host_header_lands_apply():
                 self._edit_header_pad(parts[2])
             else:
-                self._edit_package_pad(int(parts[1]))
+                self._footprint_pad_context_menu(int(parts[1]))
 
     def _edited_pad_reference(self) -> tuple:
         """@brief Pad diameter and drill the pad editor compares with.
@@ -35574,9 +44487,12 @@ class MainWindow(QMainWindow):
             origin = self._add_origin_actions(menu, scene_point)
             menu.addSeparator()
             anchor = self._add_anchor_actions(menu, scene_point)
+            menu.addSeparator()
+            pads = self._add_pad_actions(menu, scene_point)
             chosen = menu.exec(global_pos)
             origin(chosen)
             anchor(chosen)
+            pads(chosen)
         finally:
             # Deferred, so the chosen action is still valid above (review 2026-10-27, B6).
             menu.deleteLater()
@@ -35604,6 +44520,30 @@ class MainWindow(QMainWindow):
                 self.set_footprint_anchor(*here)
             elif chosen is reset:
                 self.reset_footprint_anchor()
+        return apply
+
+    def _add_pad_actions(self, menu, scene_point):
+        """@brief Add «Aggiungi pad qui» and «Rinumera pad…» to the background menu (item 8).
+
+        @param menu The QMenu being built.
+        @param scene_point Scene `QPointF` of the click, px: the new pad goes
+            where a click of «Aggiungi pad» there would put it (`tool_snap_ex`).
+        @return A callable taking the chosen action (or None) that applies it.
+        @note The entries are enabled even where pads are not edited one by
+            one: choosing one then says why (`_pad_edit_refusal`), as the
+            vertex entries do, instead of a grey entry that explains nothing.
+        """
+        from .canvas_clicktools import ANGLE_FREE, ToolSpec
+        here = self.tool_snap_ex(ToolSpec(self._PAD_ADD_TOOL, count=1), scene_point, False, [], ANGLE_FREE)[0]
+        add = menu.addAction(self.i18n.text("Aggiungi pad qui"))
+        renumber = menu.addAction(self.i18n.text("Rinumera pad…"))
+
+        def apply(chosen) -> None:
+            # Compared by identity: QMenu.exec returns the action object itself.
+            if chosen is add:
+                self._add_package_pad_at(*here)
+            elif chosen is renumber:
+                self._start_pad_renumber()
         return apply
 
     def _add_origin_actions(self, menu, scene_point):
@@ -35651,6 +44591,14 @@ class MainWindow(QMainWindow):
         dialog = QDialog(self)
         dialog.setWindowTitle(self.i18n.text("Modifica pad {number}").format(number=pin.number))
         form = QFormLayout(dialog)
+        # The pad number (item 9, 2026-11-19): editable; a number another pad
+        # carries is asked about, a number with blanks refused
+        # (`_apply_package_pad_dialog`). The symbol pin follows a renumbered
+        # pad (`_fp_pad_renames`).
+        number_edit = QLineEdit(str(pin.number), dialog)
+        number_edit.setObjectName("pad_number")
+        number_edit.setToolTip(self.i18n.text("Pad con lo stesso numero sono un solo pin elettrico."))
+        form.addRow(self.i18n.text("Numero:"), number_edit)
         # The mounting type of the pad (KiCad's «Pad type»): an SMD land, a
         # plated hole or a mechanical hole. «connect» (edge-connector finger)
         # is not offered: no generator produces it and the preview cannot
@@ -35832,11 +44780,42 @@ class MainWindow(QMainWindow):
                 "(o sul land pattern del costruttore) e sono giusti: il pad non viene più segnalato "
                 "come stimato."))
             form.addRow(verified)
+        # KiCad's local overrides of the pad (item 10's GUI, 2026-11-19): an
+        # empty field inherits from the footprint and the board. A field left
+        # as it was filled keeps the stored value exactly (the picture of a
+        # value with more digits is never written back).
+        overrides_note = QLabel(self.i18n.text("Vuoto: eredita dal footprint e dalla scheda."))
+        overrides_note.setWordWrap(True)
+        form.addRow(overrides_note)
+        override_edits = {}
+        for field, label, unit, factor in self.PAD_OVERRIDE_FIELDS:
+            shown = self._override_text(getattr(pin.overrides, field, None), factor)
+            edit = QLineEdit(shown, dialog)
+            edit.setObjectName(f"pad_override_{field}")
+            form.addRow(f"{self.i18n.text(label)} ({unit}):", edit)
+            override_edits[field] = (edit, factor, shown)
+        # Item 11: the exposed-pad treatment of this pad's number, its own
+        # dialog and its own undo step (applied at once); only for a pad that
+        # IS an SMD land and stays one in this dialog.
+        exposed_button = QPushButton(self.i18n.text("Pad esposto…"), dialog)
+        exposed_button.setObjectName("pad_exposed")
+        exposed_button.setToolTip(self.i18n.text(
+            "Finestre di pasta, via termiche e rame sul lato inferiore di questo pad: applicati subito, "
+            "come passo di annullamento a sé."))
+
+        def follow_exposed(_index=None):
+            """The button only for an SMD pad that the dialog keeps SMD."""
+            exposed_button.setEnabled(pin.pad_type == "smd" and pad_type.currentData() == "smd")
+        pad_type.currentIndexChanged.connect(follow_exposed)
+        follow_exposed()
+        exposed_button.clicked.connect(lambda: self._edit_exposed_pad(pad_index))
+        form.addRow(exposed_button)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
                                    QDialogButtonBox.StandardButton.Cancel, parent=dialog)
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)
+        from ..core.footprint import validate_pad_number
         while True:
             if self._run_modal(dialog) != QDialog.DialogCode.Accepted:
                 return
@@ -35846,7 +44825,21 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, self.i18n.text("Dimensione pad non valida"), self.i18n.text(
                     "Indica il diametro del foro: un pad forato senza foro non può essere scritto."))
                 continue
+            try:
+                typed_number = number_edit.text().strip()
+                validate_pad_number(typed_number)
+                typed_overrides = {field: self._parse_override_text(edit.text(), factor)
+                                   for field, (edit, factor, shown) in override_edits.items()
+                                   if edit.text().strip() != shown}
+            except ValueError as exc:
+                # The dialog stays open on the value to correct.
+                QMessageBox.warning(self, self.i18n.text("Modifica scartata."), str(exc))
+                continue
             break
+        # The values were read for `package` and `pad_index` (review M8,
+        # finding 1): a package replaced while the dialog was open drops them.
+        if self._package_changed_during_modal(package, self._modal_package_changed_text(dialog.windowTitle())):
+            return
         wants_origin = as_origin is not None and as_origin.isChecked()
         # A changed field is the typed position: the move is taken from the
         # EXACT position, not from the 3-decimal value shown, so the pad lands
@@ -35879,7 +44872,8 @@ class MainWindow(QMainWindow):
             # its one-decimal picture: 37.25 would come back 37.3.
             rotation_deg=None if rotation.value() == shown_rotation else rotation.value(),
             drill_length_mm=drill_length_mm,
-            verified=verified is not None and verified.isChecked())
+            verified=verified is not None and verified.isChecked(),
+            number=typed_number, overrides=typed_overrides)
         if wants_origin != was_origin:
             self._set_footprint_drawing_origin(origin_key if wants_origin else FP_ORIGIN_DEFAULT)
 
@@ -35920,7 +44914,8 @@ class MainWindow(QMainWindow):
     def _apply_package_pad_dialog(self, pad_index: int, selected_shape: str, pad_width: float,
                                   pad_height: float, drill_mm, move_mm: tuple, *,
                                   pad_type: str | None = None, rotation_deg: float | None = None,
-                                  drill_length_mm: float | None = None, verified: bool = False) -> bool:
+                                  drill_length_mm: float | None = None, verified: bool = False,
+                                  number: str | None = None, overrides: dict | None = None) -> bool:
         """@brief Apply the values of the pad dialog as ONE draft edit.
 
         @param pad_index Index of the pad in `package_geometry.pins`.
@@ -35950,10 +44945,17 @@ class MainWindow(QMainWindow):
             disegno»: the pad's derived or estimated hole, size and shape
             become «read» (`mark_user_verified`); False leaves the marks to
             `mark_user_edited` (only typed values change).
+        @param number The pad's new number, or None (or its own) to keep it
+            (item 9). A number another pad carries is asked about first
+            (`_confirm_shared_pad_number`); pads of different names on one
+            number are refused by the validation.
+        @param overrides {field of `LocalOverrides`: value or None} of the
+            override fields the user CHANGED (None: back to inherited);
+            None or {} leaves the pad's overrides as they are.
         @return True when the draft changed.
-        @note Shape, size, type, rotation, hole and position are one undo
-            step. The moved pad is validated on a copy (overlaps, KiCad
-            reach); a refused value changes nothing and says why.
+        @note Shape, size, type, rotation, hole, position, number and
+            overrides are one undo step. The moved pad is validated on a copy
+            (overlaps, KiCad reach); a refused value changes nothing and says why.
         @note With a package origin other than «body_center» the body centre
             is ESTIMATED from the pad field (`body_frame_offset`, a declared
             heuristic): moving an outer pad re-centres the drawing, so a
@@ -35986,9 +44988,7 @@ class MainWindow(QMainWindow):
             # (bottom view, mirror) negates the angle, the package orientation
             # adds to it (`pins_seen_from_top`): the change is converted back.
             seen_angle = package.pins_seen_from_top()[pad_index].rotation_deg
-            flips = int(package.source_view == "bottom") + int(package.mirrored)
-            sign = -1.0 if flips % 2 else 1.0
-            fields["rotation_deg"] = (float(pin.rotation_deg) + sign * (float(rotation_deg) - seen_angle)) % 360.0
+            fields["rotation_deg"] = self._pad_source_angle(package, pin, float(rotation_deg) - seen_angle)
         if new_type in ("thru_hole", "np_thru_hole"):
             if drill_mm is not None:
                 fields["drill_mm"] = drill_mm
@@ -35996,6 +44996,17 @@ class MainWindow(QMainWindow):
         else:
             fields["drill_mm"] = None
             fields["drill_length_mm"] = None
+        if number is not None and str(number).strip() != str(pin.number):
+            fields["number"] = str(number).strip()
+        if overrides:
+            from ..core.footprint import LocalOverrides
+            current = pin.overrides.to_dict() if pin.overrides is not None else {}
+            for field, value in overrides.items():
+                if value is None:
+                    current.pop(field, None)
+                else:
+                    current[field] = value
+            fields["overrides"] = LocalOverrides.from_mapping(current)
         from ..core.package_geometry import mark_user_edited, mark_user_verified
         # A hole, a size or a shape the user typed is the user's own reading:
         # it stops being reported as an estimate of the program.
@@ -36017,11 +45028,14 @@ class MainWindow(QMainWindow):
         # Validated on a copy: the package object itself is never mutated
         # (a worker may hold it, see `_rebind_package_pins`).
         try:
-            moved = replace(package, pins=new_pins)
-            moved.validate()
-            moved.pins_seen_from_top()
+            # The exposed-pad treatments follow a renumbered pad (item 11),
+            # and must still build on the edited land (W5a, M2).
+            self._checked_pad_edit(package, new_pins, in_place_index_map(len(new_pins)))
         except (TypeError, ValueError) as exc:
             QMessageBox.warning(self, self.i18n.text("Dimensione pad non valida"), str(exc))
+            return False
+        if not self._confirm_shared_pad_numbers(
+                package, self._newly_shared_numbers(list(package.pins), new_pins, [pad_index])):
             return False
         wanted = None
         if (dx, dy) != (0.0, 0.0):
@@ -36030,7 +45044,16 @@ class MainWindow(QMainWindow):
             wanted = (bx + dx, by + dy)
         # CONTRACT CHANGED 2026-10-14 (footprint draft, user): the pad is a
         # draft edit; «Applica» saves it and rewrites the .kicad_mod.
-        self._edit_footprint_draft({"package_pins": new_pins})
+        if not self._edit_footprint_draft({"package_pins": new_pins,
+                                           "package_pin_map": in_place_index_map(len(new_pins))}):
+            # Refused, a toast said why (review R1, L4): no template, no selection.
+            return False
+        # The pad just edited is the template of the next «Aggiungi pad» (item 8).
+        self._fp_pad_template = new_pins[pad_index]
+        if "number" in fields:
+            # A renumbered pad stays selected (`_fp_selected_pads` would drop
+            # a selection made on the old numbers).
+            self._select_pads_after_edit([pad_index])
         if wanted is not None:
             after = self.package_geometry.pins_seen_from_top()[pad_index]
             ax, ay = self._to_drawing_mm(after.x_mm, after.y_mm)
@@ -36040,6 +45063,2597 @@ class MainWindow(QMainWindow):
                     self.i18n.text("Il centro del corpo è stimato dal campo dei pad: spostando un pad "
                                    "esterno si sposta anche la stima. Le distanze fra i pad sono esatte."))
         return True
+
+    @staticmethod
+    def _pad_source_angle(package, pin, seen_delta_deg: float) -> float:
+        """@brief The stored angle of a package pad after a turn given as SEEN FROM THE TOP.
+
+        @param package The `PackageGeometry` the pad belongs to.
+        @param pin The pad (`PinSpec`) as stored, in the package's source frame.
+        @param seen_delta_deg Change of the angle the preview and the pad
+            dialog show, degrees, counter-clockwise on screen as in KiCad.
+        @return The new `rotation_deg` of the pad, degrees in [0, 360), at the
+            resolution of the KiCad file; the pad's own angle, untouched,
+            when the turn does not change the number the file holds.
+        @throws ValueError When the angle or the turn is not a finite number.
+        @note The model holds the source-frame angle. A reflection (bottom
+            view, mirror) negates a turn; the package orientation only adds
+            a constant (`pins_seen_from_top`), so it drops out of a change.
+            One rule for the pad dialog's «Rotazione:» and for the R keys.
+        @note Review 2026-11-18, finding 2: the bare float sum drifted (four
+            quarter turns from 30.1 gave 30.100000000000023), so a full turn
+            left a draft with nothing changed in the file. The result goes
+            through the file's own number formatter (`core.sexpr.format_number`,
+            the one resolution every written angle has: no second literal
+            here), which also turns -0 and a value rounding to 360 into 0.
+        """
+        from ..core.sexpr import format_number
+        flips = int(package.source_view == "bottom") + int(package.mirrored)
+        sign = -1.0 if flips % 2 else 1.0
+        current = float(pin.rotation_deg)
+        written = format_number((current + sign * float(seen_delta_deg)) % 360.0)
+        if written == format_number(current % 360.0):
+            return pin.rotation_deg
+        return float(written) % 360.0 + 0.0
+
+    @staticmethod
+    def _pad_unchanged_by_quarter_turn(pin) -> bool:
+        """@brief Whether turning a pad by 90 degrees about its centre leaves copper and hole as they are.
+
+        @param pin The pad (`PinSpec`).
+        @return True for a pad whose two sides are one length (a circle, a
+            square, a rounded square, an oval of equal sides) and whose hole,
+            if any, is round: a quarter turn maps it onto itself. A pad with
+            two different sides or with a slot is changed by the turn.
+        @note A geometric fact, not a threshold: the sides are compared as
+            KiCad writes them (`core.footprint.same_kicad_length`, 1 nm).
+        """
+        from ..core.footprint import same_kicad_length
+        if not same_kicad_length(float(pin.pad_length_mm), float(pin.pad_width_mm)):
+            return False
+        hole = pin.hole_sizes()
+        return hole is None or same_kicad_length(hole[0], hole[1])
+
+    def _turn_package_pads(self, indices, counter_clockwise: bool) -> bool:
+        """@brief R / Shift+R on selected pads: turn each by a quarter turn about its centre, ONE undo step.
+
+        @param indices Indices into `package_geometry.pins`; unknown ones are skipped.
+        @param counter_clockwise True for Shift+R (counter-clockwise on
+            screen), False for R (clockwise), the mapping of the drawings.
+        @return True when the draft changed; False when no pad can be turned
+            or the turned package is refused: nothing changes then, and a
+            toast says why.
+        @note The model and the write path of the pad dialog's «Rotazione:»
+            (`_pad_source_angle`, validation on a copy, `_edit_footprint_draft`
+            with "package_pins"): the turn is the angle seen from the top.
+        @note Pads that cannot be turned, each said: the pads of a part
+            mounted on a strip header are the header's lands, round or
+            square, which have no angle (`_package_pads_movable`); a pad a
+            quarter turn maps onto itself (`_pad_unchanged_by_quarter_turn`)
+            is left alone, because storing a new angle would open a draft
+            with nothing changed on screen or in the file's copper. Pads of
+            a pin header drawn without a package are never selected.
+        @note A turn that brings a pad back to the angle the APPLIED
+            footprint writes takes the applied value itself
+            (`_applied_pad_angle`): four presses end on the applied state,
+            with no draft, whatever digits the stored angle has.
+        @note Never raises (a shortcut slot): the classification of the pads
+            and the new angles are computed inside the guarded block too,
+            because a non-finite size or angle makes the file's number
+            formatter raise (`core.footprint.same_kicad_length`).
+        """
+        from ..core.sexpr import format_number
+        package = getattr(self, "package_geometry", None)
+        chosen = sorted({i for i in indices if 0 <= i < len(package.pins)}) if package is not None else []
+        if not chosen:
+            return False
+        if not self._package_pads_movable():
+            self._draw_feedback_toast(self.i18n.text("Rotazione non applicata."), self.i18n.text(
+                "Questi pad sono le piazzole dello strip header su cui il componente è montato: "
+                "sono tonde o quadrate e non hanno un angolo da ruotare."))
+            return False
+        delta = 90.0 if counter_clockwise else -90.0
+        pins = list(package.pins)
+        turned = 0
+        try:
+            for index in chosen:
+                pin = pins[index]
+                if self._pad_unchanged_by_quarter_turn(pin):
+                    continue
+                angle = self._pad_source_angle(package, pin, delta)
+                applied = self._applied_pad_angle(index)
+                if applied is not None and format_number(float(applied) % 360.0) == format_number(angle):
+                    angle = applied
+                pins[index] = replace(pin, rotation_deg=angle)
+                turned += 1
+            if turned:
+                # Validated on a copy, as the pad dialog does: the package
+                # object itself is never mutated (`_rebind_package_pins`).
+                self._checked_pad_edit(package, pins, in_place_index_map(len(pins)))
+        except (TypeError, ValueError, ArithmeticError) as exc:
+            self._draw_feedback_toast(self.i18n.text("Rotazione non applicata."), str(exc))
+            return False
+        same_text = self.i18n.text(
+            "Un pad tondo o quadrato con foro tondo resta identico dopo un quarto di giro.")
+        if not turned:
+            self._draw_feedback_toast(self.i18n.text("Rotazione non applicata."), same_text)
+            return False
+        if not self._edit_footprint_draft({"package_pins": pins, "package_pin_map": in_place_index_map(len(pins))}):
+            return False  # refused, a toast said why (review R1, L4)
+        left = len(chosen) - turned
+        if left:
+            # Singular and plural are two sentences of the catalogue, as
+            # `_ai_models_line_text` does: a count of one is not «1 pad non ruotati».
+            self._draw_feedback_toast(
+                self.i18n.text("1 pad non ruotato.") if left == 1
+                else self.i18n.text("{count} pad non ruotati.").format(count=left), same_text)
+        return True
+
+    def _applied_pad_angle(self, index: int):
+        """@brief The stored angle of package pad `index` in the APPLIED footprint, or None.
+
+        @param index Index into `package_geometry.pins`.
+        @return `rotation_deg` of that pad in the applied state (the draft's
+            baseline `_fp_applied`; the package itself while no draft is
+            open); None without a package, or when the applied pads are not
+            the pads of this package (another pad count or other numbers).
+        """
+        package = getattr(self, "package_geometry", None)
+        if package is None:
+            return None
+        applied = (getattr(self, "_fp_applied", None) or {}).get("package_pins")
+        pins = list(package.pins) if applied is None else list(applied)
+        if [pin.number for pin in pins] != [pin.number for pin in package.pins] or not 0 <= index < len(pins):
+            return None
+        return pins[index].rotation_deg
+
+    # ── Package pads: add, delete, duplicate, copy/paste, array, renumber, numbers ──
+    # Footprint editor items 8 and 9 (2026-11-19). Only the pads of a PACKAGE
+    # footprint (`package_geometry.pins`) are edited one by one; pin-header
+    # and castellated pads are generated from parameters and every command
+    # here says so (`_pad_edit_refusal`) instead of inventing a second model.
+
+    #: Click tool of «Aggiungi pad»: one click, snapped like a dragged pad.
+    _PAD_ADD_TOOL = "pad_add"
+    #: Click tool of «Rinumera pad…»: open-ended, one pad per click, Esc ends.
+    _PAD_RENUMBER_TOOL = "pad_renumber"
+    #: Step hint under the canvas while «Aggiungi pad» is armed (Italian source).
+    _PAD_ADD_HINT = ("Clicca dove mettere il nuovo pad: si aggancia alla griglia come un pad trascinato; "
+                     "Esc per annullare")
+
+    #: Local overrides of a pad that the «Proprietà» panel and the pad dialogs
+    #: edit: (field of `core.footprint.LocalOverrides`, Italian label, unit,
+    #: factor from the stored value to the shown one). The paste ratio is
+    #: stored as a fraction (-0.2) and shown in percent (-20), as KiCad's
+    #: dialogs show it. The zone connection and the thermal values stay as
+    #: they are (no field yet): an edit here never drops them.
+    PAD_OVERRIDE_FIELDS = (("solder_mask_margin_mm", "Margine maschera", "mm", 1.0),
+                           ("solder_paste_margin_mm", "Margine pasta", "mm", 1.0),
+                           ("solder_paste_margin_ratio", "Margine pasta relativo", "%", 100.0),
+                           ("clearance_mm", "Isolamento", "mm", 1.0))
+
+    def _pad_edit_refusal(self) -> str:
+        """@brief Why the pads of this footprint cannot be added, deleted, copied or renumbered one by one.
+
+        @return '' for a package footprint whose pads are its own; else the
+            translated reason, which names what to do instead.
+        @note Pin-header and castellated footprints have no pad list: their
+            pads are generated from parameters (pitch, rows, sides), and a
+            second, hand-edited model next to them would disagree with the
+            next generation. A part mounted on a strip header draws the
+            header's lands (`_package_pads_movable`), not its own pads.
+        """
+        if getattr(self, "package_geometry", None) is None:
+            return self.i18n.text(
+                "Questi pad sono generati dai parametri del componente (passo, numero di pin, file o lati): "
+                "non si aggiungono, eliminano o rinumerano uno per uno. Ogni pad si modifica con il clic "
+                "destro; per cambiarne numero o disposizione ripeti l'analisi con i dati corretti.")
+        if not self._package_pads_movable():
+            return self.i18n.text(
+                "Questi pad sono le piazzole dello strip header su cui il componente è montato e ne "
+                "seguono passo e numero di pin. Per lavorare sui pad del componente scegli un altro "
+                "montaggio in «Footprint sulla scheda ospitante».")
+        return ""
+
+    def _refuse_pad_edit(self) -> bool:
+        """@brief Show `_pad_edit_refusal` in the tab's toast when there is one.
+
+        @return True when the pads cannot be edited (the command must stop);
+            False when they can (nothing shown).
+        """
+        reason = self._pad_edit_refusal()
+        if not reason:
+            return False
+        self._draw_feedback_toast(self.i18n.text("Comando non disponibile sui pad."), reason)
+        return True
+
+    def _validated_pads(self, pins, title: str, index_map=None) -> bool:
+        """@brief Whether the package with `pins` validates; the reason in a toast when it does not.
+
+        @param pins The full new pad list.
+        @param title Translated toast title of a refusal.
+        @param index_map {old index: new index} of the edit (R2-M1), None to derive it.
+        @return True when the package with these pads passes
+            `PackageGeometry.validate` and `pins_seen_from_top` (overlaps,
+            conflicting names on a shared number, KiCad's reach, no pad at
+            all) and its exposed-pad treatments still build (`_checked_pad_edit`).
+        @note On a copy: the package object is never mutated (`_rebind_package_pins`).
+        """
+        try:
+            # The treatments follow the pads, as `_rebind_package_pins` will (item 11).
+            self._checked_pad_edit(self.package_geometry, pins, index_map)
+        except (TypeError, ValueError, ArithmeticError) as exc:
+            self._draw_feedback_toast(title, str(exc))
+            return False
+        return True
+
+    def _select_pads_after_edit(self, indices) -> None:
+        """@brief Make `indices` the pad selection of the package as it is NOW (after an edit that changed its pads).
+
+        @param indices Indices into `package_geometry.pins`; [] selects no pad.
+        @note `_fp_selected_pads` clears a selection made on other pad
+            numbers: after an add, a delete or a renumber the selection is
+            re-keyed here on purpose (the added pads selected, as pasted
+            drawings are; nothing after a delete, as for the drawings).
+        """
+        package = getattr(self, "package_geometry", None)
+        if package is None:
+            return
+        numbers = tuple(str(pin.number) for pin in package.pins)
+        chosen = [index for index in indices if 0 <= index < len(numbers)]
+        self._fp_pad_selection_key = (package, numbers)
+        self._fp_pad_selection.set_many(chosen)
+        if chosen:
+            # Pads and drawings are never selected together.
+            self._fp_selected_indices()
+            self._fp_selection.clear()
+        self._refresh_drawing_selection()
+
+    def _pad_template(self):
+        """@brief The pad «Aggiungi pad» copies its properties from.
+
+        @return The primary selected pad; else the last pad edited or
+            selected (`_fp_pad_template`) while it is still one of the
+            package's pads; else the package's first pad.
+        @note Review 2026-11-19, M2: the remembered pad could belong to
+            another project or analysis (a THT pad copied onto an SMD
+            package). `_sync_footprint_draft_package` forgets it when the
+            package is replaced, and it is used only while the package still
+            holds an equal pad (a pad edited since is replaced by its new
+            value, `_fp_pad_template` follows it where the edit is made).
+        """
+        package = self.package_geometry
+        pads = self._fp_selected_pads()
+        if pads:
+            primary = self._fp_pad_selection.primary
+            return package.pins[primary if primary in pads else pads[-1]]
+        template = self._fp_pad_template
+        if template is not None and template in package.pins:
+            return template
+        return package.pins[0]
+
+    @staticmethod
+    def _user_pad(template, number: str, x_mm: float, y_mm: float, side):
+        """@brief A new pad with the template's copper, hole, angle and overrides, declared by the user.
+
+        @param template The `PinSpec` copied (source frame).
+        @param number The new pad's number.
+        @param x_mm Source-frame X, mm.
+        @param y_mm Source-frame Y, mm.
+        @param side The new pad's side, or None when unknown (a pad placed
+            anywhere by the pointer).
+        @return The new `PinSpec`.
+        @note Provenance of a user value («read», the contract's word for a
+            value that is not the program's guess, `mark_user_edited`): the
+            user chose to place this pad with these sizes, so neither its
+            size, its shape nor its hole is reported as an estimate. The
+            pin name and the terminal read for the template belong to the
+            template's pin, not to the new one: they are not copied.
+        """
+        sources = {"pad_size": "read", "shape": "read"}
+        if template.hole_sizes() is not None:
+            sources["drill_mm"] = "read"
+        return replace(template, number=str(number), x_mm=x_mm, y_mm=y_mm, side=side, name="",
+                       lead=None, lead_fit=None, sources=sources)
+
+    @staticmethod
+    def _source_angle_for_seen(package, pin, seen_deg: float) -> float:
+        """@brief The stored angle that shows `seen_deg` from the top in `package`.
+
+        @param package The `PackageGeometry` the pad goes into.
+        @param pin The pad whose angle is replaced (its own value is kept
+            when it already writes the same number).
+        @param seen_deg Angle seen from the top, degrees.
+        @return `rotation_deg` in [0, 360) at the file's resolution.
+        @note Inverse of `pins_seen_from_top`: seen = orientation + angle,
+            the angle negated by a reflection (bottom view, mirror).
+        """
+        from ..core.sexpr import format_number
+        flips = int(package.source_view == "bottom") + int(package.mirrored)
+        sign = -1.0 if flips % 2 else 1.0
+        written = format_number((sign * (float(seen_deg) - float(package.orientation_deg))) % 360.0)
+        if written == format_number(float(pin.rotation_deg) % 360.0):
+            return pin.rotation_deg
+        return float(written) % 360.0 + 0.0
+
+    def _pad_clips(self, indices) -> list:
+        """@brief The pads at `indices` as clipboard records (`_PadClip`), with their top-view centre and angle."""
+        package = self.package_geometry
+        seen = package.pins_seen_from_top()
+        return [_PadClip(package.pins[i], seen[i].x_mm, seen[i].y_mm, seen[i].rotation_deg)
+                for i in indices if 0 <= i < len(package.pins)]
+
+    def _pads_from_clips(self, clips):
+        """@brief The package pads with new pads made from clipboard records, or None when refused.
+
+        @param clips `_PadClip` records already moved to where the pads go.
+        @return The full new pad list (the new pads appended), validated;
+            None when the package refuses it (a toast says why).
+        @note Each new pad takes the next free number of its source's
+            series (`pad_numbering.next_free_numbers`): never a number a pad
+            carries, never twice the same in one paste.
+        """
+        try:
+            pins = self._pins_with_clips(clips)
+        except (TypeError, ValueError, ArithmeticError) as exc:
+            self._draw_feedback_toast(self.i18n.text("Modifica scartata."), str(exc))
+            return None
+        if not self._validated_pads(pins, self.i18n.text("Modifica scartata."),
+                                    append_index_map(len(self.package_geometry.pins))):
+            return None
+        return pins
+
+    def _numbers_taken_for_new_pads(self) -> list:
+        """@brief Every number a pad the program numbers (added, copied, pasted, an array's) must not take.
+
+        @return The numbers of the draft's pads, of the APPLIED pads
+            (`_fp_applied`) and of the pins `self.pinout` lists, as text,
+            once each.
+        @note Review of 2026-11-21, GB1: only the draft's pads were taken, so
+            after deleting pad 4 (pin 4 «GND» still in the pinout, shown as
+            absent from the footprint) a pad added elsewhere took number 4,
+            and the footprint's «Applica» silently gave pin 4 its name and
+            its place on other copper. Structural: a number the symbol or the
+            applied footprint still uses is taken, until the user frees it
+            («Rimuovi i pin assenti dal footprint», or by typing it on a pad).
+        """
+        numbers = []
+        package = getattr(self, "package_geometry", None)
+        if package is not None:
+            numbers.extend(pin.number for pin in package.pins)
+        applied = (getattr(self, "_fp_applied", None) or {}).get("package_pins")
+        if applied is not None:
+            numbers.extend(pin.number for pin in applied)
+        numbers.extend(row.get("pin") for row in self.pinout or () if isinstance(row, dict))
+        seen = set()
+        result = []
+        for number in numbers:
+            text = _pin_key(number)
+            if text and text not in seen:
+                seen.add(text)
+                result.append(text)
+        return result
+
+    def _pad_copy_numbers(self, clips) -> list:
+        """@brief The number each copied pad takes: one new free number per source number.
+
+        @param clips `_PadClip` records in copy order.
+        @return One number per clip, in order.
+        @note Clips whose source pads share one non-empty number (the lands
+            of a split exposed pad, several pads of one pin) share ONE new
+            number: the copies stay one pin and may overlap as their sources
+            do (`PackageGeometry.validate` pairs pads of one number only when
+            they are copies of each other). A clip without a number (an
+            unnumbered hole) gets its own, as before. Review G1 of
+            2026-11-20, finding 3: each clip took its own number, so two
+            overlapping lands of one pin became two overlapping pins and
+            could never be copied.
+        @note Each new number is the next free one of its source's series
+            (`pad_numbering.next_free_numbers`): never a number a pad
+            carries, never one already given by this copy to another pin.
+        """
+        from ..core.pad_numbering import next_free_numbers
+        # The applied pads and the pinout's pins too (review of 2026-11-21, GB1).
+        numbers = self._numbers_taken_for_new_pads()
+        shared: dict = {}
+        result = []
+        for clip in clips:
+            source = str(clip.pin.number)
+            if source.strip() and source in shared:
+                result.append(shared[source])
+                continue
+            number = next_free_numbers(numbers, 1, clip.pin.number)[0]
+            numbers.append(number)
+            if source.strip():
+                shared[source] = number
+            result.append(number)
+        return result
+
+    def _pins_with_clips(self, clips, numbers=None) -> list:
+        """@brief The package pads with new pads made from clipboard records appended (not yet validated).
+
+        @param clips `_PadClip` records already moved to where the pads go.
+        @param numbers The new numbers, one per clip (`_pad_copy_numbers`),
+            when the caller already has them; None computes them.
+        @return The full new pad list.
+        @throws ValueError When a record cannot be brought into the package's
+            source frame (the message is the reason to show).
+        @note Shared by `_pads_from_clips` (which shows the reason) and
+            `_free_pad_copy_step`. The package's first pad seen from the top
+            is computed ONCE per call (it validates the whole package), not
+            once per clip (review G1 of 2026-11-20, finding 2).
+        """
+        package = self.package_geometry
+        if numbers is None:
+            numbers = self._pad_copy_numbers(clips)
+        first_seen = package.pins_seen_from_top()[0]
+        added = []
+        for clip, number in zip(clips, numbers):
+            x, y = _top_view_to_source(package, clip.x_mm, clip.y_mm, first_seen=first_seen)
+            angle = self._source_angle_for_seen(package, clip.pin, clip.seen_rotation_deg)
+            added.append(self._user_pad(replace(clip.pin, rotation_deg=angle), number, x, y, clip.pin.side))
+        return list(package.pins) + added
+
+    def _pad_copies_clash(self, clips, numbers) -> str:
+        """@brief Why copies would overlap EACH OTHER wherever they go ('' when they would not).
+
+        @param clips `_PadClip` records at any one offset (the copies move
+            together, so their mutual overlaps never depend on it).
+        @param numbers Their new numbers (`_pad_copy_numbers`).
+        @return The translated reason naming the two SOURCE pads, or ''.
+        @note Same verdict as the package's validation on the copies alone
+            (`overlapping_pad_pairs`: pads of one number may overlap unless
+            they are copies of one pad). Asked once, before the offset
+            search: no offset can mend it (review G1 of 2026-11-20, finding 3).
+        """
+        from ..core.package_geometry import overlapping_pad_pairs, pad_copper_shape
+        outlines = []
+        for clip, number in zip(clips, numbers):
+            pin = replace(clip.seen_pin(), number=number)
+            outlines.append((pin, pad_copper_shape(pin)))
+        pairs = overlapping_pad_pairs(outlines)
+        if not pairs:
+            return ""
+        later, earlier = pairs[0]
+        return self.i18n.text(
+            "le copie dei pad {first} e {second} si sovrapporrebbero tra loro in qualunque posto: sono pin "
+            "diversi con rame sovrapposto. Copiali separatamente.").format(
+                first=clips[earlier].pin.number, second=clips[later].pin.number)
+
+    @staticmethod
+    def _pad_copy_step_range(existing, copies, step_x: float, step_y: float) -> tuple:
+        """@brief (first, last) whole numbers of diagonal grid steps the copy search tries.
+
+        @param existing `_copper_record` tuples of the package's pads (top view).
+        @param copies `_copper_record` tuples of the copies at offset 0.
+        @param step_x Grid step along X, mm (> 0).
+        @param step_y Grid step along Y, mm (> 0).
+        @return `first`: the fewest steps that move the copied GROUP past its
+            own enclosing box plus the clearance along X or along Y (the
+            natural place of a copy: beside its sources, never among them);
+            `last` (>= first): the fewest steps after which the copies lie
+            past every existing pad plus the clearance along X or Y, where no
+            copy can come near any pad, so the search always ends.
+        @note Clearing along ONE axis is enough: copper whose enclosing boxes
+            are apart by the clearance along X (or Y) is at least that far
+            apart. The steps are snapped UP to the grid, so a copy keeps its
+            source's grid node and never ends closer than the clearance.
+        """
+        clearance = max(record[2] for record in list(existing) + list(copies))
+        boxes = [record[0] for record in copies]
+        width = max(box[2] for box in boxes) - min(box[0] for box in boxes)
+        height = max(box[3] for box in boxes) - min(box[1] for box in boxes)
+        first = max(1, min(math.ceil((width + clearance) / step_x - 1e-9),
+                           math.ceil((height + clearance) / step_y - 1e-9)))
+        reach_x = max(record[0][2] for record in existing) - min(box[0] for box in boxes) + clearance
+        reach_y = max(record[0][3] for record in existing) - min(box[1] for box in boxes) + clearance
+        last = min(math.ceil(max(reach_x, 0.0) / step_x - 1e-9), math.ceil(max(reach_y, 0.0) / step_y - 1e-9))
+        return first, max(first, last)
+
+    def _free_pad_copy_step(self, clips_at):
+        """@brief The nearest diagonal grid offset at which copied pads clear every pad's copper, or the reason there is none.
+
+        @param clips_at Callable (dx, dy) -> list of `_PadClip` moved by
+            (dx, dy) mm from where the copy starts (the source pads for
+            Ctrl+D, the clipboard's accumulated offset for Ctrl+V).
+        @return ((dx, dy), pins, '') with the offset in mm (a whole number of
+            main-grid steps right and down) and the validated full pad list;
+            (None, None, reason) when the copies overlap each other wherever
+            they go (`_pad_copies_clash`) or the first place clear of copper
+            does not validate (KiCad's reach, an exposed-pad treatment):
+            further places would not mend either.
+        @note Defect 1 of the 2026-11-20 real run: a copy moved by ONE grid
+            step overlapped its own source whenever the pad is wider than the
+            step. Review G1 of 2026-11-20, finding 1: the first grid node
+            where the copper merely did not touch left copies 0.03 mm from
+            their source, or slotted between the pads of a grid. Now the
+            copies keep a real clearance (`_pad_copy_clearance`) from every
+            existing pad, and the first candidate moves the copied group past
+            its own enclosing box (`_pad_copy_step_range`); further steps
+            along the same diagonal are tried only when that place is taken.
+            The copies always stay on their sources' grid nodes.
+        @note The package is validated ONCE: the copper search runs on
+            `_CopperField`, and only the place it finds is checked by the
+            package's own validation (finding 2).
+        """
+        step_x, step_y = self._footprint_paste_step()
+        package = self.package_geometry
+        start = clips_at(0.0, 0.0)
+        if not start:
+            return None, None, ""
+        numbers = self._pad_copy_numbers(start)
+        clash = self._pad_copies_clash(start, numbers)
+        if clash:
+            return None, None, clash
+        field = _CopperField([_copper_record(package, pin) for pin in package.pins_seen_from_top()])
+        copies = [_copper_record(package, clip.seen_pin()) for clip in start]
+        first, last = self._pad_copy_step_range(field.records, copies, step_x, step_y)
+        for multiple in range(first, last + 1):
+            offset = (round(multiple * step_x, 4), round(multiple * step_y, 4))
+            if not all(field.clears(record, *offset) for record in copies):
+                continue
+            try:
+                pins = self._pins_with_clips(clips_at(*offset), numbers)
+                self._checked_pad_edit(package, pins, append_index_map(len(package.pins)))
+            except (TypeError, ValueError, ArithmeticError) as exc:
+                return None, None, str(exc)
+            return offset, pins, ""
+        # Not reached: past `last` every copy clears the whole pad field.
+        return None, None, ""
+
+    def _refuse_pad_copy(self, reason: str) -> None:
+        """@brief Toast of a pad copy (Ctrl+D, Ctrl+V) that has no valid place: why, and what to do instead.
+
+        @param reason The reason `_free_pad_copy_step` gave: the copies
+            overlap each other wherever they go, or the first place clear of
+            copper does not validate.
+        """
+        self._draw_feedback_toast(self.i18n.text("Modifica scartata."), self.i18n.text(
+            "Nessun posto valido per le copie dei pad sulla griglia, nemmeno oltre tutti gli altri pad. "
+            "Aggiungi i pad uno alla volta con «Aggiungi pad» nel punto voluto. Motivo: {reason}").format(
+                reason=reason or "—"))
+
+    def _commit_new_pads(self, pins, message: str) -> list:
+        """@brief Put a pad list with appended pads in the draft (one undo step), select the new ones, say it.
+
+        @param pins The validated full pad list (`package.pins` + the new ones).
+        @param message Translated status-bar text.
+        @return The indices of the new pads; [] when the draft refused the
+            edit (a toast said why, nothing selected or said in the status
+            bar: review R1, L4).
+        @note The pads already there stay still on screen
+            (`_keep_unmoved_pads_on_screen`): with an estimated body centre
+            the drawing re-centres, the camera follows.
+        """
+        first = len(self.package_geometry.pins)
+        reference = self._unmoved_pad_position([])
+        # The old pads keep their places, the new ones follow (R2-M1).
+        if not self._edit_footprint_draft({"package_pins": list(pins),
+                                           "package_pin_map": append_index_map(first)}):
+            return []
+        self._keep_unmoved_pads_on_screen(reference)
+        added = list(range(first, len(pins)))
+        self._select_pads_after_edit(added)
+        self.statusBar().showMessage(message, 6000)
+        return added
+
+    def _add_package_pad_at(self, x_mm: float, y_mm: float, edit: bool = True):
+        """@brief «Aggiungi pad»: a new pad centred at a top-view point, as ONE undo step.
+
+        @param x_mm Top-view X of the centre, mm (already snapped by the tool).
+        @param y_mm Top-view Y, mm (down).
+        @param edit True opens the pad dialog on the new pad right after
+            (deferred to the event loop: the tool's click is finished first).
+        @return The index of the new pad, or None when refused (a toast says why).
+        @note Number: the next free one of the template's series; properties:
+            the template's (`_pad_template`), provenance the user's
+            (`_user_pad`); side unknown. The new pad is selected.
+        """
+        from ..core.pad_numbering import next_free_numbers
+        if self._refuse_pad_edit():
+            return None
+        package = self.package_geometry
+        template = self._pad_template()
+        # Never a number the applied pads or the pinout still use (review of 2026-11-21, GB1).
+        number = next_free_numbers(self._numbers_taken_for_new_pads(), 1, template.number)[0]
+        try:
+            x, y = _top_view_to_source(package, float(x_mm), float(y_mm))
+        except (TypeError, ValueError, ArithmeticError) as exc:
+            self._draw_feedback_toast(self.i18n.text("Modifica scartata."), str(exc))
+            return None
+        pins = list(package.pins) + [self._user_pad(template, number, x, y, None)]
+        if not self._validated_pads(pins, self.i18n.text("Modifica scartata."), append_index_map(len(package.pins))):
+            return None
+        added = self._commit_new_pads(pins, self.i18n.text("Pad {number} aggiunto.").format(number=number))
+        if not added:
+            return None  # refused by the draft, a toast said why (review R1, L4)
+        index = added[0]
+        if edit:
+            QTimer.singleShot(0, lambda: self._edit_new_pad(index, number))
+        return index
+
+    def _edit_new_pad(self, index: int, number: str) -> None:
+        """Open the pad dialog on a pad just added, if it is still there with its number (deferred slot)."""
+        if getattr(self, "_window_closed", False):
+            return
+        package = getattr(self, "package_geometry", None)
+        if package is not None and 0 <= index < len(package.pins) and package.pins[index].number == number:
+            self._edit_package_pad(index)
+
+    def _arm_footprint_pad_tool(self) -> None:
+        """@brief Arm (or disarm) «Aggiungi pad»: one click places a pad, snapped like a dragged pad.
+
+        @note Refused, with the reason, where pads are not edited one by one
+            (`_pad_edit_refusal`). Escape cancels through the router.
+        """
+        from .canvas_clicktools import ToolSpec
+        collector = self._fp_click_collector()
+        armed = collector is not None and collector.spec is not None and collector.spec.key == self._PAD_ADD_TOOL
+        self._cancel_footprint_drawing()
+        if not armed and not self._refuse_pad_edit():
+            self.preview_view.set_draw_mode(True, ToolSpec(self._PAD_ADD_TOOL, count=1))
+        button = getattr(self, "btn_fp_add_pad", None)
+        if button is not None:
+            collector = self._fp_click_collector()
+            button.setChecked(collector is not None and collector.spec is not None
+                              and collector.spec.key == self._PAD_ADD_TOOL)
+
+    def _delete_package_pads(self, indices) -> bool:
+        """@brief Delete: remove package pads as ONE undo step; the pad selection is cleared.
+
+        @param indices Indices into `package_geometry.pins`; unknown ones are skipped.
+        @return True when the draft changed; False when refused (a toast says why).
+        @note The symbol pins are exactly the footprint pads: a number no pad
+            carries any more while the pinout still names it is shown by the
+            symbol editor as a pin absent from the footprint, with its own
+            remedy «Rimuovi i pin assenti dal footprint»; the status bar says
+            so, never a silent mismatch. Ctrl+Z puts the pads back.
+        @note A package with no pad left is refused by its validation.
+        """
+        package = getattr(self, "package_geometry", None)
+        chosen = sorted({i for i in indices if package is not None and 0 <= i < len(package.pins)})
+        if not chosen:
+            return False
+        if self._refuse_pad_edit():
+            return False
+        kept = [index for index in range(len(package.pins)) if index not in chosen]
+        pins = [package.pins[index] for index in kept]
+        # The pads kept, in order: the treatments follow them, never by index (R2-M1).
+        index_map = removal_index_map(len(package.pins), chosen)
+        if not self._validated_pads(pins, self.i18n.text("Modifica scartata."), index_map):
+            return False
+        reference = None
+        if kept:
+            seen = package.pins_seen_from_top()[kept[0]]
+            reference = (0, (seen.x_mm, seen.y_mm))
+        # The pinout is keyed by the APPLIED numbers: a pad the draft had
+        # renumbered names its pin by its applied number (review of
+        # 2026-11-21, GB4: pad 4 renumbered 7 then deleted made pin 4 absent
+        # and the message, comparing 7 with the pinout, said nothing).
+        applied_number = {new: old for old, new in self._fp_pad_renames().items()}
+        removed = [_pin_key(applied_number.get(_pin_key(package.pins[index].number),
+                                               package.pins[index].number)) for index in chosen]
+        if not self._edit_footprint_draft({"package_pins": pins, "package_pin_map": index_map}):
+            # Refused, a toast said why (review R1, L4): no «pad eliminati» message.
+            return False
+        self._keep_unmoved_pads_on_screen(reference)
+        self._select_pads_after_edit([])
+        message = (self.i18n.text("1 pad eliminato.") if len(chosen) == 1
+                   else self.i18n.text("{count} pad eliminati.").format(count=len(chosen)))
+        # The pads left, in the applied numbering too (the renames after the delete).
+        still_renamed = {new: old for old, new in self._fp_pad_renames().items()}
+        remaining = {_pin_key(still_renamed.get(_pin_key(pin.number), pin.number)) for pin in pins}
+        named = {_pin_key(row.get("pin")) for row in self.pinout or () if isinstance(row, dict)}
+        from ..core.pad_numbering import natural_key
+        gone = sorted({number for number in removed if number and number not in remaining and number in named},
+                      key=natural_key)
+        if gone:
+            message += " " + self.i18n.text(
+                "Il simbolo segnala i pin {numbers} come assenti dal footprint: toglili con «Rimuovi i pin "
+                "assenti dal footprint» nella scheda Simbolo, oppure annulla con Ctrl+Z.").format(
+                    numbers=", ".join(gone))
+        self.statusBar().showMessage(message, 10000)
+        return True
+
+    def _duplicate_package_pads(self, indices) -> bool:
+        """@brief Ctrl+D: copies of package pads the nearest free grid steps right and down, new free numbers, ONE undo step.
+
+        @param indices Indices into `package_geometry.pins`.
+        @return True when the copies were added; they become the selection.
+            False when no grid offset gives a valid package: nothing changes
+            and a toast says why and what to do (`_refuse_pad_copy`).
+        @note The clipboard is kept, as for the drawings (`_duplicate_drawings`).
+        @note CONTRACT CHANGED (2026-11-20, defect 1): the copies move by as
+            many whole grid steps along the diagonal as they need to touch no
+            copper (`_free_pad_copy_step`), not always by one step, which a
+            pad wider than the step could never take.
+        @note CONTRACT CHANGED (review G1 of 2026-11-20, findings 1 and 3):
+            the copies keep the copper clearance from every pad and start
+            past their own group's enclosing box; copies of pads sharing one
+            number share one new number.
+        """
+        package = getattr(self, "package_geometry", None)
+        chosen = sorted({i for i in indices if package is not None and 0 <= i < len(package.pins)})
+        if not chosen or self._refuse_pad_edit():
+            return False
+        sources = self._pad_clips(chosen)
+        offset, pins, reason = self._free_pad_copy_step(
+            lambda dx, dy: [self._translate_clipboard_record(clip, dx, dy) for clip in sources])
+        if offset is None:
+            self._refuse_pad_copy(reason)
+            return False
+        added = self._commit_new_pads(pins, self.i18n.text("{count} pad duplicati: {numbers}.").format(
+            count=len(sources), numbers=", ".join(pin.number for pin in pins[len(package.pins):])))
+        return bool(added)
+
+    def _copy_package_pads(self, indices) -> int:
+        """@brief Ctrl+C: put package pads in the footprint clipboard (it then holds those pads only).
+
+        @param indices Indices into `package_geometry.pins`.
+        @return Number of pads copied; 0 when refused (a toast says why).
+        @note A paste gives new free numbers (`_pads_from_clips`).
+        """
+        package = getattr(self, "package_geometry", None)
+        chosen = sorted({i for i in indices if package is not None and 0 <= i < len(package.pins)})
+        if not chosen or self._refuse_pad_edit():
+            return 0
+        count = self._fp_clipboard.copy(self._pad_clips(chosen))
+        if count:
+            self.statusBar().showMessage(self.i18n.text("{count} elementi copiati.").format(count=count), 4000)
+        return count
+
+    # ── «Crea serie…» ────────────────────────────────────────────────────────
+
+    def _default_array_pitch(self, index: int | None = None) -> tuple:
+        """@brief Default (x, y) pitch of «Crea serie…», mm.
+
+        @param index Index of the source pad, None when unknown.
+        @return On each axis the value the documents declare for it
+            (`_declared_array_pitch`: the pin pitch along the source pad's
+            row, the declared row spacing across it) when copies of the pad do
+            not touch at it (`_array_touch_pitch`); else the step of the
+            visible main grid (`_footprint_paste_step`), raised to the least
+            grid multiple at which the copies keep their copper clearance
+            (`_array_pitch_floor`).
+        @note CONTRACT CHANGED (D3 of 2026-11-20): the grid step alone (1 mm)
+            is smaller than most THT pads, so the dialog opened on an array
+            OK refused («pad sovrapposti»).
+        @note CONTRACT CHANGED (review of H1, 2026-11-20, findings 2 and 6):
+            a declared value is evidence and is kept whenever the copies do
+            not touch at it, the very threshold the validation refuses (it
+            was compared with the clearance floor rounded UP to the grid, so
+            a 0.25 mm pad at a declared 0.5 mm pitch opened at 1 mm); only the
+            fallback without evidence keeps the clearance and lands on the
+            grid. The pin pitch is no longer reused across the rows: that
+            axis takes the declared row spacing, or the fallback.
+        @note CONTRACT CHANGED (review of H3, 2026-11-20, finding 3): the
+            default suits an array of ANY number of rows and columns
+            (`_lattice_clear_pitch`): every copy off both axes that can reach
+            another one keeps the clearance, not only the copies one row and
+            one column away. A pad rotated off the axes was accepted 2 x 2 and
+            refused 2 x 3, 3 x 3 and 4 x 4 at its own default.
+        @note CONTRACT CHANGED (review of H4, 2026-11-20, finding 6): the
+            lattice was checked only when an axis was on the fallback, so a
+            3.4 x 0.5 mm pad at 45 degrees with both pitch and row spacing
+            declared opened at (2.54, 2.0) and its own 2 x 2 was refused. One
+            rule now: a declared value is kept only when copies at it do not
+            touch (the validation's threshold) along its axis AND off the
+            axes; it is never raised.
+            When the two declared values together let off-axis copies touch,
+            the axis whose fallback (grid step and side-by-side floor,
+            raised on the grid until the lattice clears) differs least from
+            its declared value gives way; X on a tie, as
+            `_lattice_clear_pitch` raises X on a tie.
+        """
+        step = self._footprint_paste_step()[0]
+        declared = self._declared_array_pitch(index)
+        touch = self._array_touch_pitch(index) if index is not None else None
+        floor = self._array_pitch_floor(index) if index is not None else None
+        values = []
+        fallback = []
+        grid = []
+        for axis in (0, 1):
+            least = max(float(step), floor[axis]) if floor is not None else float(step)
+            grid.append(self._on_paste_grid(least, step))
+            value = declared[axis]
+            if value and (touch is None or value >= touch[axis]):
+                values.append(float(value))
+                continue
+            values.append(grid[axis])
+            fallback.append(axis)
+        if index is None:
+            return tuple(values)
+        if fallback:
+            return tuple(self._lattice_clear_pitch(index, values, fallback, step))
+        # Both axes keep a declared value: they are checked off the axes too
+        # (review of H4, finding 6), at the threshold they were kept at along
+        # their axes (copper that touches, the validation's refusal). A
+        # declared value is never raised (it would no longer be the
+        # documents' value): when copies off both axes touch, ONE axis gives
+        # its declared value up for the fallback, raised on the grid until
+        # the lattice keeps the clearance.
+        from ..core.package_geometry import _OVERLAP_EPS
+        if self._array_lattice_contact(index, values, 2 * _OVERLAP_EPS) is None:
+            return tuple(values)
+        candidates = []
+        for axis in (0, 1):
+            trial = list(values)
+            trial[axis] = grid[axis]
+            trial = self._lattice_clear_pitch(index, trial, [axis], step)
+            candidates.append((abs(trial[axis] - values[axis]), axis, tuple(trial)))
+        return min(candidates)[2]
+
+    def _lattice_clear_pitch(self, index: int, values: list, fallback: list, step: float) -> list:
+        """@brief `values` with one fallback axis raised, on the grid, until every off-axis copy keeps the clearance.
+
+        @param index Index of the source pad.
+        @param values The (x, y) default pitch, mm, per axis.
+        @param fallback The axes whose value is the fallback (no declared
+            value kept): only these may grow; a declared value is evidence.
+        @param step The grid step, mm (`_footprint_paste_step`).
+        @return The values, unchanged when no copy off both axes, in an array
+            of any size, comes closer than the copy clearance to another
+            (`_array_lattice_contact`); else the fallback axis that needs the
+            smaller raise (X on a tie) raised to the least grid multiple from
+            which on none does.
+        @note Review of H3 (2026-11-20, finding 3): the copies one row and one
+            column away were the only ones checked, so a bar rotated by 20
+            degrees cleared them and touched the copy three columns and one
+            row away. The search is finite: past the copper's own extent plus
+            the clearance on an axis (`_lattice_reach`) no copy off that
+            axis can reach another, so the scan ends there at the latest. The
+            copies ALONG an axis are judged per axis (the declared value, or
+            the side-by-side floor), as before.
+        """
+        record = self._array_source_copper(index)
+        if record is None:
+            return values
+        box, _copper, clearance = record
+        if self._array_lattice_contact(index, values, clearance) is None:
+            return values
+        raises = []
+        for axis in fallback:
+            reach = self._on_paste_grid(self._lattice_reach(box, axis, clearance), step)
+            candidate = values[axis]
+            raised = reach
+            while step > 0 and candidate < reach - 1e-9:
+                trial = list(values)
+                trial[axis] = candidate
+                if self._array_lattice_contact(index, trial, clearance) is None:
+                    raised = candidate
+                    break
+                candidate = round(candidate + step, 6)
+            raises.append((max(raised, values[axis]) - values[axis], axis, max(raised, values[axis])))
+        if not raises:
+            return values
+        _gain, axis, raised = min(raises)
+        values = list(values)
+        values[axis] = raised
+        return values
+
+    @staticmethod
+    def _lattice_reach(box, axis: int, gap: float) -> float:
+        """Centre distance along `axis`, mm, from which on two copies of a pad with enclosing `box` keep `gap` whatever their offset across."""
+        return (box[2] - box[0] if axis == 0 else box[3] - box[1]) + gap
+
+    def _array_source_copper(self, index: int):
+        """`_copper_record` (box, copper, clearance) of pad `index` seen from the top; None when it cannot be seen."""
+        try:
+            seen = self.package_geometry.pins_seen_from_top()[index]
+            return _copper_record(self.package_geometry, seen)
+        except (TypeError, ValueError, ArithmeticError, IndexError, AttributeError):
+            return None
+
+    def _array_lattice_contact(self, index: int, pitch, gap: float, extent=None, off_axis_only: bool = True):
+        """@brief A (columns, rows) offset between two cells of an array of pad `index` whose copies keep less than `gap` mm of free copper; None when none.
+
+        @param index Index of the source pad.
+        @param pitch (x, y) pitch of the array, mm. Its signs do not matter:
+            the offsets between two cells of an array, (i * x, j * y) for
+            |i| < columns and |j| < rows, are the same set for either sign.
+        @param gap Free copper required between two copies, mm.
+        @param extent Optional (columns, rows) of the array; None for an
+            array of any size.
+        @param off_axis_only True to check only the offsets with i and j both
+            non-zero (the copies side by side are judged per axis,
+            `_array_copy_pitch`).
+        @return The first (i, j) found, nearest first; None when every copy
+            keeps `gap`, or when the pad cannot be seen.
+        @note Finite and exact: a copy farther than the copper's own extent
+            plus `gap` along an axis (`_lattice_reach`) cannot come closer
+            than `gap`, so only the offsets within that reach are measured,
+            with `copper_separation` on the translated copper. The copper is
+            point-symmetric, so (i, j) and (-i, -j) are one check.
+        """
+        from ..core.package_geometry import copper_separation
+        record = self._array_source_copper(index)
+        if record is None:
+            return None
+        box, (core, radius), _clearance = record
+        limits = []
+        for axis in (0, 1):
+            value = abs(float(pitch[axis]))
+            cells = None if extent is None else int(extent[axis])
+            if cells is not None and cells <= 1:
+                limits.append(0)
+                continue
+            if value <= 1e-9:
+                # Copies stacked along this axis: the first one is on the source.
+                return (1, 0) if axis == 0 else (0, 1)
+            count = math.ceil(self._lattice_reach(box, axis, gap) / value - 1e-9) - 1
+            limits.append(max(0, count) if cells is None else min(max(0, count), cells - 1))
+        offsets = [(i, j) for i in range(0, limits[0] + 1) for j in range(-limits[1], limits[1] + 1)
+                   if (i > 0 or j > 0) and not (off_axis_only and (i == 0 or j == 0))]
+        offsets.sort(key=lambda cell: math.hypot(cell[0] * float(pitch[0]), cell[1] * float(pitch[1])))
+        for i, j in offsets:
+            dx, dy = i * abs(float(pitch[0])), j * abs(float(pitch[1]))
+            moved = ([(x + dx, y + dy) for x, y in core], radius)
+            if copper_separation((core, radius), moved) < gap - 1e-9:
+                return (i, j)
+        return None
+
+    def _array_off_axis_clear_pitch(self, index: int, pitch, extent, gap: float, axis: int, step: float):
+        """@brief The least grid multiple, mm, from the array's own pitch on `axis` up at which no off-axis copy of the array keeps less than `gap`.
+
+        @param index Index of the source pad.
+        @param pitch The array's (x, y) pitch, mm (signs ignored).
+        @param extent (columns, rows) of the array.
+        @param gap Free copper required, mm.
+        @param axis 0 raises X with Y as it is, 1 raises Y with X as it is.
+        @param step The grid step, mm.
+        @return That value; the reach of the copper (`_lattice_reach`, on the
+            grid) when no smaller multiple clears; None when the pad cannot be
+            seen.
+        """
+        record = self._array_source_copper(index)
+        if record is None:
+            return None
+        reach = self._on_paste_grid(self._lattice_reach(record[0], axis, gap), step)
+        values = [abs(float(pitch[0])), abs(float(pitch[1]))]
+        candidate = self._on_paste_grid(values[axis], step)
+        while step > 0 and candidate < reach - 1e-9:
+            trial = list(values)
+            trial[axis] = candidate
+            if self._array_lattice_contact(index, trial, gap, extent) is None:
+                return candidate
+            candidate = round(candidate + step, 6)
+        return max(reach, values[axis])
+
+    @staticmethod
+    def _on_paste_grid(value: float, step: float) -> float:
+        """`value` mm rounded UP to a multiple of the grid `step` (1e-9 absorbs a float residue); unrounded without a step."""
+        if step <= 0:
+            return round(value, 6)
+        return round(math.ceil(value / step - 1e-9) * step, 6)
+
+    def _declared_array_pitch(self, index: int | None) -> tuple:
+        """@brief The (x, y) centre distances, mm, the documents declare for an array of pad `index`; None where none.
+
+        @param index Index of the source pad, None when unknown.
+        @return The package's nominal pin pitch (`terminal_dimensions`, role
+            «pitch») on the axis of the source pad's row and the declared row
+            spacing (`_declared_row_spacing`) on the other one, each None when
+            not declared. Pitch and row spacing are different values and
+            never stand in for each other.
+        @note CONTRACT CHANGED (review of H2, 2026-11-20, finding 4): a
+            declared value goes to an axis only when the pads agree with it
+            there. On each axis the pad's aligned neighbours
+            (`_aligned_neighbours`) either hold a neighbour at a whole
+            multiple of the value (`_neighbour_multiple`: a copy at that
+            multiple would land on the neighbour's copper), or contradict it
+            (the nearest neighbour off its lattice, re-review R1-F1), or say
+            nothing (no neighbour).
+            Of the two ways to lay the values on the axes (pitch on X and row
+            spacing on Y, or the reverse) the one with more agreeing axes
+            wins, then the one with fewer contradicted ones, then the one
+            whose agreeing neighbours stand at the smaller multiples (the
+            nearest neighbour exactly one declared value away is stronger
+            evidence than one four values away). A contradicted value is
+            left out (the fallback takes that axis); an axis without any
+            neighbour takes its value by elimination only when the other axis
+            agrees (pitch and row spacing are perpendicular). Two ways that tie with
+            agreeing evidence on both sides (a square grid of pads) leave
+            both axes to the fallback: the pads cannot tell the row's axis,
+            and the dialog asks the user to type it. Without any neighbour (a
+            lone pad) the convention of the dialog: the pitch on X and the
+            row spacing on Y. The nearest neighbour alone decided before:
+            two rows of pads 10.16 mm apart in a row and 7.62 mm across put
+            the 2.54 mm pitch across the rows.
+        @note CONTRACT CHANGED (review of H3, 2026-11-20, finding 4): a tie
+            with ONE value declared whose neighbours stand exactly one value
+            away on both axes (k = 1, a 2 x N header with only the pitch
+            declared) gives that value to both axes: each is measured by its
+            own neighbour. A tie at larger multiples, or with both values
+            declared (a square grid), still leaves both axes to the fallback.
+        @note CONTRACT CHANGED (review of 2026-11-21, G10-3): a package whose
+            orientation is not a multiple of 90 degrees gives (None, None):
+            its rows are off the dialog's X and Y, so the declared values
+            belong to no axis of a screen-axis array (the fallback, on the
+            copper, takes both). The neighbours are judged in the package's
+            own frame (`_aligned_neighbours`), so a package turned 90 or 270
+            degrees reads its rows on the right screen axis.
+        @note CONTRACT CHANGED (review of the third round, 2026-11-21,
+            M3-L1): «lone» meant no neighbour at all, so a 1 x 2 header with
+            a square 2.0 mm pin 1 and a round 1.6 mm pin 2 gave (None, None)
+            while a lone pad and a 1 x 2 header of identical pads gave the
+            pitch on X. A pad whose neighbours are ALL of kinds no declared
+            value can be judged on (`_judged_neighbours` empty on both axes:
+            no copy of it, no row of two identical pads) has no evidence
+            either way, exactly like a lone pad: the dialog's convention
+            applies. A row of two or more identical pads in line still
+            judges (and can contradict) as before.
+        """
+        pitch, spacing = _declared_lattice_values(self.package_geometry, getattr(self, "_declared_row_spacing", None))
+        if pitch is None and spacing is None:
+            return (None, None)
+        if _package_off_axis_turn(self.package_geometry) is not None:
+            # Review of 2026-11-21, G10-3: the pitch and the row spacing run
+            # along the package's rows; a package turned off the screen axes
+            # has rows no screen-axis array («Crea serie…» copies along X and
+            # Y of the view) can follow, so neither value belongs to an axis
+            # of the dialog. The convention of a lone pad applied them on X
+            # and Y all the same.
+            return (None, None)
+        neighbours = self._aligned_neighbours(index) if index is not None else ((), ())
+        # A pad with no neighbour a declared value can be judged on (M3-L1)
+        # is as alone as a pad with no neighbour at all.
+        lone = not any(MainWindow._judged_neighbours(items) for items in neighbours)
+        best = None
+        tied = False
+        # Way 0 lays (pitch, spacing) on (X, Y), way 1 on (Y, X): the
+        # dialog's convention first, so it wins a tie without any evidence.
+        for way in (0, 1):
+            axes = {0: pitch, 1: spacing} if way == 0 else {1: pitch, 0: spacing}
+            agree = contradicted = multiples = 0
+            values = [None, None]
+            silent = []
+            for axis, value in axes.items():
+                if value is None:
+                    continue
+                verdict = self._neighbour_multiple(neighbours[axis], value)
+                if verdict is None:
+                    silent.append((axis, value))
+                elif verdict == 0:
+                    contradicted += 1
+                else:
+                    agree += 1
+                    multiples += verdict
+                    values[axis] = value
+            if lone or agree:
+                # An axis without neighbours takes its value by elimination
+                # (pitch and row spacing are perpendicular) only when the
+                # other axis agrees, or when the pad is alone (the dialog's
+                # convention); beside a contradicting row it stays unknown.
+                for axis, value in silent:
+                    values[axis] = value
+            score = (agree, -contradicted, -multiples)
+            if best is None or score > best[0]:
+                best, tied = (score, values), False
+            elif score == best[0] and values != best[1] and agree:
+                tied = True
+        if tied:
+            # Review of H3 (2026-11-20, finding 4): with ONE value declared,
+            # pads standing exactly one value away on BOTH axes measure it on
+            # both (a 2 x N header with only its 2.54 mm pitch declared):
+            # each axis then takes it from its own neighbour, a measure, not
+            # the pitch reused as row spacing. Any other tie stays unknown.
+            single = [value for value in (pitch, spacing) if value is not None]
+            if len(single) == 1 and all(self._neighbour_multiple(neighbours[axis], single[0]) == 1
+                                        for axis in (0, 1)):
+                return (single[0], single[0])
+            return (None, None)
+        return tuple(best[1])
+
+    @staticmethod
+    def _neighbour_multiple(neighbours, value: float):
+        """@brief How the aligned neighbours of one axis judge a declared centre distance.
+
+        @param neighbours (distance, tolerance, same series[, series]) items,
+            mm, of the pad's aligned neighbours on the axis
+            (`_aligned_neighbours`); the tolerance is the rounding the two
+            centres compared can carry (review of H4, finding 5); «same
+            series» is True for a neighbour of the source pad's own copper;
+            the optional fourth value is the neighbour's own series key.
+        @param value The declared distance, mm.
+        @return None when no neighbour of the judged series stands on the
+            axis (nothing to judge); 0 when the nearest of them stands off the
+            value's lattice (the value is contradicted); else the whole
+            multiple k >= 1 of that nearest neighbour (|distance - k * value|
+            within its tolerance).
+        @note CONTRACT CHANGED (review of 2026-11-21, G10-1): ONE neighbour on
+            the lattice agreed, whatever the nearer ones said, so a 2.0 mm row
+            of six pads «agreed» with a declared 2.5 mm (the pad 10 mm away is
+            4 x 2.5) and a 1.27 mm row with 2.54 mm (every other pad). The
+            tolerance is no longer multiplied by k: a centre distance is the
+            difference of TWO centres, each with its own rounding, however
+            many pitches lie between them.
+        @note CONTRACT CHANGED (re-review of 2026-11-21, R1-F1): the G10-1
+            rule required EVERY neighbour of the series on the lattice, so two
+            arrays sharing a row (a 1 x 8 and a 1 x 6 header 4.06 mm apart)
+            cancelled a correct 2.54 mm pitch: the second array has its own
+            phase. Only the source's own run is judged now: walking the
+            neighbours outward by distance, the nearest one must stand on the
+            lattice (a gap of a whole number of pitches still continues the
+            run), and the walk stops at the first neighbour off it, which
+            belongs to another array. The verdict is the nearest neighbour's,
+            since the run's least multiple is the nearest one's. Still
+            contradicted: a 2.0 mm row against 2.5 mm, a 1.27 mm row against
+            2.54 mm (the nearest neighbour is off the lattice). Limit, stated:
+            a pad at the end of an array whose nearest neighbour is the first
+            pad of ANOTHER array, closer than one pitch, is judged by that
+            neighbour and contradicts (the other pads of its array agree).
+        @note Only the source's series is judged (same copper box and pad
+            type, `_aligned_neighbours`): an exposed pad, a mounting hole or a
+            tab of another size in line with the pins is not a copy of them,
+            sits at its own place, and neither agrees nor contradicts.
+            Structural (the copies of an array are identical), not a
+            tolerance.
+        @note CONTRACT CHANGED (re-review of 2026-11-21, R1-F2): a source of
+            its own kind in a row of other pads (a square 2.0 mm pin 1 among
+            round 1.6 mm pins) had no neighbour of its series and the declared
+            pitch was dropped. When no neighbour shares the source's series,
+            the row's own series judges: the series of the nearest group of at least two identical neighbours (two copies are
+            the least that forms a row), with the source's distances to them.
+            A lone odd pad (no two identical neighbours) still judges nothing.
+        @note CONTRACT CHANGED (review of the third round, 2026-11-21,
+            M3-M1): the row's series judged only when NO neighbour shared the
+            source's series, so in two headers in one row (a 1 x 8 and a
+            1 x 6, 4.06 mm apart) each with a square pin 1, the only
+            same-series neighbour of pin 1 was pin 9, the other header's
+            pin 1, off the lattice: the declared 2.54 mm was contradicted.
+            The neighbours judged are now chosen by `_judged_neighbours`
+            (the source's own series, plus the row's series when the source
+            is the odd one out of its row) and walked TOGETHER, nearest
+            first: the run ends at the first of them off the lattice, so a
+            same-series pad beyond the row's run no longer overrides it.
+        """
+        series = MainWindow._judged_neighbours(neighbours)
+        if not series:
+            return None
+        verdict = None
+        for item in sorted(series, key=lambda entry: entry[0]):
+            distance, tolerance = item[0], item[1]
+            multiple = max(1, round(distance / value))
+            if abs(distance - multiple * value) > tolerance + 1e-9:
+                # The first neighbour off the lattice ends the source's run:
+                # beyond it stands another array of the row (R1-F1).
+                break
+            verdict = multiple if verdict is None else min(verdict, multiple)
+        return 0 if verdict is None else verdict
+
+    @staticmethod
+    def _judged_neighbours(neighbours) -> list:
+        """@brief The aligned neighbours of one axis a declared centre distance is judged on.
+
+        @param neighbours `_aligned_neighbours` items of one axis
+            (distance, tolerance, same series[, series key]).
+        @return The neighbours of the source's own series (items without the
+            third value count as such), joined by the row's series
+            (`_row_series_of` over the other neighbours) when that row holds
+            more copies than the source's own series does, the source
+            included: the source is then the odd one out of its row (a square
+            pin 1 among round pins) and the row's array is the one it belongs
+            to. [] when nothing can be judged (no copy of the source and no
+            row of two identical pads).
+        @note The comparison of copy counts is structural, not a tuned
+            threshold: an array is made of identical copies, and the series
+            with more copies in line is the array the row is. It keeps a pin
+            of a long row judged by its own copies even with two mounting
+            holes or two square pins 1 in line (two copies against many).
+            Fragile case, stated: with as many copies of the source's series
+            as of the row's (a 1 x 4 header whose pins 1 and 2 are square,
+            pins 3 and 4 round, seen from pin 1), only the source's series
+            judges. Review of the third round, 2026-11-21, M3-M1.
+        """
+        if not neighbours:
+            return []
+        own = [item for item in neighbours if len(item) < 3 or item[2]]
+        others = [item for item in neighbours if len(item) >= 3 and not item[2]]
+        row = MainWindow._row_series_of(others)
+        # The source plus its own copies against the row's copies.
+        if len(row) > len(own) + 1:
+            return own + row
+        return own
+
+    @staticmethod
+    def _row_series_of(neighbours) -> list:
+        """@brief The neighbours of the row a source of another kind stands in: the nearest group of two or more identical pads.
+
+        @param neighbours `_aligned_neighbours` items of one axis, none of the
+            source's own series.
+        @return The items of the group whose series key (the fourth value)
+            is shared by at least two neighbours and whose nearest member is
+            the nearest of all such groups; [] when there is none (a lone odd
+            pad, or items without a series key). Re-review of 2026-11-21,
+            R1-F2.
+        """
+        groups = {}
+        for item in neighbours:
+            if len(item) >= 4:
+                groups.setdefault(item[3], []).append(item)
+        rows = [items for items in groups.values() if len(items) >= 2]
+        if not rows:
+            return []
+        return min(rows, key=lambda items: min(entry[0] for entry in items))
+
+    def _aligned_neighbours(self, index: int) -> tuple:
+        """@brief ((distance, tolerance), ...) per axis, mm, of the pads in the same row (X) and the same column (Y) as pad `index`.
+
+        @param index Index of the pad (top view).
+        @return Two tuples, X then Y, empty when no pad stands in that row or
+            column. A pad is in the same row when the centres differ along Y by
+            less than half the smaller copper height of the two (each centre
+            lies inside the other's strip): a structural test on the pads' own
+            sizes. Its tolerance along the row is the rounding the two
+            centres can carry (`_printed_half_unit` of each), per declared
+            step.
+        @note CONTRACT CHANGED (review of H3, 2026-11-20, finding 5): the
+            tolerance along the row was half the smaller copper width, so a
+            1.7 mm pad 2.0 mm away «agreed» with a 2.54 mm pitch (21 % off
+            the lattice) and the default proposed a pitch the pads do not
+            have. A neighbour now agrees only when it stands where the
+            documents print it, to their printing resolution.
+        @note CONTRACT CHANGED (review of H4, 2026-11-20, finding 5): the
+            tolerance was a fixed 0.005 mm, half the rounding of ONE printed
+            value, while a centre distance is the difference of TWO rounded
+            centres: pads at +-0.33 mm (printed from +-0.325) stand 0.66 mm
+            apart and contradicted a correct 0.65 mm pitch. Each centre now
+            brings its own half unit, from the decimals it is written with.
+        @note CONTRACT CHANGED (review of 2026-11-21, G10-1): each item is
+            (distance, tolerance, same series, series key: R1-F2 of the
+            re-review, so a source unlike its row is judged by the row's own
+            series, `_row_series_of`); «same series» is True for a
+            neighbour whose copper box (width and height, mm, to 1e-6) and
+            pad type are the source pad's: a copy of it, the only kind a
+            declared pitch can be judged on (`_neighbour_multiple`).
+        @note CONTRACT CHANGED (review of 2026-11-21, G10-2): the half unit
+            comes from the centre coordinates AS STORED (the source frame the
+            documents print them in), never from the top-view coordinates:
+            the frame shift of a package given from pin 1 or a custom origin
+            (`body_frame_offset`) is the program's arithmetic and wrote
+            0.66 - 3.6575 with four decimals, so the tolerance shrank to
+            0.00005 mm and a correct pitch was contradicted.
+        @note CONTRACT CHANGED (review of 2026-11-21, G10-3): rows and
+            columns are judged in the package's own frame (its orientation
+            undone, the mirror and the frame shift kept): «aligned» meant the
+            screen axes, so a package turned off them had no neighbour at
+            all. For a package turned 90 or 270 degrees the two axes are
+            swapped back onto the screen's; for any other turn the returned
+            axes are the package's (`_declared_array_pitch` gives no value to
+            a screen axis then).
+        """
+        package = self.package_geometry
+        try:
+            orientation = float(getattr(package, "orientation_deg", 0.0) or 0.0)
+            # The package's frame: the same pads with the orientation undone.
+            frame = replace(package, orientation_deg=0.0) if orientation % 360 else package
+            seen_all = frame.pins_seen_from_top()
+            boxes = [_copper_record(frame, pin)[0] for pin in seen_all]
+            source, box = seen_all[index], boxes[index]
+        except (TypeError, ValueError, ArithmeticError, IndexError):
+            return ((), ())
+        # `pins_seen_from_top` keeps the order of the stored pads.
+        stored = list(package.pins)
+
+        def series(pin, pin_box) -> tuple:
+            """The copper box size and pad type of a pad: equal for the copies of one array."""
+            return (round(pin_box[2] - pin_box[0], 6), round(pin_box[3] - pin_box[1], 6), str(pin.pad_type))
+        own = series(source, box)
+        found = ([], [])
+        for position, (other, other_box) in enumerate(zip(seen_all, boxes)):
+            # Lands sharing the pad's number are the same pin, not a neighbour.
+            if position == index or str(other.number) == str(source.number):
+                continue
+            dx, dy = abs(other.x_mm - source.x_mm), abs(other.y_mm - source.y_mm)
+            height = min(box[3] - box[1], other_box[3] - other_box[1])
+            width = min(box[2] - box[0], other_box[2] - other_box[0])
+            for axis, along, across, strip in ((0, dx, dy, height), (1, dy, dx, width)):
+                if along > 1e-9 and across < strip / 2:
+                    # The package frame's X is the stored X (negated by a
+                    # mirror, moved by the frame shift), its Y the stored Y.
+                    ends = ((stored[index].x_mm, stored[position].x_mm) if axis == 0
+                            else (stored[index].y_mm, stored[position].y_mm))
+                    key = series(other, other_box)
+                    found[axis].append((along, sum(self._printed_half_unit(end) for end in ends),
+                                        key == own, key))
+        result = tuple(tuple(sorted(items)) for items in found)
+        quarter = round(orientation / 90.0)
+        if abs(orientation - 90.0 * quarter) <= 1e-9 and quarter % 2:
+            # Turned 90 or 270 degrees: the package's rows run along the
+            # screen's other axis.
+            result = (result[1], result[0])
+        return result
+
+    #: The coarsest resolution, mm, a pad centre is taken to be printed with
+    #: when a neighbour pad is compared with a declared pitch or row spacing
+    #: (`_neighbour_multiple`, through `_printed_half_unit`): two decimals,
+    #: what a mechanical drawing prints a dimension with. A centre written
+    #: with more decimals (0.3175, 0.254) was printed finer and carries less
+    #: rounding. A resolution, not a value tuned on a package: pads 0.508 mm
+    #: apart (centres +-0.254) still contradict a 0.5 mm pitch, pads at
+    #: +-0.33 mm agree with 0.65 mm. Fragile on one side, declared: a centre
+    #: printed with ONE decimal (2.5) is read as 2.50, so its real rounding
+    #: (0.05 mm) is not granted; granting it would let 2.5 mm agree with a
+    #: 2.54 mm pitch. The digits stand for the printing resolution because
+    #: every package pad position is printed or typed: the extraction reads
+    #: them from the documents (`package_from_mapping` of the analysis), the
+    #: user types or drags them. No photo measurement reaches
+    #: `package_geometry.pins` (review of 2026-11-21, G10-5, checked): the
+    #: photo's land measures (`services/edge_lands.py`) set the castellated
+    #: sides' land WIDTHS (`datasheet_extractor._apply_measured_lands`) and
+    #: `photo_refine` rounds board component BODIES to 0.01 mm, both outside
+    #: the package pads. Should a measured position ever enter them, it needs
+    #: its own provenance key in `core.tht_estimates.SOURCE_KEYS` and must be
+    #: left out of this agreement test, not judged by its digits.
+    _LATTICE_PRINT_RESOLUTION_MM = 0.01
+
+    @classmethod
+    def _printed_half_unit(cls, value: float) -> float:
+        """@brief Half the unit of the last decimal a centre coordinate is written with, mm: the rounding it can carry.
+
+        @param value A pad centre coordinate, mm.
+        @return 0.5 x 10^-d, d being the decimals of `value` rounded to 1e-6
+            mm (float residue dropped), and never more than half
+            `_LATTICE_PRINT_RESOLUTION_MM`.
+        """
+        text = f"{abs(round(float(value), 6)):.6f}".rstrip("0")
+        decimals = len(text.split(".", 1)[1]) if "." in text else 0
+        return 0.5 * min(cls._LATTICE_PRINT_RESOLUTION_MM, 10.0 ** -decimals)
+
+    def _aligned_neighbour_distances(self, index: int) -> tuple:
+        """@brief (x, y) distance, mm, from pad `index` to its nearest neighbour in the same row and in the same column.
+
+        @param index Index of the pad (top view).
+        @return Each None when no pad stands in that row or column
+            (`_aligned_neighbours`, whose row and column test it shares).
+        """
+        return tuple(items[0][0] if items else None for items in self._aligned_neighbours(index))
+
+    def _array_copy_pitch(self, index: int, gap: float):
+        """(x, y) least centre distance, mm, from which on copies of pad `index` side by side keep `gap` mm of free copper; None when unseen.
+
+        Exact on the copper KiCad draws (`copper_separation`). Every copper is
+        convex and point-symmetric, so along an axis the copies lack `gap` on
+        ONE interval starting at 0 (a copy on its source): its upper end is
+        the answer. The copies off both axes are judged by
+        `_array_lattice_contact`.
+        CONTRACT CHANGED (review of H3, 2026-11-20, finding 3): the
+        `diagonal` parameter (the copies one row and one column away) is gone:
+        the lattice check measures every off-axis copy that can reach.
+        """
+        record = self._array_source_copper(index)
+        if record is None:
+            return None
+        box, (core, radius), _clearance = record
+        from ..core.package_geometry import copper_separation
+        result = []
+        for axis, extent in ((0, box[2] - box[0]), (1, box[3] - box[1])):
+            def free(distance: float, axis=axis) -> float:
+                """Free copper between the pad and its copy `distance` mm along the axis."""
+                dx, dy = (distance, 0.0) if axis == 0 else (0.0, distance)
+                return copper_separation((core, radius), ([(x + dx, y + dy) for x, y in core], radius))
+            result.append(round(self._clear_from(free, extent + gap, gap), 6))
+        return tuple(result)
+
+    @staticmethod
+    def _clear_from(free, high: float, gap: float) -> float:
+        """The least distance in [0, `high`] from which on `free(distance)` stays >= `gap`; `free(high) >= gap` is known.
+
+        `free` is the copper separation along one axis: its positive part is a
+        distance between convex sets, convex in the distance, so the copies
+        lack `gap` on one interval starting at 0; its upper end is bisected.
+        """
+        if free(high - gap) >= -1e-9 and abs(free(high) - gap) <= 1e-9:
+            # The copper fills its box along the axis (every unrotated pad).
+            return high
+        low = 0.0
+        for _step in range(60):
+            middle = (low + high) / 2
+            if free(middle) >= gap:
+                high = middle
+            else:
+                low = middle
+        return high
+
+    def _array_touch_pitch(self, index: int):
+        """@brief (x, y) centre distance, mm, up to which copies of pad `index` side by side touch: the validation refuses them there.
+
+        @param index Index of the source pad.
+        @return The least distances from which on the copies' copper is apart
+            on each axis for the validation (free copper beyond its 1e-6 mm
+            tolerance); below them it refuses the copies. None when the pad
+            cannot be seen.
+        @note The threshold of `package_geometry.overlapping_pad_pairs`,
+            which refuses copper that overlaps OR touches: the hard limit of
+            «Crea serie…», below the clearance floor (`_array_pitch_floor`).
+        """
+        from ..core.package_geometry import _OVERLAP_EPS
+        # Just past the validation's own tolerance: at this distance the
+        # copies are no longer «overlapping or touching» for it.
+        return self._array_copy_pitch(index, 2 * _OVERLAP_EPS)
+
+    def _array_pitch_floor(self, index: int):
+        """@brief Least (x, y) pitch, mm, at which copies of pad `index` side by side keep their copper clearance.
+
+        @param index Index of the source pad.
+        @return (x, y) centre distances at which two copies side by side keep
+            the clearance a copy keeps (`_pad_copy_clearance`: 0.2 mm,
+            `pin_header.MIN_PAD_GAP_MM`, or a larger declared local value),
+            exact on the copper (`_array_copy_pitch`) and NOT rounded; None
+            when the pads cannot be seen (an invalid package).
+        @note CONTRACT CHANGED (review of H1, 2026-11-20, finding 2): it was
+            the enclosing box plus the clearance rounded UP to the grid, so
+            the declared pitch was compared with a value larger than the
+            copper needs. The grid rounding belongs only to the fallback
+            default (`_default_array_pitch`). One threshold refuses an array,
+            the copper touching (`_array_touch_pitch`); this floor is the
+            pitch the program proposes, with the same clearance as the copies
+            of Ctrl+D (`_free_pad_copy_step`).
+        """
+        record = self._array_source_copper(index)
+        if record is None:
+            return None
+        return self._array_copy_pitch(index, record[2])
+
+    def _pad_array_pins(self, index: int, spec: dict) -> list:
+        """@brief The package pads with the array of pad `index` appended.
+
+        @param index Index of the source pad.
+        @param spec `PadArrayDialog.spec()`: rows, columns, pitch_x, pitch_y
+            (mm, top view: X right, Y down), scheme, start, prefix.
+        @return The full validated pad list.
+        @throws ValueError When a new number is taken by another pad (never
+            reused silently) or the package refuses the array (overlaps,
+            KiCad's reach): the message is the reason to show.
+        """
+        from ..core.pad_numbering import array_numbering, used_by_others
+        package = self.package_geometry
+        source = package.pins[index]
+        # Seen from the top ONCE: each call validates the whole package, and a
+        # 10x10 array on 400 pads froze the GUI for seconds (review of G1b, M1).
+        seen_all = package.pins_seen_from_top()
+        seen = seen_all[index]
+        cells = array_numbering(spec["rows"], spec["columns"], spec["scheme"], source.number,
+                                spec["start"], spec.get("prefix", ""))
+        new_numbers = [number for _row, _column, number in cells[1:]]
+        # Numbers that only READ alike («B5»/«B05») are a warning in the
+        # dialog, not a refusal (H2, R7-G7): typed by the user, they stand.
+        taken = used_by_others(new_numbers, [pin.number for pin in package.pins], read_alike=False)
+        if taken:
+            raise ValueError(self.i18n.text(
+                "Numeri già usati da altri pad: {numbers}. Scegli un altro primo numero o un altro "
+                "prefisso.").format(numbers=", ".join(taken)))
+        # A number no pad of the draft carries may still name a pin of the
+        # symbol or a pad of the applied footprint (review of 2026-11-21,
+        # GB1): an array taking it would give that pin new copper silently.
+        held = used_by_others(new_numbers, self._numbers_taken_for_new_pads(), read_alike=False)
+        if held:
+            raise ValueError(self.i18n.text(
+                "Numeri ancora usati dai pin del simbolo o dal footprint applicato: {numbers}. Scegli un "
+                "altro primo numero o un altro prefisso, oppure togli quei pin con «Rimuovi i pin assenti "
+                "dal footprint» nella scheda Simbolo.").format(numbers=", ".join(held)))
+        added = []
+        for row, column, number in cells[1:]:
+            x, y = _top_view_to_source(package, seen.x_mm + column * float(spec["pitch_x"]),
+                                       seen.y_mm + row * float(spec["pitch_y"]), first_seen=seen_all[0])
+            added.append(self._user_pad(source, number, x, y, source.side))
+        pins = list(package.pins) + added
+        try:
+            self._checked_pad_edit(package, pins, append_index_map(len(package.pins)))
+        except ValueError as exc:
+            remedy = self._array_overlap_remedy(index, spec, seen_all)
+            if remedy:
+                # The validation's sentence has no full stop of its own.
+                reason = str(exc).rstrip()
+                raise ValueError(f"{reason}{'' if reason.endswith(('.', ':', ';')) else '.'} {remedy}") from exc
+            raise
+        return pins
+
+    def _array_overlap_remedy(self, index: int, spec: dict, seen_all) -> str:
+        """@brief The remedy of an array whose copies overlap a pad, '' when none of them does.
+
+        @param index Index of the source pad.
+        @param spec `PadArrayDialog.spec()`.
+        @param seen_all The package's pads seen from the top (before the array).
+        @return Translated text naming, on each axis, the centre distance up
+            to which the copies touch (`_array_touch_pitch`, the refusal's own
+            threshold) and the pitch at which they keep the copy clearance
+            (`_array_pitch_floor`), and the other way out (a negative pitch,
+            when the array runs into another pad); '' when the copies of the
+            array overlap nothing, so the refusal has another cause and keeps
+            its own text.
+        @note CONTRACT CHANGED (review of H1, 2026-11-20, finding 2): the
+            remedy named only the clearance floor rounded up to the grid, a
+            value the validation does not ask for.
+        @note CONTRACT CHANGED (review of H2, 2026-11-20, finding 5): the
+            values are named only when the array's own pitch falls short of
+            them on an axis that has copies. When the copies side by side are
+            apart, a two-dimensional array whose diagonal copies touch gets
+            the X value with the array's Y pitch, and the Y value with its X
+            pitch (either raise clears it); otherwise the copies meet another
+            pad and the remedy says so, never values the pitch already meets.
+        @note CONTRACT CHANGED (review of H3, 2026-11-20, finding 3): two
+            copies off both axes that touch are named by their numbers and
+            their distance in columns and rows, with the grid values of X (Y
+            as it is) and of Y (X as it is) at which every off-axis copy of
+            the array keeps the clearance (`_array_off_axis_clear_pitch`).
+        @note The overlap is recognised geometrically
+            (`package_geometry.overlapping_pad_pairs` on the top-view copper of
+            the pads plus the copies), never from the refusal's translated
+            text (D3 of 2026-11-20: «pad sovrapposti tra i pin 2 e 11»
+            without a remedy).
+        """
+        from dataclasses import replace as replaced
+        from ..core.package_geometry import overlapping_pad_pairs, pad_copper_shape
+        from ..core.pad_numbering import array_numbering, natural_key
+        try:
+            seen = seen_all[index]
+            cells = array_numbering(spec["rows"], spec["columns"], spec["scheme"], seen.number,
+                                    spec["start"], spec.get("prefix", ""))
+            copies = [replaced(seen, number=number, x_mm=seen.x_mm + column * float(spec["pitch_x"]),
+                               y_mm=seen.y_mm + row * float(spec["pitch_y"]))
+                      for row, column, number in cells[1:]]
+            outlines = [(pin, pad_copper_shape(pin)) for pin in list(seen_all) + copies]
+            pairs = overlapping_pad_pairs(outlines)
+        except (TypeError, ValueError, ArithmeticError, IndexError, KeyError):
+            return ""
+        first_copy = len(seen_all)
+        if not any(later >= first_copy or earlier >= first_copy for later, earlier in pairs):
+            return ""
+        generic = self.i18n.text("Aumenta il passo X o Y, oppure cambia il verso della serie con un passo "
+                                 "negativo se incontra un altro pad.")
+        touch = self._array_touch_pitch(index)
+        floor = self._array_pitch_floor(index)
+        if touch is None or floor is None:
+            return generic
+
+        def shown(value: float, up: bool) -> str:
+            """`value` mm to the micrometre: rounded up for a pitch to reach, down for a limit to pass."""
+            scaled = value * 1000
+            return f"{(math.ceil(scaled - 1e-6) if up else math.floor(scaled + 1e-6)) / 1000:g}"
+        # The refusal's own threshold (the copper touching) and the pitch the
+        # program proposes (the copy clearance): review of H1, finding 2.
+        clearance = _copper_record(self.package_geometry, seen_all[index])[2]
+        pitch_x, pitch_y = abs(float(spec["pitch_x"])), abs(float(spec["pitch_y"]))
+        columns, rows = int(spec["columns"]) > 1, int(spec["rows"]) > 1
+        short = (columns and pitch_x < touch[0] - 1e-9) or (rows and pitch_y < touch[1] - 1e-9)
+        if not short:
+            # Review of H2 (2026-11-20, finding 5): the copies side by side
+            # are apart, so the values above are already met. Either two
+            # copies off both axes touch (a pad rotated off the axes), or the
+            # series runs into another pad.
+            # CONTRACT CHANGED (review of H3, 2026-11-20, finding 3): the
+            # remedy is built from the pair the validation found touching,
+            # at its own offset in the array (not only one row and one column
+            # away), and names the values at which every off-axis copy of
+            # THIS array keeps the clearance; the earlier text named limits of
+            # the nearest diagonal that the pitch could already meet.
+            cell_of = {index: (0, 0)}
+            cell_of.update({first_copy + position: (row, column)
+                            for position, (row, column, _number) in enumerate(cells[1:])})
+            number_of = {index: seen.number}
+            number_of.update({first_copy + position: copy.number for position, copy in enumerate(copies)})
+            internal = next(((one, other) for one, other in pairs if one in cell_of and other in cell_of), None)
+            if internal is not None and rows and columns:
+                (row_a, column_a), (row_b, column_b) = cell_of[internal[0]], cell_of[internal[1]]
+                extent = (int(spec["columns"]), int(spec["rows"]))
+                step = self._footprint_paste_step()[0]
+                pitch = (pitch_x, pitch_y)
+                fit_x = self._array_off_axis_clear_pitch(index, pitch, extent, clearance, 0, step)
+                fit_y = self._array_off_axis_clear_pitch(index, pitch, extent, clearance, 1, step)
+                if fit_x is not None and fit_y is not None:
+                    first, second = sorted((number_of[internal[0]], number_of[internal[1]]), key=natural_key)
+                    return self.i18n.text(
+                        "Aumenta il passo: le copie {first} e {second} di questo pad (scarto di colonne "
+                        "{columns}, di righe {rows}) si toccano. Con {fx} mm in X (e {py} mm in Y), oppure "
+                        "con {fy} mm in Y (e {px} mm in X), le copie in diagonale restano a {gap} mm l'una "
+                        "dall'altra. Se la serie incontra un altro pad, cambia il verso con un passo "
+                        "negativo.").format(
+                            first=first, second=second, columns=abs(column_b - column_a), rows=abs(row_b - row_a),
+                            px=f"{pitch_x:g}", py=f"{pitch_y:g}", fx=f"{fit_x:g}", fy=f"{fit_y:g}",
+                            gap=f"{clearance:g}")
+            return generic
+        return self.i18n.text(
+            "Aumenta il passo: le copie di questo pad si toccano fino a {x} mm in X e {y} mm in Y fra i "
+            "centri; con almeno {fx} mm in X e {fy} mm in Y restano a {gap} mm l'una dall'altra. Se la "
+            "serie incontra un altro pad, cambia il verso con un passo negativo.").format(
+                x=shown(touch[0], False), y=shown(touch[1], False), fx=shown(floor[0], True),
+                fy=shown(floor[1], True), gap=f"{clearance:g}")
+
+    def _pad_array_refusal(self, index: int, spec: dict) -> str:
+        """@brief Why the array cannot be made ('' when it can): the dialog's check before OK."""
+        try:
+            self._pad_array_pins(index, spec)
+        except (TypeError, ValueError, ArithmeticError) as exc:
+            return str(exc)
+        return ""
+
+    def _create_pad_array(self, index: int, spec: dict) -> bool:
+        """@brief Add the array of pad `index` as ONE undo step; the new pads become the selection.
+
+        @param index Index of the source pad (it stays, as the array's first cell).
+        @param spec `PadArrayDialog.spec()`.
+        @return True when pads were added; False for a 1 x 1 array or a
+            refusal (a toast says why).
+        """
+        if self._refuse_pad_edit():
+            return False
+        package = self.package_geometry
+        if not 0 <= index < len(package.pins):
+            return False
+        try:
+            pins = self._pad_array_pins(index, spec)
+        except (TypeError, ValueError, ArithmeticError) as exc:
+            self._draw_feedback_toast(self.i18n.text("Modifica scartata."), str(exc))
+            return False
+        if len(pins) == len(package.pins):
+            return False
+        added = len(pins) - len(package.pins)
+        # [] when the draft refused the array (a toast said why, review R1, L4).
+        return bool(self._commit_new_pads(pins, self.i18n.text("{count} pad aggiunti.").format(count=added)))
+
+    def _show_pad_array_dialog(self, index: int) -> bool:
+        """@brief «Crea serie…» on one pad: ask rows, columns, pitch and numbering, then add the array.
+
+        @param index Index of the source pad.
+        @return True when the array was added.
+        """
+        from .footprint_pad_dialogs import PadArrayDialog
+        if self._refuse_pad_edit():
+            return False
+        package = self.package_geometry
+        if not 0 <= index < len(package.pins):
+            return False
+        turn = _package_off_axis_turn(package)
+        if turn is not None and any(value is not None for value in _declared_lattice_values(
+                package, getattr(self, "_declared_row_spacing", None))):
+            # Review of 2026-11-21, G10-3: said, not applied silently: the
+            # declared pitch runs along rows a screen-axis array cannot follow.
+            self.statusBar().showMessage(self.i18n.text(
+                "Il package è ruotato di {angle}° rispetto agli assi della vista: «Crea serie…» copia i pad "
+                "lungo X e Y della vista e non può seguire le sue file, quindi il passo e l'interasse "
+                "dichiarati non sono proposti.").format(angle=f"{turn:g}"), 15000)
+        # The numbers the applied pads and the pinout still use are taken too
+        # (review of 2026-11-21, GB1): the first free number proposed and the
+        # collisions shown never name a pin of the symbol.
+        dialog = PadArrayDialog(self, self.i18n.text, package.pins[index].number,
+                                self._numbers_taken_for_new_pads(), self._default_array_pitch(index),
+                                check=lambda spec: self._pad_array_refusal(index, spec))
+        if self._run_modal(dialog) != QDialog.DialogCode.Accepted:
+            return False
+        # `index` names a pad of the package the dialog was opened on (review M8, finding 1).
+        if self._package_changed_during_modal(package, self._modal_package_changed_text(dialog.windowTitle())):
+            return False
+        return self._create_pad_array(index, dialog.spec())
+
+    # ── «Rinumera pad…» ──────────────────────────────────────────────────────
+
+    def _start_pad_renumber(self) -> bool:
+        """@brief «Rinumera pad…»: ask the first number and prefix, then arm the click tool.
+
+        @return True when the tool was armed.
+        """
+        from .footprint_pad_dialogs import PadRenumberDialog
+        if self._refuse_pad_edit():
+            return False
+        dialog = PadRenumberDialog(self, self.i18n.text)
+        if self._run_modal(dialog) != QDialog.DialogCode.Accepted:
+            return False
+        start, prefix = dialog.values()
+        return self._arm_pad_renumber(start, prefix)
+
+    def _arm_pad_renumber(self, start: int, prefix: str = "") -> bool:
+        """@brief Arm «Rinumera pad…» from `prefix + start`: each click gives a pad the next number.
+
+        @param start First index.
+        @param prefix Text before the index.
+        @return True when armed; False when refused (a toast says why).
+        @note KiCad's renumber tool: the numbers show on the pads as they are
+            clicked; Escape or a right click ends it. The whole session is
+            ONE undo step (the first click records it, the next ones join it).
+        """
+        from ..core.pad_numbering import repeated_numbers
+        from .canvas_clicktools import ToolSpec
+        if self._refuse_pad_edit():
+            return False
+        self._cancel_footprint_drawing()
+        self._fp_renumber = {"next": int(start), "prefix": str(prefix or "").strip(), "pushed": False,
+                             "renumbered": [], "clicks": 0,
+                             "repeated_before": repeated_numbers(
+                                 pin.number for pin in self.package_geometry.pins if pin.pad_type != "np_thru_hole")}
+        self.preview_view.set_draw_mode(True, ToolSpec(self._PAD_RENUMBER_TOOL, count=0))
+        self._refresh_fp_hint()
+        return True
+
+    def _renumber_next_text(self) -> str:
+        """The number the next renumber click gives ('' without a session)."""
+        session = self._fp_renumber
+        return "" if session is None else f"{session['prefix']}{session['next']}"
+
+    def _renumber_clicked(self, point_mm) -> bool:
+        """@brief A click of «Rinumera pad…»: the package pad under it takes the next number.
+
+        @param point_mm The click, top-view mm.
+        @return True when a pad was renumbered (or already had that number).
+        @note A click on no pad does nothing. A number the package refuses
+            (two pads of different names on one number) is not given: the
+            toast says why and the same number waits for the next click.
+        @note A package replaced since the session started ends it first
+            (`_sync_footprint_draft_package`, review 2026-11-19, L2): the
+            session's undo step went with the replaced package's history, so
+            a click would edit the new package with no undo step.
+        """
+        self._sync_footprint_draft_package()
+        session = self._fp_renumber
+        package = getattr(self, "package_geometry", None)
+        if session is None or package is None:
+            return False
+        point = QPointF(point_mm[0] * _FP_PREVIEW_MM_TO_PX, point_mm[1] * _FP_PREVIEW_MM_TO_PX)
+        index = self.preview_view.package_pad_at(point)
+        if not 0 <= index < len(package.pins):
+            return False
+        number = self._renumber_next_text()
+        pins = list(package.pins)
+        if pins[index].number != number:
+            pins[index] = replace(pins[index], number=number)
+            try:
+                self._checked_pad_edit(package, pins, in_place_index_map(len(pins)))
+            except (TypeError, ValueError, ArithmeticError) as exc:
+                reason = str(exc)
+                if any(i != index and _pin_key(pin.number) == number for i, pin in enumerate(pins)):
+                    # The number belongs to a pad of another name: the way
+                    # through is a free range first, then the wanted numbers.
+                    from ..core.pad_numbering import next_free_numbers
+                    # Past the highest plain number: every number from there on is free.
+                    free = next_free_numbers(self._numbers_taken_for_new_pads(), 1, "1")[0]
+                    reason += " " + self.i18n.text(
+                        "Per scambiare numeri fra pad con nomi diversi rinumerali prima con numeri liberi "
+                        "(per esempio partendo da {free}), poi una seconda volta con quelli voluti.").format(free=free)
+                self._draw_feedback_toast(self.i18n.text("Modifica scartata."), reason)
+                return False
+            if not self._edit_footprint_draft({"package_pins": pins, "package_pin_map": in_place_index_map(len(pins))},
+                                              history="none" if session["pushed"] else "push"):
+                return False  # refused, a toast said why; the session goes on (review R1, L4)
+            session["pushed"] = True
+        session["next"] += 1
+        if index not in session["renumbered"]:
+            session["renumbered"].append(index)
+        self._select_pads_after_edit(session["renumbered"])
+        self._refresh_fp_hint()
+        return True
+
+    def _finish_pad_renumber(self) -> None:
+        """@brief End «Rinumera pad…»: say how many pads were renumbered and which numbers are now repeated.
+
+        @note A number the session left on several pads (a pad renumbered to
+            the number of a pad not clicked yet) is said in a toast: pads
+            sharing a number are one electrical pin, which is right for the
+            lands of an exposed pad and wrong otherwise; the user decides.
+        """
+        from ..core.pad_numbering import repeated_numbers
+        session, self._fp_renumber = self._fp_renumber, None
+        package = getattr(self, "package_geometry", None)
+        if session is None or package is None or not session["renumbered"]:
+            return
+        self.statusBar().showMessage(self.i18n.text("Pad rinumerati: {count}.").format(
+            count=len(session["renumbered"])), 6000)
+        now = repeated_numbers(pin.number for pin in package.pins if pin.pad_type != "np_thru_hole")
+        new = [number for number in now if number not in session["repeated_before"]]
+        if new:
+            self._draw_feedback_toast(self.i18n.text("Numeri ripetuti dopo la rinumerazione."), self.i18n.text(
+                "I numeri {numbers} sono ora su più pad: pad con lo stesso numero sono un solo pin elettrico. "
+                "Se non è voluto, rinumera ancora quei pad o cambia il numero nel pannello «Proprietà»; "
+                "Ctrl+Z annulla tutta la rinumerazione.").format(numbers=", ".join(new)))
+
+    def _disarm_orphan_renumber_tool(self) -> None:
+        """@brief Disarm «Rinumera pad…» when its session ended with the package it numbered.
+
+        @note Queued by `_sync_footprint_draft_package` (review 2026-11-19,
+            L2): the session is dropped at once, so no click edits the new
+            package; the tool itself is disarmed here, outside the state read
+            that found the package replaced. A tool armed again since (a new
+            session) is left alone.
+        """
+        if getattr(self, "_window_closed", False) or self._fp_renumber is not None:
+            return
+        collector = self._fp_click_collector()
+        spec = collector.spec if collector is not None else None
+        if collector is not None and collector.armed and spec is not None and spec.key == self._PAD_RENUMBER_TOOL:
+            self._cancel_footprint_drawing()
+
+    # ── Pad fields: panel, multi-pad dialog, numbers, overrides (item 9) ───────
+
+    @staticmethod
+    def _pad_shown_shape(pin) -> str:
+        """The shape key the pad dialog shows: «square» for a rectangle of equal sides."""
+        return ("square" if pin.shape == "rect" and abs(float(pin.pad_length_mm) - float(pin.pad_width_mm)) < 1e-9
+                else pin.shape)
+
+    @staticmethod
+    def _override_text(value, factor: float) -> str:
+        """@brief A local override as a field shows it: '' when not set (inherited), else its number.
+
+        @param value The stored value or None.
+        @param factor Stored-to-shown factor (100 for the paste ratio in %).
+        @return The text, at the file's resolution.
+        """
+        from ..core.sexpr import format_number
+        if value is None:
+            return ""
+        return format_number(round(float(value) * factor, 9) + 0.0)
+
+    def _parse_override_text(self, text, factor: float):
+        """@brief A typed local override: None for an empty field (inherit), else the stored number.
+
+        @param text What the user typed («,» is read as the decimal point).
+        @param factor Stored-to-shown factor (100 for the paste ratio in %).
+        @return None or a finite float in the stored unit.
+        @throws ValueError When the text is not a finite number (the message
+            says what to type).
+        """
+        cleaned = str(text if text is not None else "").strip().replace(",", ".")
+        if not cleaned:
+            return None
+        try:
+            value = float(cleaned)
+        except ValueError:
+            value = math.nan
+        if not math.isfinite(value):
+            raise ValueError(self.i18n.text(
+                "Valore non valido: «{text}». Scrivi un numero, oppure lascia vuoto per ereditare.").format(
+                    text=str(text).strip()))
+        return round(value / factor, 9) + 0.0
+
+    def _pad_property_specs(self, pads) -> tuple:
+        """@brief The «Proprietà» fields of selected package pads: (specs, title).
+
+        @param pads Indices into `package_geometry.pins` (one or more).
+        @return `FieldSpec` list and the bold title; ([], "") when no pad is valid.
+        @note One pad: its number (editable), position, type, shape, sizes,
+            angle, hole and local overrides. Several pads: the same fields
+            but the number (their numbers are listed, read-only), each with
+            the value they share or «(vari)» when they differ; an edit
+            applies to every selected pad (`_set_package_pads_fields`).
+        @note Positions are measured from the drawing origin with Y up, the
+            angle seen from the top: what the pad dialog shows. The hole is
+            offered only when every selected pad has one. An override field
+            left empty is inherited from the footprint and the board.
+        """
+        from .canvas_properties import FieldSpec
+        tx = self.i18n.text
+        package = getattr(self, "package_geometry", None)
+        if package is None:
+            return [], ""
+        try:
+            seen = package.pins_seen_from_top()
+        except (TypeError, ValueError, ArithmeticError):
+            seen = list(package.pins)
+        chosen = [index for index in pads if 0 <= index < len(package.pins)]
+        if not chosen:
+            return [], ""
+        stored = [package.pins[index] for index in chosen]
+        shown = [seen[index] for index in chosen]
+
+        def common(values):
+            found = list(dict.fromkeys(values))
+            return (found[0], False) if len(found) == 1 else (None, True)
+        specs = []
+        if len(chosen) == 1:
+            specs.append(FieldSpec("number", tx("Numero"), "text", str(stored[0].number),
+                                   tooltip=tx("Pad con lo stesso numero sono un solo pin elettrico.")))
+            title = tx("Pad {number}").format(number=stored[0].number)
+        else:
+            specs.append(FieldSpec("numbers", tx("Pad"), "readonly", ", ".join(str(p.number) for p in stored)))
+            title = tx("{count} elementi").format(count=len(chosen))
+        positions = [self._to_drawing_mm(float(pin.x_mm), float(pin.y_mm)) for pin in shown]
+        for key, axis in (("x", 0), ("y", 1)):
+            value, mixed = common(round(position[axis], 4) + 0.0 for position in positions)
+            specs.append(FieldSpec(key, f"{key.upper()} (mm)", "float", value, mixed=mixed, decimals=4,
+                                   minimum=-1000.0, maximum=1000.0))
+        value, mixed = common(pin.pad_type for pin in stored)
+        specs.append(FieldSpec("pad_type", tx("Tipo di pad:"), "choice", value, mixed=mixed, choices=tuple(
+            (key, tx(label)) for label, key in (("SMD", "smd"), ("Foro passante", "thru_hole"),
+                                               ("Foro non metallizzato", "np_thru_hole")))))
+        value, mixed = common(self._pad_shown_shape(pin) for pin in stored)
+        specs.append(FieldSpec("shape", tx("Forma del pad:"), "choice", value, mixed=mixed, choices=tuple(
+            (key, tx(label)) for label, key in (("Cerchio", "circle"), ("Quadrato", "square"),
+                                               ("Rettangolo", "rect"), ("Ovale", "oval"),
+                                               ("Rettangolo arrotondato", "roundrect")))))
+        for key, label, field in (("size_x", "Larghezza:", "pad_length_mm"), ("size_y", "Altezza:", "pad_width_mm")):
+            value, mixed = common(round(float(getattr(pin, field)), self.PAD_DIALOG_DECIMALS) + 0.0 for pin in stored)
+            specs.append(FieldSpec(key, tx(label), "float", value, mixed=mixed, minimum=0.05, maximum=100.0,
+                                   decimals=self.PAD_DIALOG_DECIMALS, suffix=" mm"))
+        value, mixed = common(round(float(pin.rotation_deg), 2) + 0.0 for pin in shown)
+        specs.append(FieldSpec("rotation", tx("Rotazione:"), "float", value, mixed=mixed, minimum=-360.0,
+                               maximum=360.0, step=90.0, decimals=2, suffix=" °"))
+        holes = [pin.hole_sizes() for pin in stored]
+        if all(hole is not None for hole in holes):
+            value, mixed = common(round(hole[0], self.PAD_DIALOG_DECIMALS) + 0.0 for hole in holes)
+            specs.append(FieldSpec("drill", tx("Foro:"), "float", value, mixed=mixed, minimum=0.01, maximum=20.0,
+                                   decimals=self.PAD_DIALOG_DECIMALS, step=0.05, suffix=" mm"))
+        inherit = tx("Vuoto: eredita dal footprint e dalla scheda.")
+        for field, label, unit, factor in self.PAD_OVERRIDE_FIELDS:
+            value, mixed = common(self._override_text(getattr(pin.overrides, field, None), factor)
+                                  for pin in stored)
+            specs.append(FieldSpec(field, f"{tx(label)} ({unit})", "text", value, mixed=mixed, tooltip=inherit))
+        return specs, title
+
+    def _pad_with_field(self, package, seen, pin, key: str, value):
+        """@brief `pin` with one «Proprietà» field set to `value`.
+
+        @param package The package the pad belongs to.
+        @param seen The pad seen from the top BEFORE the edit (position, angle).
+        @param pin The pad as built so far (source frame).
+        @param key A field key of `_pad_property_specs`.
+        @param value The value the field committed.
+        @return The new `PinSpec`; `pin` itself for an unknown key.
+        @throws ValueError With the reason to show (a number with blanks, a
+            text that is not a number, an SMD pad given a holed type).
+        @note The rules of the pad dialog: a circle or a square has one size
+            (both sides follow the one edited); a holed type needs a hole
+            already there; an SMD pad loses its hole; the angle is the one
+            seen from the top; the position is measured from the drawing
+            origin with Y up.
+        """
+        from ..core.footprint import LocalOverrides, validate_pad_number
+        if key == "number":
+            number = str(value).strip()
+            validate_pad_number(number)
+            return replace(pin, number=number)
+        if key in ("x", "y"):
+            here = self._to_drawing_mm(float(seen.x_mm), float(seen.y_mm))
+            delta = float(value) - here[0 if key == "x" else 1]
+            # The fields read Y up; the footprint's Y points down.
+            sx, sy = _source_frame_delta(package, delta, 0.0) if key == "x" else _source_frame_delta(package, 0.0,
+                                                                                                    -delta)
+            return replace(pin, x_mm=round(float(pin.x_mm) + sx, 6) + 0.0, y_mm=round(float(pin.y_mm) + sy, 6) + 0.0)
+        if key == "pad_type":
+            if value in ("thru_hole", "np_thru_hole"):
+                if pin.drill_mm is None:
+                    raise ValueError(self.i18n.text(
+                        "Un pad SMD diventa forato solo con il diametro del foro: apri il pad con E (o con il "
+                        "clic destro, «Proprietà elemento…») e indica il foro."))
+                return replace(pin, pad_type=value)
+            return replace(pin, pad_type=value, drill_mm=None, drill_length_mm=None)
+        if key == "shape":
+            if value in self.PAD_ONE_SIZE_SHAPES:
+                side = float(pin.pad_length_mm)
+                return replace(pin, shape="rect" if value == "square" else value, pad_length_mm=side, pad_width_mm=side)
+            return replace(pin, shape=value)
+        if key in ("size_x", "size_y"):
+            size = float(value)
+            if self._pad_shown_shape(pin) in self.PAD_ONE_SIZE_SHAPES:
+                return replace(pin, pad_length_mm=size, pad_width_mm=size)
+            return replace(pin, **{"pad_length_mm" if key == "size_x" else "pad_width_mm": size})
+        if key == "rotation":
+            return replace(pin, rotation_deg=self._pad_source_angle(package, pin,
+                                                                    float(value) - float(seen.rotation_deg)))
+        if key == "drill":
+            size = float(value)
+            slot = pin.drill_length_mm
+            return replace(pin, drill_mm=size, drill_length_mm=None if slot == size else slot)
+        for field, _label, _unit, factor in self.PAD_OVERRIDE_FIELDS:
+            if key == field:
+                current = pin.overrides.to_dict() if pin.overrides is not None else {}
+                parsed = self._parse_override_text(value, factor)
+                if parsed is None:
+                    current.pop(field, None)
+                else:
+                    current[field] = parsed
+                return replace(pin, overrides=LocalOverrides.from_mapping(current))
+        return pin
+
+    def _confirm_shared_pad_number(self, number: str) -> bool:
+        """@brief Ask before a typed number makes a pad share the number of another pad.
+
+        @param number The number typed.
+        @return True to go on.
+        @note KiCad allows it and the project uses it (the lands of a split
+            exposed pad, `PackageGeometry.validate`); it also makes the two
+            pads one pin of the symbol, so it is never done silently. Pads
+            of different names on one number are refused by the validation
+            before this question.
+        """
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle(self.i18n.text("Numero già usato"))
+        box.setText(self.i18n.text(
+            "Il numero {number} è già di un altro pad. Pad con lo stesso numero sono un solo pin "
+            "elettrico in KiCad, come le piazzole di un pad esposto diviso. Usare lo stesso numero?").format(
+                number=number))
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        return self._run_modal(box) == QMessageBox.StandardButton.Yes
+
+    def _confirm_shared_pad_numbers(self, package, numbers) -> bool:
+        """@brief Ask about every newly shared number of a pad edit made on `package`, then check it is still open.
+
+        @param package The package the edit's pad list was computed from.
+        @param numbers `_newly_shared_numbers` of the edit.
+        @return True to go on; False when a question was answered «No», or
+            when the package changed while a question was open
+            (`_package_changed_during_modal`, review M8 finding 1: the pad
+            list computed before the question would be applied to another
+            package; a toast says so).
+        """
+        for number in numbers:
+            if not self._confirm_shared_pad_number(number):
+                return False
+            if self._package_changed_during_modal(
+                    package, self._modal_package_changed_text(self.i18n.text("Numero già usato"))):
+                return False
+        return True
+
+    def _newly_shared_numbers(self, before, after, indices) -> list:
+        """@brief The numbers the edit of `indices` gave that another pad already carried.
+
+        @param before The pads before the edit.
+        @param after The pads after it.
+        @param indices The edited pads.
+        @return Those numbers, once each (an untouched number is never listed).
+        """
+        result = []
+        for index in indices:
+            number = _pin_key(after[index].number)
+            if not number or number == _pin_key(before[index].number):
+                continue
+            others = [i for i, pin in enumerate(after) if i != index and _pin_key(pin.number) == number]
+            if others and number not in result:
+                result.append(number)
+        return result
+
+    def _set_package_pads_fields(self, indices, changes: dict) -> bool:
+        """@brief Apply «Proprietà» values to package pads as ONE undo step (panel or multi-pad dialog).
+
+        @param indices Indices into `package_geometry.pins`.
+        @param changes {field key: value} (`_pad_property_specs` keys).
+        @return True when accepted (applied, or changing nothing); False when
+            refused: nothing changes and a toast says why.
+        @note Each pad goes through `_pad_with_field` for every key, then
+            `mark_user_edited` (a typed size, shape or hole stops being an
+            estimate), as the pad dialog. The whole package is validated on a
+            copy (overlaps, a shared number of differently named pads, KiCad's
+            reach). A number typed that another pad carries is asked first
+            (`_confirm_shared_pad_number`).
+        @note The pads keep their order: a renumbered pad keeps its place,
+            which lets the symbol follow it (`_fp_pad_renames`).
+        """
+        from ..core.package_geometry import mark_user_edited
+        package = getattr(self, "package_geometry", None)
+        chosen = sorted({i for i in indices if package is not None and 0 <= i < len(package.pins)})
+        if not chosen or not changes:
+            return False
+        if self._refuse_pad_edit():
+            return False
+        title = self.i18n.text("Modifica scartata.")
+        before = list(package.pins)
+        pins = list(before)
+        try:
+            seen = package.pins_seen_from_top()
+            for index in chosen:
+                pin = before[index]
+                for key, value in changes.items():
+                    pin = self._pad_with_field(package, seen[index], pin, key, value)
+                pins[index] = mark_user_edited(before[index], pin)
+        except (TypeError, ValueError, ArithmeticError) as exc:
+            self._draw_feedback_toast(title, str(exc))
+            return False
+        if pins == before:
+            return True
+        if not self._validated_pads(pins, title, in_place_index_map(len(pins))):
+            return False
+        if not self._confirm_shared_pad_numbers(package, self._newly_shared_numbers(before, pins, chosen)):
+            return False
+        reference = self._unmoved_pad_position(chosen)
+        if not self._edit_footprint_draft({"package_pins": pins, "package_pin_map": in_place_index_map(len(pins))}):
+            return False  # refused, a toast said why (review R1, L4)
+        self._keep_unmoved_pads_on_screen(reference)
+        self._fp_pad_template = pins[chosen[-1]]
+        self._select_pads_after_edit(chosen)
+        return True
+
+    def _edit_package_pads_dialog(self, indices) -> bool:
+        """@brief E with several pads selected: one dialog with their shared fields, «(vari)» for the others.
+
+        @param indices Indices into `package_geometry.pins`.
+        @return True when the pads changed (one undo step).
+        @note The dialog holds the side panel's own fields
+            (`footprint_pad_dialogs.PadFieldsDialog`); only the fields the
+            user changed are applied, to every selected pad.
+        """
+        from .footprint_pad_dialogs import PadFieldsDialog
+        package = getattr(self, "package_geometry", None)
+        specs, title = self._pad_property_specs(indices)
+        if not specs:
+            return False
+        dialog = PadFieldsDialog(self, self.i18n.text, title, specs)
+        if self._run_modal(dialog) != QDialog.DialogCode.Accepted:
+            return False
+        # `indices` name pads of the package the dialog was filled from (review M8, finding 1).
+        if self._package_changed_during_modal(package, self._modal_package_changed_text(dialog.windowTitle())):
+            return False
+        changes = dict(dialog.changes)
+        return bool(changes) and self._set_package_pads_fields(indices, changes)
+
+    # ── Context menu of a package pad ───────────────────────────────────────
+
+    #: Keys of the pad menu entries that are not standard element entries.
+    _PAD_MENU_ARRAY = "pad_array"
+    _PAD_MENU_RENUMBER = "pad_renumber"
+    _PAD_MENU_EXPOSED = "pad_exposed"
+
+    def _footprint_pad_menu_entries(self, several: bool) -> list:
+        """@brief Entries of the pad menu: the shared element entries, then «Crea serie…» and «Rinumera pad…».
+
+        @param several True on a member of a multi-selection («Crea serie…»
+            needs one pad and is greyed out).
+        @return `canvas_menus.MenuEntry` list.
+        @note The standard entries are the drawings' and the symbol's
+            (`canvas_menus`): same words, icons and order.
+        """
+        from . import canvas_menus as cm
+        tx = self.i18n.text
+        return [cm.properties_entry(tx), *cm.rotate_entries(tx), cm.duplicate_entry(tx), cm.copy_entry(tx),
+                cm.delete_entry(tx, "Elimina pad"),
+                cm.MenuEntry(self._PAD_MENU_ARRAY, tx("Crea serie…"), enabled=not several, separator_before=True),
+                cm.MenuEntry(self._PAD_MENU_RENUMBER, tx("Rinumera pad…")),
+                # Item 11: one SMD land of a package (`_edit_exposed_pad` says why not otherwise).
+                cm.MenuEntry(self._PAD_MENU_EXPOSED, tx("Pad esposto…"), enabled=not several)]
+
+    def _footprint_pad_context_menu(self, index: int, global_pos=None) -> None:
+        """@brief Right click on a package pad: properties, turn, duplicate, copy, delete, array, renumber.
+
+        @param index Index of the pad in `package_geometry.pins`.
+        @param global_pos Screen position of the menu; None reads the pointer.
+        @note As the drawings' menu (`_footprint_drawing_context_menu`): on a
+            member of a multi-selection the menu acts on every selected pad,
+            otherwise the pad becomes the selection first.
+        """
+        from . import canvas_menus as cm
+        package = getattr(self, "package_geometry", None)
+        if package is None or not 0 <= index < len(package.pins):
+            return
+        global_pos = QCursor.pos() if global_pos is None else global_pos
+        group = self._fp_selected_pads()
+        several = len(group) > 1 and index in group
+        if several:
+            title = self.i18n.text("{count} elementi selezionati").format(count=len(group))
+        else:
+            self._select_footprint_pad(index)
+            group = [index]
+            title = self.i18n.text("Pad {number}").format(number=package.pins[index].number)
+        menu, keys = cm.build_element_menu(self, title, self._footprint_pad_menu_entries(several))
+        chosen = cm.exec_element_menu(menu, keys, global_pos)
+        if chosen is None:
+            return
+        # The menu runs its own event loop: `index` and `group` name pads of
+        # the package it was opened on (review M8, finding 1).
+        if self._package_changed_during_modal(package, self.i18n.text(
+                "Il package è cambiato mentre il menu del pad era aperto (una nuova analisi o un'altra "
+                "modifica): nessun comando è stato eseguito. Riapri il menu con il clic destro sul pad.")):
+            return
+        if chosen == cm.PROPERTIES:
+            if several:
+                self._edit_package_pads_dialog(group)
+            else:
+                self._edit_package_pad(index)
+        elif chosen in (cm.ROTATE_CCW, cm.ROTATE_CW):
+            self._turn_package_pads(group, chosen == cm.ROTATE_CCW)
+        elif chosen == cm.DUPLICATE:
+            self._duplicate_package_pads(group)
+        elif chosen == cm.COPY:
+            self._copy_package_pads(group)
+        elif chosen == cm.DELETE:
+            self._delete_package_pads(group)
+        elif chosen == self._PAD_MENU_ARRAY:
+            self._show_pad_array_dialog(index)
+        elif chosen == self._PAD_MENU_RENUMBER:
+            self._start_pad_renumber()
+        elif chosen == self._PAD_MENU_EXPOSED:
+            self._edit_exposed_pad(index)
+
+    # ── Exposed (thermal) pad, item 11 ───────────────────────────────────────
+
+    def _exposed_pad_refusal(self, pad_index: int) -> str:
+        """@brief Why pad `pad_index` cannot receive an exposed-pad treatment, or ''.
+
+        @param pad_index Index into `package_geometry.pins`.
+        @return '' for an SMD land of a package footprint whose pads are its
+            own; else the translated reason naming what to do instead.
+        @note Only `PackageGeometry` writes the treatments
+            (`generators.package.build_package`): pin headers and castellated
+            modules have no pad list to hold them, and a part on a strip
+            header draws the header's lands (`_pad_edit_refusal`).
+        """
+        reason = self._pad_edit_refusal()
+        if reason:
+            return reason
+        package = self.package_geometry
+        if not 0 <= pad_index < len(package.pins):
+            return self.i18n.text("Questo elemento non è un pad del package: il trattamento si dichiara sul "
+                                  "pad esposto stesso (clic destro sul pad, «Pad esposto…»).")
+        if package.pins[pad_index].pad_type != "smd":
+            return self.i18n.text("Finestre di pasta e via termiche valgono per un pad SMD: questo pad è "
+                                  "forato. Cambia il tipo di pad in SMD nella finestra del pad, se è un pad esposto.")
+        return ""
+
+    def _edit_exposed_pad(self, pad_index: int) -> bool:
+        """@brief «Pad esposto…»: paste windows, thermal vias and back copper of the pad's number, one undo step.
+
+        @param pad_index Index into `package_geometry.pins` of an SMD land.
+        @return True when the footprint draft changed.
+        @note The treatment belongs to the pad NUMBER: every SMD land with it
+            gets its own grid (`core.exposed_pad`). The dialog shows the
+            coverage and what gave way live, and refuses a treatment the
+            package does not build with (`ExposedPadDialog`); «Rimuovi
+            trattamento» removes it. Applied through the footprint draft
+            («Applica» writes the .kicad_mod).
+        """
+        from .footprint_pad_dialogs import ExposedPadDialog
+        reason = self._exposed_pad_refusal(pad_index)
+        if reason:
+            self._draw_feedback_toast(self.i18n.text("Comando non disponibile sui pad."), reason)
+            return False
+        package = self.package_geometry
+        number = str(package.pins[pad_index].number)
+        # EVERY SMD pad of the number, in pin order (the ordinals a treatment's
+        # `lands` count), and the clicked one among them, so a NEW treatment
+        # proposes the land the command was opened on when the largest lands
+        # of the number do not include it (review 2026-11-21, F6-2).
+        indices = [index for index, pin in enumerate(package.pins)
+                   if pin.pad_type == "smd" and str(pin.number) == number]
+        lands = [package.pins[index] for index in indices]
+        current = next((item for item in package.exposed_pads or () if item.number == number), None)
+        others = tuple(item for item in package.exposed_pads or () if item.number != number)
+
+        def check(treatment) -> str:
+            """'' when the package builds with `treatment`, else the generator's reason."""
+            try:
+                candidate = replace(package, exposed_pads=others + (treatment,))
+                candidate.validate()
+                build_package(candidate)
+            except (TypeError, ValueError, ArithmeticError) as exc:
+                return str(exc)
+            return ""
+
+        dialog = ExposedPadDialog(self, self.i18n.text, number, lands, current, check,
+                                  clicked_land=indices.index(pad_index) if pad_index in indices else None)
+        if self._run_modal(dialog) != QDialog.DialogCode.Accepted:
+            return False
+        # The dialog was answered for the package it was opened on; an
+        # analysis or another edit replaced it meanwhile (review W5a, M3):
+        # applying the answer to the new one could name another pad. The
+        # answer is built from the treatments too, so they must be the same.
+        if self._package_changed_during_modal(package, self._modal_package_changed_text(dialog.windowTitle()),
+                                              treatments_too=True):
+            return False
+        if dialog.removed:
+            exposed = others or None
+        elif dialog.result_treatment is not None:
+            exposed = others + (dialog.result_treatment,)
+        else:
+            return False
+        if exposed == package.exposed_pads:
+            return False
+        if not self._edit_footprint_draft({"package_exposed_pads": exposed}):
+            return False
+        self._append_log(self.i18n.text("Footprint: trattamento del pad esposto {number} rimosso.").format(
+            number=number) if dialog.removed else self.i18n.text(
+            "Footprint: trattamento del pad esposto {number} aggiornato.").format(number=number))
+        return True
+
+    def _exposed_pad_owner_indices(self, pad_index: int) -> list:
+        """@brief The package pads a pad of the BUILT footprint stands for.
+
+        @param pad_index Index into the built footprint's pads (a check
+            finding names them so).
+        @return [pad_index] for a pin's own pad (index below the pin count);
+            for a pad the exposed-pad writer added (a paste window, a thermal
+            via, the back copy) the SMD lands of its exposed pad, which carry
+            the treatment and can be selected and edited; [] otherwise.
+        @note The writer adds those pads AFTER every pin
+            (`generators.package.build_package`): their index names no pin,
+            and `package_geometry.pins[index]` must never be read with it.
+        """
+        package = getattr(self, "package_geometry", None)
+        if package is None:
+            return []
+        if 0 <= pad_index < len(package.pins):
+            return [pad_index]
+        built = self._built_footprint(lambda: build_package(package))
+        if built is None or not 0 <= pad_index < len(built.pads):
+            return []
+        role = getattr(built.pads[pad_index], "exposed_pad_role", None)
+        if not role:
+            return []
+        # Only the lands the treatment TREATS (review 2026-11-21, F6-2): a
+        # signal pin sharing the tab's number is not part of the exposed pad,
+        # so a finding on a paste window or a via never selects it.
+        from ..core.exposed_pad import treated_land_indices
+        treatment = next((item for item in package.exposed_pads or () if item.number == str(role[1])), None)
+        return [] if treatment is None else list(treated_land_indices(package.pins, treatment))
+
+    # ── The symbol follows renumbered pads ──────────────────────────────────
+
+    @staticmethod
+    def _pad_identity(pin) -> tuple:
+        """The copper of a pad without its number: place, size, shape, type, angle, hole (the key `pad_renames` follows).
+
+        Every number is a rounded float with -0.0 folded to 0.0, the hole too,
+        so one copper always gives one key, also in the saved keys and
+        recovery files (review of the M12 fixes, round 3, finding 3; since
+        round 4 `pad_renames` also compares keys by equality, so identities
+        saved before this normalisation still match).
+        """
+        def number(value):
+            """`value` as a rounded float without a negative zero, None kept."""
+            return None if value is None else round(float(value), 6) + 0.0
+        return (number(pin.x_mm), number(pin.y_mm), number(pin.pad_length_mm),
+                number(pin.pad_width_mm), str(pin.shape), str(pin.pad_type), number(pin.rotation_deg),
+                number(pin.drill_mm), number(pin.drill_length_mm))
+
+    def _fp_pad_renames(self) -> dict:
+        """@brief {old number: new number} of the pads the footprint draft renumbered, as the symbol follows them.
+
+        @return `pad_numbering.pad_renames` between the APPLIED pads
+            (`_fp_applied`) and the draft's; {} without a draft or a package.
+        @note Structural: a pad found with the same copper at the same place
+            under another number is the renumbered pad. A pad renumbered AND
+            moved or resized in the same draft is not followed: its old pin
+            shows as absent and its new number as a new pin in the symbol
+            editor (the existing flow, «Rimuovi i pin assenti dal footprint»),
+            never a silent rename of the wrong pin.
+        @note Memoised on the identity of the applied list and of the
+            package: the symbol refresh asks for it at every gate check.
+        """
+        from ..core.pad_numbering import pad_renames
+        package = getattr(self, "package_geometry", None)
+        applied = (getattr(self, "_fp_applied", None) or {}).get("package_pins")
+        if package is None or applied is None:
+            return {}
+        memo = self._fp_rename_memo
+        if memo is not None and memo[0] is applied and memo[1] is package:
+            return dict(memo[2])
+        try:
+            renames = pad_renames(self._electrical_pad_keys(applied), self._electrical_pad_keys(package.pins))
+        except (TypeError, ValueError):
+            renames = {}
+        self._fp_rename_memo = (applied, package, renames)
+        return dict(renames)
+
+    def _pinout_rows_shown(self):
+        """@brief The applied pinout renumbered for the pads the preview shows, and the pads those numbers are for.
+
+        @return (rows, shown): new rows, renamed by `_fp_pad_renames`, and
+            `_electrical_pad_keys` of the draft's pads; when the renamed
+            numbers would collide (a row of a pin without a pad already holds
+            a new number) the rows stay as applied and `shown` names the
+            applied pads. `shown` is `_symbol_pad_keys` (the keys of a
+            field-driven footprint without a package, review of H4, finding
+            1), None when the pads cannot be built. What comes back
+            from an editor fed with these rows is renumbered for the applied
+            footprint from `shown` (`_rows_in_applied_numbering`).
+        """
+        from ..core.pad_numbering import renamed_rows
+        renames = self._fp_pad_renames()
+        base = [row for row in self.pinout or () if isinstance(row, dict)]
+        rows = renamed_rows(base, renames) if renames else deepcopy(base)
+        # The field-driven footprints too (review of H4, finding 1).
+        shown = self._symbol_pad_keys()
+        if rows is None:
+            rows = deepcopy(base)
+            applied = self._applied_package_pins()
+            shown = None if applied is None else self._electrical_pad_keys(applied)
+        return rows, shown
+
+    def _electrical_pad_keys(self, pins) -> list:
+        """@brief (number, copper identity) of the electrical pads of `pins`: what `pad_renames` follows.
+
+        @param pins Package pads (`PinSpec`).
+        @return One key per pad that is a pin by the one rule
+            (`pin_pad_table.is_electrical_pad`, review R2 of 2026-11-19,
+            L5): a mechanical hole or a pad without a number has no pin to
+            follow. The number is kept as stored (`pad_renames` maps them).
+        """
+        from .pin_pad_table import is_electrical_pad
+        return [(pin.number, self._pad_identity(pin)) for pin in pins or ()
+                if is_electrical_pad(pin.number, getattr(pin, "pad_type", None),
+                                     getattr(pin, "exposed_pad_role", None))]
+
+    def _draft_pad_keys(self):
+        """`_electrical_pad_keys` of the package pads the preview shows now (the draft), None without a package."""
+        package = getattr(self, "package_geometry", None)
+        return None if package is None else self._electrical_pad_keys(package.pins)
+
+    def _symbol_pad_keys(self):
+        """@brief (number, identity) of the electrical pads the symbol editor's rows are numbered for now.
+
+        @return `_draft_pad_keys` with a package; for a footprint the
+            parameter fields build (pin header, castellated module: no
+            package) the keys of the pads those fields build
+            (`_field_pad_keys`); None when the fields cannot be built.
+        @note Review of H4 (2026-11-20, finding 1): a field-driven footprint
+            gave no keys at all, so the symbol editor kept no record of the
+            pads its drawing was made for, `_symbol_drawing_reference` had no
+            evidence, and a fixed symbol body re-flowed every pin when a field
+            added pads (a 2 x 3 header grown to 2 x 4 moved pins 1-3 and put
+            pin 4 on the other side). The same evidence, placement and
+            persistence now apply to both kinds of footprint.
+        @note Only the symbol's numbering uses these keys: the cross-probe's
+            footprint and STEP views keep `_draft_pad_keys` (None for these
+            footprints, «numbers as they are»), and a field key never equals
+            a package key, so nothing is translated between the two.
+        """
+        if getattr(self, "package_geometry", None) is not None:
+            return self._draft_pad_keys()
+        try:
+            params = (self._current_castellated_params(photo_components=False)
+                      if self._is_castellated() else self._current_params())
+            records = self._pad_records_of(self._host_footprint_params(params))
+        except (ValueError, TypeError, ArithmeticError, KeyError, IndexError):
+            return None
+        return self._field_pad_keys(records)
+
+    @staticmethod
+    def _field_pad_keys(records) -> list:
+        """@brief Pad keys, in the form `pad_renames` takes, of the electrical pads of a field-driven footprint.
+
+        @param records Pad records (`footprint_pad_records`) of the footprint
+            the parameter fields build.
+        @return [(number text, identity)] with one key per electrical pad
+            (`pin_pad_table.is_electrical_pad`); the identity is a flat tuple
+            of plain values (it is written into the symbol recovery file,
+            `symbol_draft.pads_json`).
+        @note The identity CARRIES THE NUMBER: the generator numbers these
+            pads by its own rule from the fields, so a pad is its number,
+            never «the same copper under another number» (a header re-centred
+            by an added column may put old pad 3's copper where pad 1 now
+            stands). `pad_renames` therefore never renames one of them, and
+            `_pins_of_the_drawing` matches them by number, also after a new
+            analysis: `by_copper` skips these keys (review of H5, finding 4;
+            the copper they carry only makes them differ from a package's
+            keys, never decides which pin a pad is).
+        """
+        from .pin_pad_table import is_electrical_pad, pin_number_text
+
+        def number(value):
+            """`value` as a rounded float without a negative zero."""
+            return round(float(value), 6) + 0.0
+        keys = []
+        for record in records or ():
+            if not is_electrical_pad(record[0], record[1]):
+                continue
+            text = pin_number_text(record[0])
+            drill = [number(value) for value in tuple(record[7])[:2]]
+            drill += [None] * (2 - len(drill))
+            keys.append((text, ("fields", text, str(record[1]), number(record[2]), number(record[3]),
+                                number(record[4]), number(record[5]), number(record[6]), *drill)))
+        return keys
+
+    def _applied_package_pins(self):
+        """@brief The APPLIED package pads: the ones the .kicad_mod on disk and `self.pinout` number.
+
+        @return The applied pad list of a pending draft (`_fp_applied`), else
+            the package's own pads; None without a package.
+        """
+        self._sync_footprint_draft_package()
+        package = getattr(self, "package_geometry", None)
+        if package is None:
+            return None
+        applied = getattr(self, "_fp_applied", None)
+        if isinstance(applied, dict) and applied.get("package_pins") is not None:
+            return list(applied["package_pins"])
+        return list(package.pins)
+
+    def _rows_in_applied_numbering(self, rows, shown=None):
+        """@brief Rows numbered for some pads, renumbered for the APPLIED footprint (the inverse of the draft renames).
+
+        @param rows Pin rows (dicts with "pin"), not modified: the symbol
+            editor's or the pinout table's.
+        @param shown (number, copper identity) of the pads the rows were
+            numbered for; None reads the symbol editor's (`_symbol_tab_pads`).
+        @return New rows carrying the applied numbers (a copy when nothing is
+            renamed); None when the renamed numbers would collide (a row of a
+            pad that only the draft numbers that way): such rows cannot be
+            stored in the applied numbering at all.
+        @note INVARIANT (review 2026-11-19, H1): `self.pinout`, the user's and
+            the analysis's pin names are keyed by the applied footprint's
+            numbers; footprint «Applica» renames them once
+            (`apply_footprint_draft`). The editor shows the draft's numbers
+            (`_refresh_symbol_tab`), so its rows are brought back here before
+            being stored: storing them as they were renamed them a second
+            time at the footprint's «Applica» and put pin names on other
+            pads. Structural (`pad_renames`: the same copper at the same
+            place), so it also holds after the footprint draft was applied or
+            discarded since the rows were loaded.
+        """
+        from ..core.pad_numbering import pad_renames, renamed_rows
+        rows = [row for row in rows or () if isinstance(row, dict)]
+        shown = getattr(self, "_symbol_tab_pads", None) if shown is None else shown
+        applied = self._applied_package_pins()
+        renames = {}
+        if shown is not None and applied is not None:
+            try:
+                renames = pad_renames(shown, self._electrical_pad_keys(applied))
+            except (TypeError, ValueError):
+                renames = {}
+        if not renames:
+            return deepcopy(rows)
+        return renamed_rows(rows, renames)
+
+    def _draft_only_pin_numbers(self, rows) -> list:
+        """@brief The pin numbers of `rows` that only the unapplied footprint draft gives a pad.
+
+        @param rows Pin rows in the APPLIED numbering (`_rows_in_applied_numbering`).
+        @return Those numbers, once each, in natural order; [] without a
+            pending draft or a package.
+        @note Review 2026-11-19 round 4, M2: a pad the draft renumbered AND
+            moved, or added, is not followed by `pad_renames` (its copper
+            changed), so its number survives the renumbering back to the
+            applied footprint. Stored in `self.pinout`, it named a pad the
+            applied footprint does not have: after the footprint's «Annulla»
+            the pinout kept an orphan pin no symbol command could remove. A
+            number neither footprint gives a pad (a pin the pinout already
+            listed without a pad) is not this case and is left to the
+            existing absent-pin flow.
+        """
+        from ..core.pad_numbering import natural_key
+        applied = self._applied_package_pins()
+        draft = self._draft_pad_keys()
+        if applied is None or draft is None:
+            return []
+        only = ({_pin_key(number) for number, _key in draft}
+                - {_pin_key(number) for number, _key in self._electrical_pad_keys(applied)})
+        found = {_pin_key(row.get("pin")) for row in rows or () if isinstance(row, dict)} & only
+        return sorted(found, key=natural_key)
+
+    def _draft_only_pins_text(self, numbers) -> str:
+        """The refusal of rows naming pads that only the unapplied footprint draft has (`_draft_only_pin_numbers`)."""
+        return tx("Il pinout nomina pad che esistono solo nella bozza del footprint non ancora applicata: "
+                  "{pins}. Premi «Applica» nella scheda Footprint per applicare la bozza, oppure «Annulla» "
+                  "per scartarla, poi ripeti la modifica dei pin.", pins=", ".join(numbers))
+
+    def _renumbered_rows_conflict_text(self) -> str:
+        """The refusal of rows that cannot be renumbered for the applied footprint (`_rows_in_applied_numbering` None)."""
+        return self.i18n.text(
+            "Il pinout nomina un pad con un numero che nel footprint applicato appartiene a un altro pad "
+            "(rinumerazione del footprint non ancora applicata). Premi «Applica» o «Annulla» nella "
+            "scheda Footprint, poi ripeti la modifica dei pin.")
+
+    def _applied_symbol_rows(self) -> list:
+        """@brief The symbol editor's rows with the APPLIED footprint's pin numbers: what the .kicad_sym holds.
+
+        @return `_rows_in_applied_numbering` of `SymbolTab.rows()`.
+        @throws ValueError When the rows cannot be renumbered for the applied
+            footprint (`_renumbered_rows_conflict_text`).
+        @note Review 2026-11-19, M1: the symbol file is written beside the
+            .kicad_mod on disk, which carries the applied numbers; the
+            editor's rows carry the draft's while a renumbering is pending.
+        """
+        mapped = self._rows_in_applied_numbering(self.symbol_tab.rows())
+        if mapped is None:
+            raise ValueError(self._renumbered_rows_conflict_text())
+        return mapped
+
+    @staticmethod
+    def _renamed_name_map(names, renames: dict):
+        """@brief A {pin number: name} map with its keys renamed at once, as `renamed_rows` renames rows.
+
+        @param names {number: name} (the user's or the analysis's pin names), or None.
+        @param renames {old number: new number}.
+        @return The renamed map (None stays None). A key that is the NEW
+            number of a renamed pad without being renamed itself belonged to
+            no pad of that number any more (a name left by a pin without a
+            pad): the renamed pad's name replaces it.
+        """
+        if names is None:
+            return None
+        targets = set(renames.values())
+        result = {pin: name for pin, name in names.items() if pin not in renames and pin not in targets}
+        for old, new in renames.items():
+            if old in names:
+                result[new] = names[old]
+        return result
 
     #: Italian fallbacks of the dimension-label keys, used only until the
     #: catalogue carries them: `I18n.tr` would otherwise show the bare key.
@@ -36107,16 +47721,29 @@ class MainWindow(QMainWindow):
 
         @param mesh_failed True when the mesh was just found unreadable (off-thread
             preparation failed and was logged): it is not tried again here.
+        @note Whatever was drawn, the lines that describe the scene (envelope,
+            magenta notice, «Mostra tutto») are brought in line afterwards.
         """
+        try:
+            self._draw_preview_3d_scene(mesh_failed)
+        finally:
+            self._refresh_3d_scene_info()
+
+    def _draw_preview_3d_scene(self, mesh_failed: bool) -> None:
+        """Body of `_draw_preview_3d`: choose and draw the scene, set the status line."""
         self._sync_3d_pin_functions()
         # Never replace a generated model with a synthetic matrix preview
         # simply because the user revisits the 3D tab.
         if not mesh_failed and self._last_mesh_path and Path(self._last_mesh_path).is_file():
             try:
                 self.preview_3d.render_mesh(self._last_mesh_path)
-                return
             except Exception as exc:
+                self._pending_scene_failed(self._last_mesh_path)
                 self._append_log(tx("Anteprima mesh non disponibile: {exc}", exc=exc))
+            else:
+                # Outside the render's `try` (review of the M12 fixes, round 5, L2).
+                self._note_scene_rendered(self._last_mesh_path)
+                return
         if self.package_geometry is not None:
             self.preview_3d.clear_preview()
             package = self.package_geometry
@@ -36140,9 +47767,13 @@ class MainWindow(QMainWindow):
                         "Geometria reale del modulo (PCB con semi-fori sul bordo "
                         "e blocco dei componenti)."
                     ), STATUS_INFO)
-                    return
                 except Exception as exc:  # noqa: BLE001 - best-effort preview
+                    self._pending_scene_failed(self._last_mesh_path)
                     self._append_log(tx("Anteprima mesh non disponibile: {exc}", exc=exc))
+                else:
+                    # Outside the render's `try` (review of the M12 fixes, round 5, L2).
+                    self._note_scene_rendered(self._last_mesh_path)
+                    return
             self.preview_3d.clear_preview()
             self._set_3d_status(*self._no_3d_status(
                 "Il modello del modulo (PCB con semi-fori + componenti) si vede qui dopo "
@@ -36233,6 +47864,15 @@ class MainWindow(QMainWindow):
         """
         if not self._ensure_preview_3d():
             return
+        # The remembered projection reaches the viewer here, in a tab on
+        # screen and before the scene is drawn.
+        self._apply_projection_choice()
+        # Likewise the footprint overlay (item 18): the .kicad_mod may have
+        # been rewritten since the scene was drawn.
+        self._apply_footprint_overlay_choice()
+        # And the cross-probe (item 17), made while this tab was hidden: the
+        # viewer keeps it and draws it again on every scene it builds.
+        self._apply_3d_probe()
         path = self._last_mesh_path
         if not (path and Path(path).is_file()):
             self._draw_preview_3d()
@@ -36305,6 +47945,8 @@ class MainWindow(QMainWindow):
         @param path Mesh requested by `_run_pending_3d_render`.
         @param error Error text from the viewer.
         """
+        # It may have replaced the generated mesh's own preparation (review of the M12 fixes, final round).
+        self._pending_scene_failed(path)
         self._append_log(tx("Anteprima mesh non disponibile: {exc}", exc=error))
         if self._still_showing_3d_tab_for(path):
             self._draw_preview_3d(mesh_failed=True)
@@ -36384,6 +48026,11 @@ class MainWindow(QMainWindow):
         @param visible True before a heavy render, False after it (also on error).
         @note The override cursor is counted by Qt: it is set once and
             restored once, whatever the order of the calls.
+        @note Hiding it means the mesh preparation and the render are over:
+            the body panel is brought in line on the next event-loop turn,
+            when every flag is idle, so «Modello STEP in aggiornamento» never
+            outlives a failed render or a dropped answer (review of M12,
+            finding 4).
         """
         indicator = getattr(self, "loading_3d_indicator", None)
         if indicator is not None:
@@ -36394,6 +48041,8 @@ class MainWindow(QMainWindow):
         elif not visible and self._loading_cursor_set:
             QApplication.restoreOverrideCursor()
             self._loading_cursor_set = False
+        if not visible:
+            self._refresh_3d_part_panel_soon()
 
 
 def _startup_error_language() -> str:

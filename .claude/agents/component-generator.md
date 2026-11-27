@@ -24,7 +24,9 @@ Binding rules:
   `#` comment is in English.
 - Add focused tests with a positive and a negative case that differ for a
   structural reason; run them with
-  `.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp=.venv/claude-test-<topic> <files> tests/test_documentation.py`.
+  `.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp=.venv/pytest-work/agent-<N> <files> tests/test_documentation.py`
+  (N = the slot 1-8 your brief assigns; with none assigned, omit `--basetemp`;
+  never invent another base temp name, `.claude/rules/tests.md`).
 - Never commit, push, edit HANDOFF.md, run the full suite, call a paid AI
   API, or read or commit `.env`, `config.json` or generated output: the
   coordinator does those. Where a skill says «update-handoff»,

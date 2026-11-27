@@ -16,12 +16,76 @@ def fingerprint(rows):
     return hashlib.sha256(json.dumps(rows, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
 
 
-def save_draft(path, baseline, rows):
+def pads_json(pads):
+    """@brief The JSON form of the pad keys a draft's rows are numbered for.
+
+    @param pads (number, copper identity) pairs (`MainWindow._electrical_pad_keys`:
+        the identity is a tuple of plain values), or None when unknown.
+    @return [[number text, [identity values...]], ...], or None.
+    @throws TypeError When an identity holds a value JSON cannot write.
+    """
+    if pads is None:
+        return None
+    return [[str(number), list(identity) if isinstance(identity, (list, tuple)) else identity]
+            for number, identity in pads]
+
+
+def pads_from_json(value):
+    """@brief The pad keys of a draft file read back, in the form `core.pad_numbering.pad_renames` takes.
+
+    @param value The stored "pads" value (`pads_json`), or None.
+    @return [(number text, identity tuple)], or None when absent or not of
+        that shape (a file written before the field existed, or edited by
+        hand): such a draft is read as before, by pin number.
+    """
+    if not isinstance(value, list):
+        return None
+    pads = []
+    for item in value:
+        if not isinstance(item, list) or len(item) != 2 or not isinstance(item[0], str):
+            return None
+        identity = item[1]
+        if isinstance(identity, list):
+            if any(isinstance(part, (list, dict)) for part in identity):
+                return None
+            identity = tuple(identity)
+        elif isinstance(identity, dict):
+            return None
+        pads.append((item[0], identity))
+    return pads
+
+
+def draft_pads(path):
+    """@brief The pad keys a recovery file says its rows were numbered for.
+
+    @param path Recovery file (`<project>/.symbol-draft.json`) or a
+        superseded snapshot beside it.
+    @return `pads_from_json` of its "pads" field; None when the file is
+        missing, larger than 2 MB, unreadable or written without the field.
+    @note Additive field (2026-11-19, open case of M7): a file without it
+        loads exactly as before.
+    """
+    path = Path(path)
+    try:
+        if not path.is_file() or path.stat().st_size > 2000000:
+            return None
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError, RecursionError):
+        return None
+    return pads_from_json(data.get('pads')) if isinstance(data, dict) else None
+
+
+def save_draft(path, baseline, rows, pads=None):
     """@brief Atomically persist recovery rows and the applied-baseline fingerprint.
 
     @param path Recovery file (`<project>/.symbol-draft.json`).
     @param baseline Applied rows the draft was made on.
     @param rows Draft rows to keep.
+    @param pads (number, copper identity) of the footprint pads `baseline`
+        and `rows` are numbered for, or None when the caller does not know
+        them (nothing is written for them then). A new process reads them
+        back (`draft_pads`) to renumber a draft made for pads the footprint
+        draft had renumbered before a crash.
     @return True when the file was written; False when the project folder
         does not exist: no folder is ever created for a draft.
     @throws OSError When the folder exists but the file cannot be written.
@@ -33,7 +97,10 @@ def save_draft(path, baseline, rows):
     path = Path(path)
     if not path.parent.is_dir():
         return False
-    text = json.dumps({'version': 1, 'baseline': fingerprint(baseline), 'rows': rows}, ensure_ascii=False)
+    data = {'version': 1, 'baseline': fingerprint(baseline), 'rows': rows}
+    if pads is not None:
+        data['pads'] = pads_json(pads)
+    text = json.dumps(data, ensure_ascii=False)
     fd, temp = tempfile.mkstemp(prefix='.symbol-recovery-', suffix='.tmp', dir=path.parent)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
@@ -54,6 +121,8 @@ def load_draft(path, baseline):
     @return The draft rows, or None when the file is missing, larger than
         2 MB, unreadable, of another version or baseline, with different pin
         identities, or identical to the baseline.
+    @note The optional "pads" field (`save_draft`) is not read here: the
+        editor reads it with `draft_pads` when the baseline does not match.
     """
     path = Path(path)
     if not path.is_file() or path.stat().st_size > 2000000:

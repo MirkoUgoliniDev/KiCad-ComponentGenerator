@@ -40,7 +40,8 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Optional
 
-from .symbol import PIN_GRID_MM, PIN_NAMES_HIDDEN_KEY
+from .symbol import (PIN_GRID_MM, PIN_NAMES_HIDDEN_KEY, SYMBOL_PIN_ATTRIBUTE_KEYS,
+                     rows_without_orphan_stack_flags)
 
 #: The closed pin functions the pinout schema declares (`datasheet_extractor`).
 RELAY_PIN_FUNCTIONS = ("coil", "common", "nc", "no", "other")
@@ -206,8 +207,13 @@ def relay_symbol_rows(rows) -> tuple[Optional[list[dict]], tuple]:
         terminals, the shared `symbol_body`, the shared `symbol_graphics`
         (the placed coil, links and contacts) and `symbol_pin_names_hidden`
         -- or (None, (code, values)) when `relay_plan` refuses. Every other
-        `symbol_*` key of the input rows is dropped: the layout is the
-        composed one.
+        `symbol_*` layout key of the input rows is dropped: the layout is the
+        composed one. The declared per-pin attributes
+        (`symbol.SYMBOL_PIN_ATTRIBUTE_KEYS`: graphic style, hidden flag, text
+        size, declared supply rail) are kept on their pins, except the
+        hidden flag of a pin that was hidden only as a member of a pin stack
+        (`symbol.PIN_STACK_HIDDEN_KEY`): the stack is gone with the layout,
+        so that pin is shown again (`symbol.rows_without_orphan_stack_flags`).
     @note Geometry: parts at RELAY_PART_PITCH_MM from each other, the whole
         row centred on the origin (the body is centred by `layout_symbol`),
         a dashed link between neighbours; the terminals of the placed glyphs
@@ -244,7 +250,11 @@ def relay_symbol_rows(rows) -> tuple[Optional[list[dict]], tuple]:
         return None, ("duplicate_pin", {})
     composed = []
     for row in rows:
-        clean = {k: deepcopy(v) for k, v in row.items() if not str(k).startswith("symbol_")}
+        # The layout keys go (the composed layout replaces them); the declared
+        # per-pin attributes stay with their pin: a graphic style, a hidden
+        # flag or a text size the user chose is not layout.
+        clean = {k: deepcopy(v) for k, v in row.items()
+                 if not str(k).startswith("symbol_") or k in SYMBOL_PIN_ATTRIBUTE_KEYS}
         x, y, angle, length = positions[str(row.get("pin", "")).strip()]
         clean.update(symbol_position=[round(x, 4), round(y, 4)], symbol_angle=angle,
                      symbol_pin_length=length, symbol_body=list(body),
@@ -252,7 +262,10 @@ def relay_symbol_rows(rows) -> tuple[Optional[list[dict]], tuple]:
         clean[PIN_NAMES_HIDDEN_KEY] = True
         clean[COMPOSED_KEY] = True
         composed.append(clean)
-    return composed, ()
+    # A pin the previous layout had hidden under the visible pin of a stack
+    # stands on a terminal of its own now: shown again, never left as a lone
+    # invisible pin (the hidden flag was kept above, its provenance was not).
+    return rows_without_orphan_stack_flags(rows, composed), ()
 
 
 def is_composed_layout(rows) -> bool:

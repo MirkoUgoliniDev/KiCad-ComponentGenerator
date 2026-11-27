@@ -71,7 +71,15 @@ PIN_GROUPS = {
 #: («Pin or pad numbers»), so the kind is read from the code here. A field on
 #: `Check` saying which kind its numbers are would make this table
 #: unnecessary; a new pad-numbered check must be added here until then.
-PAD_NUMBER_CODES = frozenset({'estimated_pads', 'footprint_pads_overlap'})
+#: «library_compare» added 2026-11-21 (review K7-4): the comparison with the
+#: KiCad library names the generated footprint's PADS (renumbered, differing
+#: or generated-only), never symbol pins.
+PAD_NUMBER_CODES = frozenset({'estimated_pads', 'footprint_pads_overlap', 'library_compare'})
+
+#: How many pin/pad ranges a row's title spells out before «e altri N»
+#: (`ComponentCheckPanel._capped_ranges`): the same presentation limit as the
+#: comparison row's map, `component_check.MAP_PAIRS_SHOWN` (review E-R1).
+ROW_RANGES_SHOWN = component_check.MAP_PAIRS_SHOWN
 
 #: Longest wait, at application exit, for the verification to leave after a
 #: stop request, in milliseconds. `verify_component` has no cancellation
@@ -709,6 +717,30 @@ class ComponentCheckPanel(QWidget):
         """
         return pin_ranges(values)
 
+    def _capped_ranges(self, values):
+        """The row label's ranges (`_pin_ranges`), at most `ROW_RANGES_SHOWN` parts, then «e altri N».
+
+        A presentation limit of the row label (review E-R1: a 1924-ball BGA
+        differing from the library listed every ball in the row's title,
+        since «A3» … «AY44» never join a decimal range); N counts the pins
+        the parts left out stand for, a range «a–b» standing for b - a + 1.
+        The full list stays in `Check.pins` and in the technical details.
+        """
+        text = self._pin_ranges(values)
+        parts = text.split(', ') if text else []
+        if len(parts) <= ROW_RANGES_SHOWN:
+            return text
+
+        def size(part):
+            """How many pins one part stands for: a decimal range «a–b» is b - a + 1, anything else 1."""
+            first, dash, last = part.partition('–')
+            if dash and first.isdigit() and last.isdigit():
+                return int(last) - int(first) + 1
+            return 1
+        left = sum(size(part) for part in parts[ROW_RANGES_SHOWN:])
+        return self.tx('{shown} e altri {count}').format(shown=', '.join(parts[:ROW_RANGES_SHOWN]),
+                                                         count=left)
+
     def _pin_groups(self):
         """Pins of the per-pin checks that are merged into one row, by code.
 
@@ -854,7 +886,7 @@ class ComponentCheckPanel(QWidget):
                 template = ('{text} (pad {pads})'
                             if all(r.code in PAD_NUMBER_CODES for r in item.results)
                             else '{text} (pin {pins})')
-                ranges = self._pin_ranges(item.pins)
+                ranges = self._capped_ranges(item.pins)
                 item.text = self.tx(template).format(text=item.text.rstrip('.'), pins=ranges,
                                                      pads=ranges)
         checks = [r for r in folded if r.code != 'kicad_cli']

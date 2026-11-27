@@ -18,7 +18,7 @@ import sys
 import tempfile
 from dataclasses import replace
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from ..generators.castellated_module import (
     CONTACT_HALF_AND_THROUGH, CONTACT_THROUGH_HOLE, CastellatedModuleParams,
@@ -119,6 +119,120 @@ def _match_evidence(component):
         # This evidence is written into the FreeCAD job JSON.
         result["_accepted_image_descriptor"] = "base64:" + base64.b64encode(bytes(descriptor)).decode("ascii")
     return result
+
+
+#: Payload field with a component's stable identity, and the field with the
+#: declared provenance of its height: `{"estimated": bool or None, "source":
+#: str}`. The FreeCAD child copies them into the preview JSON
+#: (`freecad_build_body.py` cannot import this module:
+#: `tests/test_component_identity.py` pins that both use the same names).
+#: The provenance is NOT spelled `height_source`: the model matching reads a
+#: key of that name as its own input (`kicad_models.declared_height`), and
+#: telling the viewer where a height comes from must not change which
+#: library model is chosen.
+PAYLOAD_UID_FIELD = "uid"
+PAYLOAD_HEIGHT_PROVENANCE_FIELD = "height_provenance"
+
+
+def _identity_and_provenance(component):
+    """What the payload says about who a component is and where its height comes from.
+
+    The uid is written only when the row has a well-formed one
+    (`component_state.valid_component_uid`: the form the program issues; a
+    hand-typed value of any other shape or length is no identity and is not
+    copied): a payload without it is a body the viewer cannot follow, never
+    one with an invented identity. The height provenance is the row's own
+    declaration (`ComponentBox.height_estimated` / `height_source`), written
+    only when it states something; a value of another type states nothing.
+    """
+    # Pure data, no widget: the rows' module owns the form of a uid.
+    from ..gui.component_state import valid_component_uid
+    result = {}
+    uid = valid_component_uid(getattr(component, "uid", ""))
+    if uid:
+        result[PAYLOAD_UID_FIELD] = uid
+    estimated = getattr(component, "height_estimated", None)
+    estimated = estimated if isinstance(estimated, bool) else None
+    source = getattr(component, "height_source", "")
+    source = source if isinstance(source, str) else ""
+    if estimated is not None or source:
+        result[PAYLOAD_HEIGHT_PROVENANCE_FIELD] = {"estimated": estimated, "source": source}
+    return result
+
+
+def payload_has_estimated_dimensions(payload) -> bool:
+    """@brief Whether a FreeCAD job builds at least one solid from a dimension declared as an estimate.
+
+    @param payload The job payload (`_run_freecad`), or anything else.
+    @return True when a component of `payload["components"]` that is built
+        (`render_3d` not False) as an approximate shape (no `model_path`, or
+        its import blocked) declares its height an estimate
+        (`PAYLOAD_HEIGHT_PROVENANCE_FIELD`, `estimated` True). False in every
+        other case, a missing or malformed declaration included: the STEP
+        header states an estimate only on a declared flag.
+    @note FALLBACK, declared: this is what the job ASKS for, not what the
+        child built. `_launch_freecad` uses it only when the run published
+        no readable preview file (`preview_has_estimated_dimensions`, which
+        reads the solids that exist). It is wrong in both directions: a
+        component that yields no solid, or that fails and is skipped with a
+        warning, still counts here (the header then OVER-states: it names an
+        estimate that is in no solid of the file); a body whose import fails
+        INSIDE the child falls back to the approximate shape at the
+        estimated height and does not count (the header under-states).
+    @note A body that receives a library model is imported at the model's own
+        height, so its estimated height is not in the file.
+    @note The body of a single part declares no provenance of its dimensions
+        (`Body3DParams` has none), so a single-part model never makes this True.
+    """
+    components = payload.get("components") if isinstance(payload, dict) else None
+    for component in components if isinstance(components, (list, tuple)) else ():
+        if not isinstance(component, dict) or component.get("render_3d", True) is False:
+            continue
+        if component.get("model_path") and not component.get("model_import_blocked"):
+            continue
+        provenance = component.get(PAYLOAD_HEIGHT_PROVENANCE_FIELD)
+        if isinstance(provenance, dict) and provenance.get("estimated") is True:
+            return True
+    return False
+
+
+#: Preview JSON fields of a part read by `preview_has_estimated_dimensions`,
+#: and the value of the origin field for a solid the child shaped itself
+#: from the declared sizes (as opposed to an imported library model). The
+#: child writes them (`freecad_build_body.py`: PART_HEIGHT_ESTIMATED_FIELD,
+#: PART_SOURCE_FIELD, PART_SOURCE_APPROXIMATION) and cannot import this
+#: module: `tests/test_component_identity.py` pins that the names are equal.
+PREVIEW_PART_HEIGHT_ESTIMATED_FIELD = "height_estimated"
+PREVIEW_PART_SOURCE_FIELD = "source"
+PREVIEW_SOURCE_APPROXIMATION = "approximation"
+
+
+def preview_has_estimated_dimensions(preview) -> Optional[bool]:
+    """@brief Whether the solids a FreeCAD run BUILT include one shaped from an estimated height.
+
+    @param preview The parsed preview JSON the child published for the run
+        (`{"parts": [...]}`), or anything else.
+    @return True when a part is an approximate shape
+        (`PREVIEW_PART_SOURCE_FIELD` equal to `PREVIEW_SOURCE_APPROXIMATION`)
+        whose component declares its height an estimate
+        (`PREVIEW_PART_HEIGHT_ESTIMATED_FIELD` True); False when the file
+        lists its parts and none is; None when `preview` is not such a
+        document (no object, no `parts` list): the caller then falls back
+        to `payload_has_estimated_dimensions`.
+    @note The preview lists one part per solid that exists in the model, so
+        a component the child skipped (no solid, or an error turned into a
+        warning) is not there and states nothing, and a body whose library
+        import failed inside the child is there as the approximation it was
+        built as. A library model is at its own height: its component's
+        estimate is not in the file and does not count.
+    """
+    parts = preview.get("parts") if isinstance(preview, dict) else None
+    if not isinstance(parts, list):
+        return None
+    return any(isinstance(part, dict)
+               and part.get(PREVIEW_PART_SOURCE_FIELD) == PREVIEW_SOURCE_APPROXIMATION
+               and part.get(PREVIEW_PART_HEIGHT_ESTIMATED_FIELD) is True
+               for part in parts)
 
 
 def _model_placement(component):
@@ -452,6 +566,193 @@ def _step_is_complete(path: Path) -> bool:
         return step_file_is_complete(path)
     except OSError:
         return False
+
+
+#: Suffix of the published model file; what precedes it is the component's
+#: output name (`_run_freecad` builds the path as ``<name>.step``).
+_STEP_SUFFIX = ".step"
+
+
+def step_originating_system() -> str:
+    """@brief The program name and version written as a STEP file's originating system.
+
+    @return ``KiCadGen <version>``, the version being `kicadgen.__version__`,
+        the single place where the application version lives.
+    """
+    from .. import __version__
+    return f"KiCadGen {__version__}"
+
+
+#: Line of ``FILE_DESCRIPTION`` saying that the model was built from at least
+#: one dimension declared as an estimate. File content, English like every
+#: generated file; `label_step_file` reads it back to keep the statement when
+#: a file is labelled again by a caller that does not know.
+STEP_ESTIMATED_DIMENSIONS_LINE = "Contains estimated dimensions (component heights not measured)"
+
+
+def step_description(name: str, estimated_dimensions: bool = False) -> list:
+    """@brief The lines of a delivered STEP file's ``FILE_DESCRIPTION``.
+
+    @param name Component output name.
+    @param estimated_dimensions True ONLY when a structured flag says that a
+        solid of the model was built from an estimated dimension
+        (`payload_has_estimated_dimensions`); never deduced from note texts.
+    @return The component's name, then what the file is, then
+        `STEP_ESTIMATED_DIMENSIONS_LINE` when `estimated_dimensions` is True.
+        English: the language of every generated file (user decision,
+        2026-11-15).
+    @note Deterministic: the same arguments give the same lines, so labelling
+        a labelled file again changes nothing.
+    """
+    lines = [str(name), "3D model for KiCad generated by KiCadGen"]
+    if estimated_dimensions is True:
+        lines.append(STEP_ESTIMATED_DIMENSIONS_LINE)
+    return lines
+
+
+class StepLabelOutcome(NamedTuple):
+    """@brief What `label_step_file` did to one STEP file.
+
+    @note `changed` False with no warning means the file already carried its
+        component's identity. `root_neutral` True means the header is the
+        component's and the root product carries the neutral name derived
+        from the component's (a piece of the model already carries the
+        component's name): its warning is the only one, and it is given on
+        every pass, also when nothing had to be rewritten. A warning with
+        `root_neutral` False means nothing was changed.
+    """
+
+    #: True when the file on disk was rewritten.
+    changed: bool
+    #: Translated warnings, each a full sentence; empty when all went well.
+    warnings: list
+    #: The name collision, told as a fact: callers and tests recognise the
+    #: case by this field, never by the translated sentence.
+    root_neutral: bool = False
+
+
+def root_neutral_warning(root_name: str) -> str:
+    """@brief The sentence for a labelled STEP whose root product took the neutral name.
+
+    @param root_name The name the root product carries
+        (`step_identity.LabelledStep.root_name`).
+    @return The translated sentence: the header DOES carry the component's
+        name, a piece of the model already has it, so the root product is
+        called `root_name`. Shared by every writer that labels a STEP
+        (`label_step_file`, `vendor_step.build_vendor_step`): «left with
+        FreeCAD's default names» would be false here.
+    """
+    return tx("Modello STEP: l'intestazione porta il nome del componente; un "
+              "pezzo del modello ha già quel nome, quindi il prodotto principale "
+              "si chiama «{root}».", root=root_name)
+
+
+def label_step_file(step_path: Path, staged: Optional[Path] = None, *,
+                    estimated_dimensions: Optional[bool] = None) -> StepLabelOutcome:
+    """@brief Rewrite a STEP file so it carries the identity of the component it is named after.
+
+    @param step_path Complete STEP published as ``<name>.step``: `name` is
+        the component's output name, taken from the file name. Also a model
+        that was moved or renamed after its export: labelling it again gives
+        it the name of its new path.
+    @param staged Staging file used for the rewrite; by default the
+        `staging_path` sibling of `step_path`. What this call writes there
+        is never left behind; a file found there when the call fails before
+        writing is not this call's and is left alone.
+    @param estimated_dimensions Whether the header states that the model
+        holds estimated dimensions (`step_description`): True or False from
+        the caller that built the model and holds the structured flag; None
+        (default) for a caller that does not know -- a rename, a move -- and
+        then the file keeps what it already states.
+    @return Whether the file was rewritten, and the translated warnings:
+        either why NOTHING was changed (the file keeps the names it had), or
+        -- `root_neutral` True -- that the header carries the component's
+        name while the root product carries a neutral name derived from it
+        (`step_identity.assembly_name`), because a piece of the model
+        already has the component's name. Never raises for an ordinary
+        failure.
+    @note Shared by every generator: all of them publish through
+        `_launch_freecad`, so no STEP-writing path can skip it. Labelling is
+        cosmetic, like the colours: ANY ordinary failure leaves the complete
+        exported STEP, byte for byte, and a warning, never a failed run. The
+        rewrite is staged, checked for the ISO 10303-21 trailer and renamed,
+        so a kill while writing leaves the exported file.
+    @note The read is retried like the final rename (`fsutil.retry_transient`):
+        on Windows a scanner or an indexer opens a file right after it is
+        published, and a refusal lasting an instant must not decide whether
+        the model gets its name.
+    @note The bytes are mapped one to one (Latin-1) in both directions: the
+        inserted text is pure ASCII (`step_identity.step_string`), so every
+        byte the exporter wrote outside the rewritten fields is preserved,
+        whatever its encoding and line endings.
+    @note A manufacturer's model published by `vendor_step` (its description
+        holds `step_identity.VENDOR_MODEL_LINE`) is relabelled as one: the
+        component's name replaces the first description line and the root's
+        name, the other description lines and the manufacturer's authors
+        and organisation stay (`estimated_dimensions` does not apply).
+        Comments in front of the header keywords (a licence notice) stay.
+    """
+    from .step_identity import (VENDOR_MODEL_LINE, description_has_line, label_step, read_step_header,
+                                vendor_relabel_description)
+    step_path = Path(step_path)
+    staged = Path(staged) if staged is not None else staging_path(step_path)
+
+    def warning(reason) -> str:
+        """The sentence shown to the user when the file was left as it was."""
+        return tx("Modello STEP lasciato con i nomi predefiniti di FreeCAD: {exc}", exc=reason)
+
+    #: Whether this call wrote (or started writing) the staging file.
+    staged_written = False
+    try:
+        name = step_path.name
+        if name.lower().endswith(_STEP_SUFFIX):
+            name = name[:-len(_STEP_SUFFIX)]
+        original = retry_transient(step_path.read_bytes)
+        text = original.decode("latin-1")
+        if description_has_line(text, VENDOR_MODEL_LINE):
+            # A manufacturer's model published by `vendor_step` (user
+            # decision 2026-11-19, item 26 question 2): the root and the
+            # first description line take the component's name, while the
+            # manufacturer's authors and organisation and the «Geometry
+            # from <file>» line stay. Rewriting it as a generated model
+            # would erase the credits.
+            header = read_step_header(text)
+            result = label_step(text, name, step_originating_system(),
+                                vendor_relabel_description(name, header.description),
+                                author=header.author_literal, organization=header.organization_literal)
+        else:
+            if estimated_dimensions is None:
+                # The caller does not know: the statement the file carries stays.
+                estimated_dimensions = description_has_line(text, STEP_ESTIMATED_DIMENSIONS_LINE)
+            result = label_step(text, name, step_originating_system(),
+                                step_description(name, estimated_dimensions is True))
+        if result.root_neutral:
+            # Its own sentence: here the header DOES carry the component's
+            # name, so «left with FreeCAD's default names» would be false.
+            # True on every pass: it says what the file reads, not what
+            # this call changed.
+            warnings = [root_neutral_warning(result.root_name)]
+        else:
+            warnings = [warning(reason) for reason in result.warnings]
+        labelled = result.text.encode("latin-1")
+        if labelled == original:
+            return StepLabelOutcome(False, warnings, result.root_neutral)
+        # From here the staging file is this call's: a partial write too.
+        staged_written = True
+        staged.write_bytes(labelled)
+        if not _step_is_complete(staged):
+            raise ValueError(tx("STEP senza terminatore"))
+        replace_file(staged, step_path)
+        return StepLabelOutcome(True, warnings, result.root_neutral)
+    # BaseException (cancel, KeyboardInterrupt) still propagates.
+    except Exception as exc:  # noqa: BLE001 - only the labelling may fail
+        # The rewrite that was not published is not an output of anything.
+        # Only the file THIS call wrote: a failure before the write (the
+        # read, the labelling) leaves a staging file that was already there
+        # to the operation it belongs to.
+        if staged_written:
+            _remove_output(staged, quiet=True)
+        return StepLabelOutcome(False, [warning(exc)])
 
 
 class Cad3DError(Exception):
@@ -1002,6 +1303,7 @@ def component_payloads(components, board_length: float, board_width: float,
             "model_match": component.model_match,
             **_model_placement(component),
             **_match_evidence(component),
+            **_identity_and_provenance(component),
         })
         if height_note:
             height_notes.append((payloads[-1], height_note))
@@ -1136,7 +1438,48 @@ def resolve_or_reuse_models(reuse, components, height_notes, notes, report, *,
     for message in reuse.notes:
         report(message)
     notes.extend(reused_height_notes(height_notes, previous))
-    return previous
+    return reused_with_current_declarations(previous, components)
+
+
+def reused_with_current_declarations(reused, fresh) -> list:
+    """@brief Give the payloads of a reused snapshot the identity and provenance the rows have NOW.
+
+    @param reused Component payloads loaded from `HeaderModelReuse`, changed
+        in place (a list read from the snapshot file, owned by the caller).
+    @param fresh Payloads of this run (`component_payloads`), each with its
+        `source_row`.
+    @return `reused`, every entry carrying the `PAYLOAD_UID_FIELD` and
+        `PAYLOAD_HEIGHT_PROVENANCE_FIELD` of the fresh payload with the same
+        `source_row`, or neither when that payload has none.
+    @note The reuse key leaves identity and provenance out
+        (`header_reuse._physical_inputs`): they do not change the solid, so
+        a snapshot stays valid when they change. What the snapshot saved
+        about them is therefore the PREVIOUS run's -- a uid given to a row
+        since, a height declared measured since -- and the preview file and
+        the STEP header's estimate line must say what the project declares
+        now. Pairing is by an explicit int `source_row` only: the snapshot
+        is valid for the same components, so each row has one payload on
+        each side. A reused entry with no fresh counterpart (no row, or a
+        payload the matching added) keeps neither field: nothing current
+        states them.
+    """
+    by_row = {}
+    for payload in fresh or ():
+        row = payload.get("source_row") if isinstance(payload, dict) else None
+        if type(row) is int:
+            by_row.setdefault(row, payload)
+    for payload in reused or ():
+        if not isinstance(payload, dict):
+            continue
+        row = payload.get("source_row")
+        current = by_row.get(row) if type(row) is int else None
+        for field in (PAYLOAD_UID_FIELD, PAYLOAD_HEIGHT_PROVENANCE_FIELD):
+            if isinstance(current, dict) and field in current:
+                # A copy: the reused payload must not share the fresh dict.
+                payload[field] = json.loads(json.dumps(current[field]))
+            else:
+                payload.pop(field, None)
+    return reused
 
 
 def generate_castellated_3d_model(
@@ -2569,6 +2912,24 @@ def _launch_freecad(payload, published, freecadcmd, output_dir, progress, cancel
             # BaseException (cancel, KeyboardInterrupt) still propagates.
             except Exception as exc:  # noqa: BLE001 - only the colours may fail
                 warnings.append(tx("STEP esportato senza colori: {exc}", exc=exc))
+
+        # Identity of the delivered file: the component's name instead of
+        # FreeCAD's defaults. After the colours, which add entities only.
+        # Whether it holds estimated dimensions is said from the solids the
+        # child built -- the preview it published in this run -- and from
+        # what the payload asked for only when there is no such file.
+        estimated = None
+        if "KICADGEN_MESH_OK" in output and mesh_path.is_file():
+            try:
+                with open(mesh_path, "r", encoding="utf-8") as fh:
+                    estimated = preview_has_estimated_dimensions(json.load(fh))
+            # Like the colours: an unreadable preview decides nothing.
+            except Exception:  # noqa: BLE001 - the fallback below answers
+                estimated = None
+        if estimated is None:
+            estimated = payload_has_estimated_dimensions(payload)
+        warnings.extend(label_step_file(
+            step_path, published["step"][1], estimated_dimensions=estimated).warnings)
 
         # An optional output without its success marker is not a result of
         # this run, even if a file with its name exists (e.g. the child died

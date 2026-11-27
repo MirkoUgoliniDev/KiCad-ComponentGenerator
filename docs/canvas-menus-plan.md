@@ -148,6 +148,80 @@ clipboard and transforms.
   from `symbol_properties` in one history entry, the other property keeping
   its choice. Tests in `tests/test_review_1027_canvas.py`; negative: a right
   click on the empty canvas opens nothing.
+- C-M7 (footprint editor items 8-9, 2026-11-19): a right click on a PACKAGE
+  pad opens an element menu built by `canvas_menus` (it opened the pad dialog
+  at once): «Proprietà elemento…», the two turns, «Duplica (Ctrl+D)»,
+  «Copia (Ctrl+C)», «Elimina pad», then «Crea serie…» (one pad only) and
+  «Rinumera pad…»; on a member of a multi-selection it acts on every selected
+  pad, as the drawings' menu. The clipboard is the same `ElementClipboard`:
+  its records are drawing dicts or copied pads (`_PadClip`), a paste takes
+  both in one undo step and gives pasted pads new free numbers. Deliberate
+  difference, which stays: the symbol editor has no counterpart, because its
+  pins ARE the footprint pads (they are added, deleted and renumbered in the
+  footprint, and the symbol follows: a renumbered pad carries its pin, a
+  deleted one shows as an absent pin). Pin-header and castellated pads, and
+  the lands of a part on a strip header, keep their own dialog: they are
+  generated from parameters and every pad command says so. Tests:
+  `tests/test_footprint_pad_commands.py`.
+- C-M8 (item 6, 2026-11-19; written after the review of W5b, table 8): the
+  live «Proprietà» panel is a collapsible group in both tabs (the shared
+  `CollapsibleGroupBox` and `canvas_properties.PropertiesPanel`), but it
+  STARTS OPEN in the symbol editor (`SymbolTab.properties_title`,
+  `expanded=True`) and CLOSED in the footprint preview
+  (`MainWindow.fp_properties_group`, `expanded=False`). Deliberate
+  difference, which stays: the footprint column holds four groups that
+  compete for the same 250 px column (Layer, Disegno, Proprietà, Controlli,
+  plus IPC-7351), and the user decided on 2026-11-13 that they all start
+  closed, «Controlli» opening by itself when it lists findings; the symbol
+  column holds only the element palette above «Proprietà» (and «Campi»
+  under it), and its properties were always visible before item 6 made them
+  a group, so opening them closed would hide the selection's only live
+  editor for no room gained. The STEP tab's body «Proprietà» starts open for
+  the same reason. Tests: `tests/test_tab_chrome_uniform.py`.
+- C-M9 (item 17 cross-probe, 2026-11-19; review of W5b, probes 8 and 10):
+  the highlight of a cross-probe is drawn by THREE drawers, one per view,
+  and their shapes differ on purpose: the symbol editor rings the pin's
+  connection POINT (`SymbolTab._draw_probe_rings`, a circle of half the
+  2.54 mm grid, so neighbouring rings never merge), the footprint preview
+  outlines the pad's copper AREA (`MainWindow._draw_footprint_probe`, a
+  rounded rectangle `PROBE_PAD_MARGIN_MM` outside the pad, turned with it),
+  the STEP viewer boxes the terminal's VOLUME (`Preview3DVtk.
+  _draw_probe_outlines`). A pin is a point, a pad an area, a terminal a
+  solid: one shape cannot frame all three. What is shared, and must stay
+  so, is the contract of the item: `CROSS_PROBE_COLOR`, a cosmetic 2.5 px
+  pen, `PROBE_ITEM_ROLE` carrying the number, no mouse button and no hover
+  (never a pick target), redrawn from the probe the window holds after each
+  redraw, and never framed: the symbol's scene rect skips the role in
+  `canvas_measure.bounds_without_measures` (a no-op drag no longer grows the
+  scene by the rings, `tests/test_probe_fixes_1119.py`) and the footprint's
+  `_preview_framing_rect` skips the probe items. NOTE FOR UNIFICATION, not
+  done: the two Qt drawers repeat the item set-up (pen, z, role, no button,
+  no hover); a shared `canvas_*` helper that styles a probe item from a
+  path would remove the copy without merging the shapes. Decided by M10b
+  (2026-11-19): a footprint outline belongs to the copper it frames, so it
+  carries the «pads» `LAYER_ROLE` and hides with «Pad (rame)» (drawn hidden
+  while that layer is off); unlike the measures, which are the user's
+  annotations and stay on every layer. The symbol has no layer panel.
+  Re-selecting the selected pin after a pad took the probe over (probe 4)
+  is told again on the symbol side: a non-empty `SymbolTab.set_probe_pins`
+  (another view's probe) arms `probe_taken_elsewhere`, consumed by the next
+  selection command. The footprint side is the same design: the symbol
+  taking the probe arms `MainWindow._fp_probe_yielded`, consumed by the next
+  pad selection COMMAND (click, Ctrl+click, rubber band, check row,
+  `_footprint_selection_by_user`), never by a restyle or a redraw, so a
+  redraw cannot steal the probe back. Tests of probes 4 (symbol side), 6,
+  7 and 8: `tests/test_probe_fixes_1119.py`; probes 1-5, 8 (footprint
+  side), 9 and 10: `tests/test_probe_window_1119.py`.
+  Review R2 of 2026-11-19 (L6): the role and the colour are owned by
+  `kicadgen/gui/canvas_probe.py` (`PROBE_ITEM_ROLE`, `CROSS_PROBE_COLOR`,
+  `is_probe_item`), re-exported by `footprint_view` for its older importers;
+  `canvas_measure.bounds_without_measures` is THE framing rule of both
+  canvases (a null rectangle means nothing to frame, never a fall-back to
+  `itemsBoundingRect`); the window's `_preview_framing_rect` is to call it
+  instead of its own loop (window side of the same finding). A pad renumbering (`SymbolTab.renumber_pins`) renames the
+  selection AND what was last told, so it announces nothing and never takes
+  the probe (L2). The STEP viewer answers a terminal the user hid in
+  `hidden`, never in `found` (M1). Tests: `tests/test_review_r2_s11_1119.py`.
 
 ## 5. Method
 

@@ -4,6 +4,7 @@ from dataclasses import dataclass, fields, replace
 from math import isfinite
 from typing import Optional
 
+from ..core.footprint import LocalOverrides
 from ..core.package_geometry import PackageGeometry, PinSpec, pad_outline, polygon_separation
 from ..services.messages import tx
 from .castellated_module import CastellatedModuleParams, pad_positions, MIN_COPPER_GAP_MM
@@ -83,6 +84,25 @@ def _validate_header_clearance(pins):
                 raise ValueError(tx("Le piazzole degli header sono troppo grandi per la distanza fra i contatti."))
 
 
+def _same_hole(pin: PinSpec, footprint_overrides) -> PinSpec:
+    """A mechanical hole of the module as the host footprint holds it: its effective local overrides made its own.
+
+    The host footprint drops the module's footprint-level overrides
+    (`header_footprint_params`, policy point 2), but this is the same hole:
+    every value it inherited from that level is written on the hole itself,
+    and a value the hole already sets wins, field by field, as along
+    KiCad's pad -> footprint chain. The thermal fields exist at pad level
+    only, so the footprint level never brings one. Without footprint-level
+    overrides the pin is returned as it is.
+    """
+    inherited = LocalOverrides.from_mapping(footprint_overrides)
+    if inherited is None:
+        return pin
+    own = LocalOverrides.from_mapping(pin.overrides)
+    merged = {**inherited.to_dict(), **(own.to_dict() if own is not None else {})}
+    return replace(pin, overrides=LocalOverrides(**merged))
+
+
 def _checked_overrides(pad_overrides, numbers, drill) -> dict:
     """The validated overrides keyed by `pin_key`, {} for None or an empty mapping."""
     if not pad_overrides:
@@ -100,7 +120,26 @@ def header_footprint_params(params, pad_diameter=1.7, drill=1.0, shape="circle",
     @param drill Host drill diameter in mm, chosen for the header pins.
     @param shape Host copper shape (circle or square/rect).
     @param pad_overrides Optional {pin number: {"size": mm, "shape": str}}
-        applied to single lands instead of the shared diameter and shape.
+        applied to single lands instead of the shared diameter and shape;
+        an entry may hold "overrides", the land's own KiCad local overrides
+        (`pin_header.validate_pad_overrides`).
+    @note KiCad local overrides (solder mask, paste, clearance, zone
+        connection), ONE policy for the three paths:
+        1. An electrical land is a NEW pad for a header pin: it takes only
+           the override declared on the header pad itself (the "overrides"
+           of its `pad_overrides` entry), never the module pad's own.
+        2. The host footprint does not inherit the module's footprint-level
+           overrides: it is the header's land pattern, not the module's.
+           (A PinHeaderParams IS the header: its own footprint-level
+           overrides stay.)
+        3. A mechanical hole (np_thru_hole) is the SAME hole, drilled in
+           the host board where the module has it: its EFFECTIVE values are
+           preserved. Each value it inherited from the module's footprint
+           level, which point 2 drops, is carried on the copied hole as a
+           pad-level override; its own pad-level values win, as in KiCad's
+           chain (`_same_hole`).
+        A castellated module has no local overrides of its own (its
+        parameters do not hold any), so only point 1 applies to it.
     @return Independent parameters used only by footprint export and 2D preview.
         A package or castellated module gives a HostLandGeometry carrying the
         header courtyard clearance (`pin_header.COURTYARD_MARGIN_MM`): pin
@@ -139,7 +178,7 @@ def header_footprint_params(params, pad_diameter=1.7, drill=1.0, shape="circle",
         result_pins = []
         for pin in params.pins:
             if pin.pad_type == "np_thru_hole":
-                result_pins.append(pin)
+                result_pins.append(_same_hole(pin, params.overrides))
                 continue
             override = overrides.get(pin_key(pin.number), {})
             size = float(override.get("size", pad_diameter))
@@ -155,14 +194,23 @@ def header_footprint_params(params, pad_diameter=1.7, drill=1.0, shape="circle",
             # «read»: «read» means printed in a document or verified on
             # the drawing, and no drawing was read for these values; None
             # states nothing, exactly as the lands the castellated path
-            # builds below. A mechanical hole above is copied unchanged
-            # and keeps its own provenance: it is the same hole.
+            # builds below. A mechanical hole above keeps its own
+            # provenance and its effective openings: it is the same hole
+            # (`_same_hole`).
             result_pins.append(replace(
                 pin, pad_length_mm=size, pad_width_mm=size,
                 shape=override.get("shape", shape), drill_mm=drill, drill_length_mm=None,
-                lead=None, sources=None))
+                lead=None, sources=None,
+                # Local overrides, policy point 1 (see the docstring): the
+                # module pad's own belong to the module's pad, not to the
+                # header land that replaces it; only an override declared
+                # on the header pad itself applies.
+                overrides=override.get("overrides")))
         _validate_header_clearance([pin for pin in result_pins if pin.pad_type != "np_thru_hole"])
-        result = _host_lands(params, pins=result_pins)
+        # Policy point 2: the module's footprint-level overrides are not
+        # inherited by the host footprint, which is the header's land
+        # pattern (the mechanical holes took their share above).
+        result = _host_lands(params, pins=result_pins, overrides=None)
         result.validate()
         return result
     if not isinstance(params, CastellatedModuleParams):
@@ -183,7 +231,10 @@ def header_footprint_params(params, pad_diameter=1.7, drill=1.0, shape="circle",
                             pad_length_mm=size, pad_width_mm=size,
                             side=placement.edge, name=params.silk_labels.get(placement.number, ""),
                             pad_type="thru_hole", shape=override.get("shape", shape),
-                            drill_mm=drill))
+                            drill_mm=drill,
+                            # Policy point 1: the override declared on the
+                            # header pad, validated by `_checked_overrides`.
+                            overrides=override.get("overrides")))
     _validate_header_clearance(pins)
     result = HostLandGeometry(name=params.name, family="module",
                               body_length_mm=params.body_length,

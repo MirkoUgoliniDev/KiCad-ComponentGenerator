@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import re
 from copy import deepcopy
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor
 
+from ..core.pad_numbering import natural_key
 from ..services.messages import tx
 
 from PyQt6.QtWidgets import (
@@ -42,16 +42,13 @@ def pin_sort_key(entry: dict) -> tuple:
         ints and strings compare by their text, never against each other, so
         a table mixing 3 and "3" or "A1" no longer raises TypeError. Rows
         without a pin come last.
+    @note Delegates to `core.pad_numbering.natural_key`, the one natural
+        order of pin and pad numbers (a «²» or «①» stays text there, review
+        2026-11-11 F9-3), so the pinout table, the symbol pin table and the
+        footprint pad commands never sort the same numbers differently.
     """
     pin = entry.get("pin") if isinstance(entry, dict) else None
-    text = "" if pin is None else str(pin).strip()
-    if not text:
-        return (1, ())
-    parts = re.split(r"(\d+)", text)
-    # `isascii()` first: `str.isdigit()` is also true for «²» or «①», which
-    # `\d` does not split off and `int()` refuses (review 2026-11-11, F9-3).
-    return (0, tuple((0, int(part), "") if part.isascii() and part.isdigit() else (1, 0, part.casefold())
-                     for part in parts if part != ""))
+    return natural_key(pin)
 
 
 class PinoutDialog(QDialog):

@@ -231,8 +231,8 @@ German (the texts come from the same SQLite catalogue; missing entries fall
 back to English). The Project tab guides the work on two pages, «1 · Documents»
 and «2 · Mounting and analysis»; an opened project starts on the first one.
 
-The tabs are **Project** (Ctrl+1), **Footprint preview** (Ctrl+2),
-**Electrical symbol** (Ctrl+3), **STEP model** (Ctrl+4), **KiCad** (Ctrl+5)
+The tabs are **Project** (Ctrl+1), **Symbol** (Ctrl+2),
+**Footprint** (Ctrl+3), **STEP model** (Ctrl+4), **KiCad** (Ctrl+5)
 and **Exports** (Ctrl+6).
 
 ## Inputs
@@ -296,7 +296,7 @@ by you; «Reset» goes back).
 The pin-header parameters (rows, columns, pitch, row spacing, pad and hole
 diameters) and the castellated parameters (body, pad size, overhang, half-hole
 diameter, board thickness) are kept as project data with validated ranges;
-the analysis fills them and the footprint preview edits the host pads. A pin
+the analysis fills them and the Footprint tab edits the host pads. A pin
 header entered by hand without an analysis gets a correct footprint but **no
 3D body** (user decision of 2026-10-15); it still asks for the keywords before
 installation.
@@ -331,6 +331,14 @@ the phases and who works in each one — *AI model*, *Crop reading*,
 *FreeCAD* (local) — with the cost of the analysis; **Stop** stops it
 (a request already sent must finish; nothing more is attempted). The AI log
 (Ctrl+L) is written to `analisi-ai.log` in the project folder.
+
+When the work is done the same window stays open with the outcome
+highlighted, the list of steps (done, skipped with the reason, with a
+warning) and the cost of the analysis split by model; **Close**, Esc or
+Enter close it. In a short window the content scrolls and the buttons stay
+reachable. If the generation leaves pads with estimated values the window
+says so in yellow and offers **Open the component check**, which leads to
+step 1 of the KiCad tab, where those pads are listed.
 
 What happens, in order:
 
@@ -400,9 +408,9 @@ proposals.
 
 ## Outputs
 
-### Footprint preview
+### Footprint
 
-![Footprint preview with numbered pads, pin names and overall dimensions](docs/images/en-footprint.png)
+![Footprint with numbered pads, pin names and overall dimensions](docs/images/en-footprint.png)
 
 The 2D drawing in scale with dimensions and pin numbers, a grid (1 mm or
 0.1 in) with a fine dotted sub-grid for drawings, KiCad layer colours and a
@@ -422,9 +430,9 @@ body outline is also moved and resized with the mouse: eight handles, Shift
 for a symmetric resize, the grid magnet, Escape to cancel the drag. The
 pinout table lists every pad of the footprint, unnamed ones included.
 
-### Electrical symbol
+### Symbol
 
-![Electrical symbol editor with the 44 pins of the module and the glyph palette](docs/images/en-symbol.png)
+![Symbol editor with the 44 pins of the module and the glyph palette](docs/images/en-symbol.png)
 
 The pin numbers are the footprint's pads and cannot be changed in the table;
 names and electrical types can. The editor moves pins freely (connection point
@@ -470,7 +478,7 @@ by a top photograph: they stay to be verified.
 <Name>/
 ├── <Name>.pretty/<Name>.kicad_mod
 ├── <Name>.3dshapes/<Name>.step, .wrl, .preview.json
-├── <Name>.kicad_sym                (written by «Apply» in the Electrical symbol tab)
+├── <Name>.kicad_sym                (written by «Apply» in the Symbol tab)
 ├── project_config.json             (the project file: settings, tables, annotations)
 ├── docs/                           (your documents, .document-roles.json, .history/)
 ├── photo-cache/                    (AI answers, keyed by model, prompt and pixels; no keys)
@@ -537,6 +545,19 @@ step: a verdict, one row per thing to do with its button, and the passed
 checks; **Check again**, **Stop** and **Copy report** act on it. It does not
 certify pinout, measures or visual 3D alignment; ERC and DRC stay on the
 final design.
+
+**Check report…**, in the same step, saves the component's report in three
+files (`<name>-verifica.json`, `.html` and `.pdf`) in the folder you choose:
+the delivered files with their SHA-256, the outcome of the check, where
+every pad and body value came from, the documents read, the tools and AI
+models used, pictures of the symbol and the footprint. It is available after
+a complete check of the current files. Paths in the report are relative to
+the project folder and name neither the computer, the user nor a key; a
+value that does not come from a reading stays marked as to verify. A window
+shows the phases (reading, images, composing, writing); **Stop** stops it
+at once and, if writing has not started, nothing is written. Without KiCad
+CLI (no images) or with a PDF that cannot be written the report is saved
+anyway and the window says so on the phase concerned.
 
 The outcome decides step 3:
 
@@ -620,8 +641,8 @@ The **symbol** is installed too: it is added to the shared
 `KiCadGen.kicad_sym` (other symbols kept, one with the same name replaced
 after a confirmation) and already points to its footprint
 `KiCadGen:<name>`. Without a symbol file the installation brings footprint
-and STEP model only, and its report says to press *Apply* in the Electrical
-symbol tab. Without a STEP model (for example on a computer without FreeCAD)
+and STEP model only, and its report says to press *Apply* in the Symbol
+tab. Without a STEP model (for example on a computer without FreeCAD)
 the preview and both installations still work after a confirmation: the
 footprint reaches KiCad without a 3D view and `KiCadGen.3dshapes` is not
 created.
@@ -739,15 +760,23 @@ The diagram shows the main direction only: every package also uses
 ## Testing
 
 ```powershell
-.venv/Scripts/python.exe tools/run_test_halves.py both -- --basetemp=.venv/claude-test-run
+.venv/Scripts/python.exe tools/run_test_halves.py both
 ```
 
 The suite is large (more than eleven thousand tests; the current count is
 kept in `HANDOFF.md`) and is run in two halves, each in its own process, both
 locally and in CI, because a single process can die with a native Qt/VTK
 crash. For the files touched by a change, run them directly:
-`.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp=.venv/claude-test-<topic> tests/test_<area>.py`.
-Use a fresh temporary directory for every run.
+`.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp=.venv/pytest-work/focused tests/test_<area>.py`.
+Inside the repository a base temp lives only in a fixed slot of
+`.venv/pytest-work` (`full-1`/`full-2`, used by the splitter by itself, `focused`,
+`agent-1` .. `agent-8`): pytest empties a slot at the start of each run, so
+nothing piles up; the test harness refuses any other folder (and, outside
+the slots, an existing folder holding files that is not one of its own base
+temps).
+`tools/clean_test_temp.py` lists work folders left elsewhere in `.venv` and
+in `.venv/pytest-work`; `--yes` deletes only those carrying the suite's
+marker file, and lists the others for removal by hand.
 
 ## Licensing
 

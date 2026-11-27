@@ -24,6 +24,11 @@ from kicadgen.services.photo_terminals import decode_terminal_geometry
 
 CAD_DIR = Path(__file__).resolve().parents[1] / "kicadgen" / "cad3d"
 
+#: Prefixes of the child's module-level constants that name payload and
+#: preview fields (`freecad_build_body.py`): executed from its source and
+#: handed to the extracted code as its module scope would.
+_CHILD_CONSTANT_PREFIXES = ("PAYLOAD_", "PART_", "PREVIEW_", "COMPONENT_UID_")
+
 
 class BoxUnion:
     def __init__(self, boxes):
@@ -65,11 +70,20 @@ def renderer(monkeypatch):
     # loop, not a test reimplementation of the caller's sign/pivot/order.
     tree = ast.parse((CAD_DIR / "freecad_build_body.py").read_text(encoding="utf-8"))
     reflection = [n for n in tree.body if isinstance(n, ast.FunctionDef)
-                  and n.name in {"_flip_y", "_swap_front_back", "_safe"}]
+                  and n.name in {"_flip_y", "_swap_front_back", "_safe",
+                                 # What the shape loop writes into each part's
+                                 # metadata: the component's own declarations.
+                                 "_component_identity", "_component_declarations"}]
     reflection += [n for n in tree.body if isinstance(n, ast.Assign)
-                   and any(isinstance(t, ast.Name) and t.id == "_FB_SWAP" for t in n.targets)]
+                   and any(isinstance(t, ast.Name)
+                           and (t.id == "_FB_SWAP" or t.id.startswith(_CHILD_CONSTANT_PREFIXES))
+                           for t in n.targets)]
     ns = {}
     exec(compile(ast.Module(body=reflection, type_ignores=[]), "<reflection>", "exec"), ns)
+    # The child's own field constants, as its module scope gives them to the
+    # loop: the loop writes the parts' metadata through them.
+    constants = {name: value for name, value in ns.items()
+                 if name.startswith(_CHILD_CONSTANT_PREFIXES)}
     # Select the caller through its build operation, not the iterable's syntax.
     # Keep the production build, empty-result guard, rotation/pivot assignments,
     # and entire shape loop. Exclude only subsequent silk/marking decoration.
@@ -105,9 +119,14 @@ def renderer(monkeypatch):
             output.append((shape, color))
             return SimpleNamespace(Name=name)
 
+        # Kept for the caller: what the REAL loop wrote about each object.
+        render.metadata = {}
         exec(compiled, {"FreeCAD": freecad, "freecad_parts": parts,
                        "components": reflected["components"], "z1": z0,
-                       "_safe": ns["_safe"], "metadata": {}, "add": add})
+                       "_safe": ns["_safe"], "metadata": render.metadata, "add": add,
+                       "_component_identity": ns["_component_identity"],
+                       "_component_declarations": ns["_component_declarations"],
+                       **constants})
         return output
 
     return parts, render
@@ -423,3 +442,180 @@ def test_isolated_corner_lead_growth_is_unchanged_by_far_leads(renderer):
     expected = (3.7 + (0 - .5) * 8, -2.1 + (.5 - .24) * 3,
                 3.7 + (.2 - .5) * 8, -2.1 + (.5 - 0) * 3)
     assert feet(parts)[0] == pytest.approx(expected)
+
+
+# -- what the child writes ABOUT each part (identity, provenance, roles) -------
+#
+# The wiring is proved on the child's own statements, executed: the board
+# slabs, the whole component loop (marking branch included), the loop that
+# turns objects into preview parts and the document handed to json.dump.
+# Nothing here re-implements them, and nothing asserts on the source text.
+
+def _targets(node, name):
+    """@brief Whether an AST statement assigns the plain name `name`."""
+    return isinstance(node, ast.Assign) and any(
+        isinstance(target, ast.Name) and target.id == name for target in node.targets)
+
+
+@pytest.fixture
+def child_preview(renderer):
+    """@brief Run the child's metadata path on one component; returns a callable.
+
+    @return `run(component, board=True, markings=True)` -> (document,
+        metadata): the dict the child passes to `json.dump` for the preview
+        file and its `metadata` map (object name -> declared fields), both
+        produced by statements taken from `freecad_build_body.py`. FreeCAD
+        is replaced by the box-union mock of `renderer`; text shapes and
+        board slabs are opaque stand-ins (their geometry is not under test).
+    """
+    parts_module, _render = renderer
+    tree = ast.parse((CAD_DIR / "freecad_build_body.py").read_text(encoding="utf-8"))
+    functions = {"_flip_y", "_swap_front_back", "_safe", "_marking_to_print",
+                 "_component_identity", "_component_declarations"}
+    module_scope = [n for n in tree.body
+                    if (isinstance(n, ast.FunctionDef) and n.name in functions)
+                    or (isinstance(n, ast.Assign) and any(
+                        isinstance(t, ast.Name)
+                        and (t.id == "_FB_SWAP" or t.id.startswith(_CHILD_CONSTANT_PREFIXES))
+                        for t in n.targets))]
+    ns = {}
+    exec(compile(ast.Module(body=module_scope, type_ignores=[]), "<child-scope>", "exec"), ns)
+    assert functions <= set(ns), "a child function the harness needs is gone"
+
+    def one(nodes, what):
+        assert len(nodes) == 1, f"Expected one {what} in the child, found {len(nodes)}"
+        return nodes[0]
+
+    def module_of(statements, label):
+        return compile(ast.Module(body=deepcopy(statements), type_ignores=[]), label, "exec")
+
+    # The branch that builds the three slabs of a real board.
+    board_branch = one([n for n in ast.walk(tree) if isinstance(n, ast.If)
+                        and any(_targets(s, "board_slabs") for s in n.body)], "board branch")
+    board_code = module_of(board_branch.body, "<board-slabs>")
+    # The component loop, whole: build, shape loop AND the marking branch.
+    build_block = one([n for n in ast.walk(tree) if isinstance(n, ast.Try)
+                       and any(isinstance(s, ast.Assign) and isinstance(s.value, ast.Call)
+                               and isinstance(s.value.func, ast.Attribute)
+                               and s.value.func.attr == "build_component" for s in n.body)],
+                      "component build block")
+    caller = deepcopy(one([n for n in ast.walk(tree) if isinstance(n, ast.For)
+                           and build_block in n.body], "component loop"))
+    # Without the `except`: an error of the child's code fails the test.
+    position = [i for i, s in enumerate(caller.body) if isinstance(s, ast.Try)]
+    caller.body = caller.body[:position[0]] + deepcopy(build_block.body)
+    loop_code = compile(ast.Module(body=[caller], type_ignores=[]), "<component-loop>", "exec")
+    # Objects -> preview parts, and the document written to the preview file.
+    mesh_loop = one([n for n in ast.walk(tree) if isinstance(n, ast.For)
+                     and isinstance(n.iter, ast.Name) and n.iter.id == "tessellated"
+                     and any(isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+                             and c.func.attr == "append" and isinstance(c.func.value, ast.Name)
+                             and c.func.value.id == "parts" for c in ast.walk(n))],
+                    "preview parts loop")
+    mesh_code = module_of([mesh_loop], "<preview-parts>")
+    document = one([n.args[0] for n in ast.walk(tree) if isinstance(n, ast.Call)
+                    and isinstance(n.func, ast.Attribute) and n.func.attr == "dump"
+                    and n.args and isinstance(n.args[0], ast.Dict)
+                    and any(isinstance(k, ast.Constant) and k.value == "parts"
+                            for k in n.args[0].keys)], "preview document")
+    document_code = compile(ast.Expression(body=deepcopy(document)), "<preview-document>", "eval")
+
+    def run(component, board=True, markings=True):
+        data = {"body": {"offset_y_mm": 0, "width_mm": 20}, "components": [deepcopy(component)],
+                "show_markings_3d": markings}
+        reflected = ns["_flip_y"](data)
+        objects, metadata = [], {}
+
+        def add(name, shape, color):
+            obj = SimpleNamespace(Name=name, Shape=SimpleNamespace(Solids=[shape]))
+            objects.append((obj, color))
+            return obj
+
+        scope = dict(ns, FreeCAD=sys.modules["FreeCAD"], freecad_parts=parts_module,
+                     metadata=metadata, add=add, z1=1.6, data=reflected, font_file="",
+                     # Stand-ins for geometry that is not under test.
+                     substrate={"mask_thickness_mm": 0.02}, body_shape=None, bounds=None,
+                     body_color="#0a3a0a", turned=lambda shape: shape,
+                     _slab=lambda *args: object(),
+                     _place_text=lambda *args, **kwargs: BoxUnion([]),
+                     components=reflected["components"])
+        if board:
+            exec(board_code, scope)
+        exec(loop_code, scope)
+        scope.update(tessellated=[(obj, "#808080", ([], [])) for obj, _color in objects],
+                     parts=[], counted=set(), pin_numbers={}, label_anchors={},
+                     mesh_heartbeat=SimpleNamespace(beat_if_due=lambda: None),
+                     step_colors_exported=False)
+        exec(mesh_code, scope)
+        return eval(document_code, scope), metadata
+
+    return run
+
+
+_UID = "0123456789abcdef0123456789abcdef"
+
+
+def _declared(**updates):
+    """@brief A component payload that declares identity, provenance and a marking."""
+    body, terminals = LAYOUTS[0]
+    fields = dict(source_row=4, marking="330", uid=_UID,
+                  height_provenance={"estimated": True, "source": "visual_estimate"},
+                  model_match={"status": "unresolved"})
+    fields.update(updates)
+    return source(body, terminals, **fields)
+
+
+def test_the_child_writes_identity_and_provenance_on_every_solid_of_a_component(child_preview):
+    """Positive, on what the REAL loop produced: every solid of the
+    component (body and leads) carries its uid, the declared provenance of
+    its height, the model status and its row; the marking carries the row
+    and the uid and declares no origin."""
+    document, metadata = child_preview(_declared())
+    solids = [part for part in document["parts"] if part.get("source") is not None]
+    assert len(solids) == 1 + len(LAYOUTS[0][1])
+    for part in solids:
+        assert part["uid"] == _UID and part["source_row"] == 4
+        assert part["height_estimated"] is True and part["height_source"] == "visual_estimate"
+        assert part["model_status"] == "unresolved" and part["source"] == "approximation"
+        assert metadata[part["name"]]["uid"] == _UID
+    marks = [part for part in document["parts"] if part["name"].endswith("_mark")]
+    assert len(marks) == 1
+    assert marks[0]["uid"] == _UID and marks[0]["source_row"] == 4
+    assert "source" not in marks[0] and "height_estimated" not in marks[0]
+
+
+def test_the_child_writes_only_what_the_payload_declares(child_preview):
+    """Negative, same loop: a payload that declares nothing, or declares it
+    in a form that is no declaration (a uid of another shape, a provenance
+    of the wrong types), yields parts without those fields -- never an
+    invented or a trimmed value. The marking is printed only on request."""
+    body, terminals = LAYOUTS[0]
+    bare, _ = child_preview(source(body, terminals, marking="330"), markings=False)
+    assert not any(part["name"].endswith("_mark") for part in bare["parts"])
+    damaged, _ = child_preview(_declared(
+        uid=" " + _UID, height_provenance={"estimated": "yes", "source": 3},
+        model_match={"status": ""}))
+    for document in (bare, damaged):
+        components = [part for part in document["parts"] if part.get("role") is None]
+        assert components
+        for part in components:
+            assert not {"uid", "height_estimated", "height_source", "model_status"} & set(part)
+    oversized, _ = child_preview(_declared(uid="a" * 10_000))
+    assert not any("uid" in part for part in oversized["parts"])
+
+
+def test_the_child_declares_the_board_and_that_it_declares_roles(child_preview):
+    """The three slabs of a real board carry the board role in the document
+    the child writes, and the document says that roles are declared.
+    Negative: no component part has a role, and without a board (a single
+    part) no part has one while the document still declares roles."""
+    from kicadgen.gui.preview_3d_vtk import PREVIEW_ROLES_FIELD, ROLE_BOARD
+    document, metadata = child_preview(_declared())
+    assert document[PREVIEW_ROLES_FIELD] is True
+    board = [part["name"] for part in document["parts"] if part.get("role") == ROLE_BOARD]
+    assert board == ["Bottom_mask", "FR4_substrate", "Body"]
+    assert all(metadata[name] == {"role": ROLE_BOARD} for name in board)
+    assert all("role" not in part for part in document["parts"] if part["name"] not in board)
+    single, _ = child_preview(_declared(), board=False)
+    assert single[PREVIEW_ROLES_FIELD] is True
+    assert single["parts"] and all("role" not in part for part in single["parts"])

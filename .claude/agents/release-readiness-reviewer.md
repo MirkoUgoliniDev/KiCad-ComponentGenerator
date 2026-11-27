@@ -39,8 +39,11 @@ and `.claude/skills/build-installer/SKILL.md`, then check:
 Run:
 
 ```
-.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp=.venv/claude-test-release tests/test_packaging.py tests/test_app_paths.py tests/test_fixC_installer.py tests/test_ci_workflows.py
+.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp=.venv/pytest-work/agent-<N> tests/test_packaging.py tests/test_app_paths.py tests/test_fixC_installer.py tests/test_ci_workflows.py
 ```
+
+(N = the slot 1-8 your brief assigns; with none assigned, omit `--basetemp`;
+never invent another base temp name, `.claude/rules/tests.md`.)
 
 Report blocking defects first with file and line, then non-blocking risks,
 then the open decisions for the user. Do not call the release ready because

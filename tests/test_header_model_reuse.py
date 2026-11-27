@@ -9,6 +9,7 @@ from kicadgen.cad3d.body_params import Body3DParams
 from kicadgen.cad3d.header_reuse import HeaderModelReuse, REUSE_PROGRESS
 from kicadgen.cad3d import step_generator as sg
 from kicadgen.generators.pin_header import PinHeaderParams
+from kicadgen.gui.component_state import new_component_uid
 from tests.test_host_mounting import module
 
 
@@ -137,3 +138,98 @@ def test_gui_model_report_feedback_keeps_header_reuse_valid(window, tmp_path, mo
     params.components[0].model_rotation_delta_deg = 15
     sg.generate_castellated_3d_model(params, body, tmp_path)
     assert len(calls) == 2
+
+
+# -- identity and provenance are not physical inputs (L7) -----------------------
+
+def _identified_box(**changes):
+    """@brief One mounted body declaring a uid and the provenance of its height."""
+    from kicadgen.generators.castellated_module import ComponentBox
+    fields = dict(x=1, y=2, length=2, width=1, height=1, uid=new_component_uid(),
+                  height_source='visual_estimate', height_estimated=True)
+    fields.update(changes)
+    return ComponentBox(**fields)
+
+
+@pytest.mark.parametrize('declaration', [
+    dict(uid=''),                                                   # before uids existed
+    dict(uid=new_component_uid()),                                  # another uid
+    dict(height_source='user', height_estimated=False),             # declared measured since
+    dict(uid='', height_source='', height_estimated=None),          # a snapshot of old
+], ids=['no-uid', 'other-uid', 'measured-since', 'nothing-declared'])
+def test_identity_and_provenance_take_no_part_in_the_reuse_key(tmp_path, declaration):
+    """Positive: the same body with another identity or another declared
+    provenance -- the solid that comes out is the same -- keeps the key, so a
+    snapshot saved before those fields existed, or before a row got its uid,
+    stays valid. The field list is the rows' own
+    (`component_state.COMPONENT_BOX_PROVENANCE_FIELDS`)."""
+    from kicadgen.gui.component_state import COMPONENT_BOX_PROVENANCE_FIELDS
+    assert set(COMPONENT_BOX_PROVENANCE_FIELDS) == {'uid', 'height_source', 'height_estimated'}
+    params, body = module(), Body3DParams(30, 20, 3, show_pins_3d=False)
+    params.components = [_identified_box()]
+    output = tmp_path / 'result.step'
+    output.write_text('solid')
+    saved = HeaderModelReuse(tmp_path, params, body, [])
+    saved.save([], {'step_path': output})
+    params.components = [replace(params.components[0], **declaration)]
+    reloaded = HeaderModelReuse(tmp_path, params, replace(body, show_pins_3d=True), [])
+    assert reloaded.key == saved.key and reloaded.load() == []
+
+
+@pytest.mark.parametrize('change', [dict(height=1.5), dict(x=1.25), dict(length=2.5)],
+                         ids=['taller', 'moved', 'longer'])
+def test_a_physical_change_of_the_same_body_changes_the_reuse_key(tmp_path, change):
+    """Negative: the same uid with another height, place or size is another
+    solid, and the snapshot is not reused."""
+    params, body = module(), Body3DParams(30, 20, 3, show_pins_3d=False)
+    params.components = [_identified_box()]
+    output = tmp_path / 'result.step'
+    output.write_text('solid')
+    saved = HeaderModelReuse(tmp_path, params, body, [])
+    saved.save([], {'step_path': output})
+    params.components = [replace(params.components[0], **change)]
+    reloaded = HeaderModelReuse(tmp_path, params, replace(body, show_pins_3d=True), [])
+    assert reloaded.key != saved.key and reloaded.load() is None
+
+
+def test_a_reused_snapshot_builds_with_the_rows_current_identity(tmp_path, monkeypatch):
+    """The key ignores identity and provenance, so the payloads of a reused
+    snapshot are refreshed from the rows of THIS run: the preview file and
+    the STEP header's estimate line say what the project declares now, not
+    what it declared when the snapshot was saved. Negative: a payload the
+    matching added (no row) carries neither field."""
+    params, body = module(), Body3DParams(30, 20, 3, show_pins_3d=False)
+    first, second = _identified_box(), _identified_box()
+    params.components = [first]
+    builds = []
+
+    def match(components, *args, **kwargs):
+        components.append(dict(name='Added', render_3d=False, uid=first.uid))
+
+    def build(name, pins, body, output_dir, **kwargs):
+        builds.append(deepcopy(kwargs['extra_payload']['components']))
+        path = tmp_path / 'Board.step'
+        path.write_text('solid')
+        return dict(step_path=path, warnings=[])
+    monkeypatch.setattr(sg, 'attach_library_models', match)
+    monkeypatch.setattr(sg, '_run_freecad', build)
+    sg.generate_castellated_3d_model(params, body, tmp_path)
+    assert builds[0][0][sg.PAYLOAD_UID_FIELD] == first.uid
+    # Headers only: the row now carries another uid and a measured height.
+    params.components = [replace(first, uid=second.uid, height_source='user',
+                                 height_estimated=False)]
+    messages = []
+    sg.generate_castellated_3d_model(params, replace(body, show_pins_3d=True), tmp_path,
+                                     progress=messages.append)
+    assert REUSE_PROGRESS in messages
+    body_payload, added = builds[1]
+    assert body_payload[sg.PAYLOAD_UID_FIELD] == second.uid
+    assert body_payload[sg.PAYLOAD_HEIGHT_PROVENANCE_FIELD] == {
+        'estimated': False, 'source': 'user'}
+    assert sg.PAYLOAD_UID_FIELD not in added
+    assert sg.PAYLOAD_HEIGHT_PROVENANCE_FIELD not in added
+    # Negative: a row that declares nothing now leaves nothing of the old run.
+    params.components = [replace(first, uid='', height_source='', height_estimated=None)]
+    sg.generate_castellated_3d_model(params, body, tmp_path, progress=messages.append)
+    assert messages.count(REUSE_PROGRESS) == 2
+    assert not {sg.PAYLOAD_UID_FIELD, sg.PAYLOAD_HEIGHT_PROVENANCE_FIELD} & set(builds[2][0])

@@ -710,6 +710,19 @@ class ComponentBox:
     # angle that the builder deduces from the native model. A delta stays
     # valid even if the chosen model changes; an absolute angle does not.
     model_rotation_delta_deg: float = 0.0
+    # Stable identity of this mounted body within its project: an opaque
+    # random token given once when the row is created
+    # (`gui.component_state.ensure_component_uids`) and kept through every
+    # edit of the row. It encodes nothing -- no name, class, row or position
+    # -- so nothing can be deduced from it. Empty: the row has none yet (a
+    # caller that builds boxes by hand); the 3D then identifies nothing.
+    uid: str = ""
+    # Declared provenance of `height`, as the project row states it
+    # (`gui.component_state.component_box_provenance`): the source keyword
+    # ("" when the row declares none) and whether the height is an estimate
+    # (None: the row does not say). Carried to the preview, never re-derived.
+    height_source: str = ""
+    height_estimated: Optional[bool] = None
 
     def is_usable(self) -> bool:
         """@brief Tell whether the box can become a 3D body.

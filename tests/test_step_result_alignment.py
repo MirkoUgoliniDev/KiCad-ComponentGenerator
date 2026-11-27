@@ -19,7 +19,7 @@ from kicadgen.gui.analysis_overlay import AnalysisOverlay  # noqa: E402
 
 RESULT = "3 trovati · 31 non trovati · 12 da verificare"
 #: The step marks the label draws: done, running, waiting.
-MARKS = ("✓", "●", "○")
+MARKS = ("✓", "●", "○", "⚠", "–")
 
 
 @pytest.fixture
@@ -131,7 +131,8 @@ def test_the_result_line_starts_where_the_step_text_starts(overlay, title, label
     overlay.set_step_result(with_result, RESULT)
     overlay.set_current_step(running)
     blocks = _layout(overlay)
-    texts = [entry for entry in blocks if entry[0][:1].isdigit()]
+    # CONTRACT CHANGED 2026-11-27 (user: «è orrendo»): the steps are no longer numbered: a step block is the one that starts with its name.
+    texts = [entry for entry in blocks if any(entry[0].startswith(label) for label in labels)]
     marks = [entry for entry in blocks if entry[0] in ("✓", "●", "○")]
     assert len(texts) == len(labels)
     step = next(entry for entry in texts if RESULT in entry[0])
@@ -143,8 +144,7 @@ def test_the_result_line_starts_where_the_step_text_starts(overlay, title, label
     # inside their own block, which the one-cell layout also passed (both
     # 0.0). Now ABSOLUTE positions on the page: the result starts exactly
     # where its step's text starts, right of every mark.
-    text_x, result_x, marks_right = _alignment(_document(overlay.steps.text()),
-                                               f"{with_result + 1} · {labels[with_result]}")
+    text_x, result_x, marks_right = _alignment(_document(overlay.steps.text()), labels[with_result])
     assert result_x == pytest.approx(text_x, abs=0.5)
     assert result_x > marks_right
 
@@ -174,8 +174,9 @@ def test_a_step_without_result_takes_one_line_and_plain_text_keeps_mark_and_step
     overlay.set_steps(["Confronto con i consolidati", "Modelli dalla libreria KiCad"])
     overlay.set_current_step(1)
     assert all(len(entry[2]) == 1 for entry in _layout(overlay))
+    # CONTRACT CHANGED 2026-11-27 (user: «è orrendo»): the steps are no longer numbered.
     assert overlay.steps_plain_text().splitlines() == [
-        "✓ 1 · Confronto con i consolidati", "● 2 · Modelli dalla libreria KiCad"]
+        "✓ Confronto con i consolidati", "● Modelli dalla libreria KiCad"]
     overlay.set_step_result(0, RESULT)
     assert overlay.steps_plain_text().splitlines()[1] == f"    {RESULT}"
     # A single-phase operation after it: no step row, no stale text.
@@ -189,6 +190,20 @@ def test_an_unavailable_step_keeps_its_reason_in_the_text_column(overlay):
                       unavailable={1: "FreeCAD non installato"})
     blocks = _layout(overlay)
     struck = next(entry for entry in blocks if "FreeCAD non installato" in entry[0])
-    first = next(entry for entry in blocks if entry[0].startswith("1 ·"))
+    first = next(entry for entry in blocks if entry[0].startswith("Footprint 2D (KiCadGen)"))
     assert struck[1] == first[1]
-    assert overlay.steps_plain_text().splitlines()[1] == "2 · Solido 3D con FreeCAD (FreeCAD non installato)"
+    # CONTRACT CHANGED 2026-11-27 (user: «è orrendo»): the steps are no longer numbered; a step that will not run is marked «–».
+    assert overlay.steps_plain_text().splitlines()[1] == "– Solido 3D con FreeCAD (FreeCAD non installato)"
+
+
+def test_a_warning_result_starts_where_its_step_text_starts(overlay):
+    """Review S2: rows marked «⚠» and «–» keep the same column; the alignment counts their marks too."""
+    labels = ["Footprint 2D (KiCadGen)", "Confronto con i consolidati", "Solido 3D con FreeCAD"]
+    overlay.start("Generazione footprint e modello STEP")
+    overlay.set_steps(labels, unavailable={2: "FreeCAD non installato"})
+    overlay.set_step_result(0, RESULT, warning=True)
+    overlay.show_completed("Completato.")
+    assert overlay.steps_plain_text().splitlines()[0].startswith("⚠ ")
+    text_x, result_x, marks_right = _alignment(_document(overlay.steps.text()), labels[0])
+    assert result_x == pytest.approx(text_x, abs=0.5)
+    assert result_x > marks_right

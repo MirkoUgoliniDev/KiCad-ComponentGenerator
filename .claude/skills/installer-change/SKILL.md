@@ -53,7 +53,7 @@ docs/PACKAGING-WINDOWS-MSI.md   and docs/INSTALLATION-WINDOWS.md
 ## 3. Verify
 
 ```
-.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp=.venv/claude-test-installer tests/test_packaging.py tests/test_app_paths.py tests/test_fixC_installer.py
+.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp=.venv/pytest-work/focused tests/test_packaging.py tests/test_app_paths.py tests/test_fixC_installer.py   # agent: its agent-<N> slot
 .\scripts\build-windows.ps1 -Package app-image     # includes KiCadGen.exe --check-runtime
 .\scripts\build-windows.ps1                        # + MSI
 ```

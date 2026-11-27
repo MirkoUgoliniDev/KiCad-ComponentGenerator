@@ -24,7 +24,8 @@ import math
 import re
 import unicodedata
 
-from ..generators.symbol import SYMBOL_NAME_ILLEGAL_CHARACTERS
+from ..generators.symbol import (RESERVED_FIELD_NAMES, RESERVED_FIELD_PREFIX, SYMBOL_NAME_ILLEGAL_CHARACTERS,
+                                 pin_stack_problem)
 from ..generators.symbol_glyphs import parse_sexpr
 from .messages import tx
 
@@ -190,7 +191,7 @@ _HINT_SYMBOL_FILE = ('Il file .kicad_sym nella cartella del componente è vuoto,
 _HINT_SYMBOL_GENERATED = ('Riscrivi il simbolo con «Applica ai file» in «Metadati del componente»: il '
                           'programma lo scrive secondo le convenzioni KLC, quindi un file modificato a mano '
                           'torna conforme.')
-_HINT_PIN_LAYOUT = ('Nella scheda «Simbolo elettrico» ridisponi il pin indicato sulla griglia di 2,54 mm e '
+_HINT_PIN_LAYOUT = ('Nella scheda «Simbolo» ridisponi il pin indicato sulla griglia di 2,54 mm e '
                     'premi Applica: il file del simbolo viene riscritto.')
 _HINT_FOOTPRINT_FILE = ('Il file .kicad_mod nella cartella del componente è vuoto, danneggiato o non è un '
                         'footprint: rigeneralo con «Applica ai file» in «Metadati del componente», invece '
@@ -200,8 +201,8 @@ _HINT_FOOTPRINT_GENERATED = ('Rigenera il footprint con «Applica ai file» in �
                              'mano torna conforme.')
 _HINT_FOOTPRINT_OUTLINE = ('Rigenera il footprint con «Applica ai file» in «Metadati del componente»: '
                            'courtyard e contorno di fabbricazione vengono disegnati attorno a pad e corpo. '
-                           'Se mancano ancora, controlla le dimensioni del corpo nella scheda «Anteprima '
-                           'footprint».')
+                           'Se mancano ancora, controlla le dimensioni del corpo nella scheda '
+                           '«Footprint».')
 
 #: Code -> Italian source of the remedy shown as the tooltip of the finding.
 FIX_HINTS = {
@@ -244,23 +245,28 @@ FIX_HINTS = {
     'symbol_version': ('Il simbolo è scritto in un formato vecchio o senza versione: riscrivilo con '
                        '«Applica ai file» in «Metadati del componente», che usa il formato attuale.'),
     'pin_names_offset': _HINT_SYMBOL_GENERATED,
+    # The program never writes a repeated field name (the symbol writer
+    # refuses it), so a duplicate comes from a hand-edited file.
+    'field_duplicate': _HINT_SYMBOL_GENERATED,
+    'field_empty': ('Facoltativo: nella scheda «Simbolo», sezione «Campi», scrivi il valore del campo '
+                    'o toglilo, poi premi Applica: il file del simbolo viene riscritto.'),
     'body_stroke': _HINT_SYMBOL_GENERATED,
     'body_fill': _HINT_SYMBOL_GENERATED,
     'pin_position': _HINT_PIN_LAYOUT,
     'pin_grid': _HINT_PIN_LAYOUT,
-    'pin_length': ('Nella scheda «Simbolo elettrico» porta la lunghezza del pin a 2,54 mm o a un multiplo '
+    'pin_length': ('Nella scheda «Simbolo» porta la lunghezza del pin a 2,54 mm o a un multiplo '
                    'di 1,27 mm e premi Applica: il file del simbolo viene riscritto.'),
-    'pin_text_size': ('Nella scheda «Simbolo elettrico» porta i testi del pin a 1,27 mm e premi Applica: il '
+    'pin_text_size': ('Nella scheda «Simbolo» porta i testi del pin a 1,27 mm e premi Applica: il '
                       'file del simbolo viene riscritto.'),
-    'pin_duplicate': ('Nella scheda «Simbolo elettrico» correggi la numerazione confrontandola con il '
+    'pin_duplicate': ('Nella scheda «Simbolo» correggi la numerazione confrontandola con il '
                       'pinout del documento: ogni pin ha un numero diverso. Poi premi Applica: il file del '
                       'simbolo viene riscritto.'),
-    'pin_overlap': ('Nella scheda «Simbolo elettrico» separa i pin sovrapposti (o lascia visibile uno solo '
+    'pin_overlap': ('Nella scheda «Simbolo» separa i pin sovrapposti (o lascia visibile uno solo '
                     'dei pin con lo stesso nome) e premi Applica: il file del simbolo viene riscritto.'),
-    'pin_number_spaces': ('Nella scheda «Simbolo elettrico» togli gli spazi dal numero del pin (deve essere '
+    'pin_number_spaces': ('Nella scheda «Simbolo» togli gli spazi dal numero del pin (deve essere '
                           'uguale al numero del pad del footprint) e premi Applica: il file del simbolo '
                           'viene riscritto.'),
-    'pin_name_spaces': ('Facoltativo: nella scheda «Simbolo elettrico» sostituisci gli spazi del nome del pin '
+    'pin_name_spaces': ('Facoltativo: nella scheda «Simbolo» sostituisci gli spazi del nome del pin '
                         'con «_», come fa KiCad al caricamento, e premi Applica: il file del simbolo viene '
                         'riscritto.'),
     'footprint_unreadable': _HINT_FOOTPRINT_FILE,
@@ -269,7 +275,7 @@ FIX_HINTS = {
     'footprint_attr': _HINT_FOOTPRINT_GENERATED,
     'footprint_reference': _HINT_FOOTPRINT_GENERATED,
     'footprint_value': _HINT_FOOTPRINT_GENERATED,
-    'footprint_pads': ('Il footprint non ha pad: controlla i contatti nella scheda «Anteprima footprint» (o '
+    'footprint_pads': ('Il footprint non ha pad: controlla i contatti nella scheda «Footprint» (o '
                        'ripeti l’analisi nella scheda «Progetto»), poi rigenera con «Applica ai file».'),
     'footprint_descr': ('Compila «Descrizione» in «Metadati del componente» e premi «Applica ai file»: la '
                         'stessa riga va nel campo descr del footprint.'),
@@ -588,11 +594,51 @@ def _pin_hidden(pin) -> bool:
 
 
 def _is_pin_stack(pins: list) -> bool:
-    """True when pins at one position are a legal stack (KLC S4.3): the same
-    name, at most one of them visible."""
-    names = {name for name, _hidden in pins}
-    visible = sum(1 for _name, hidden in pins if not hidden)
-    return len(names) == 1 and visible <= 1
+    """True when pins at one position are a legal stack (KLC S4.3).
+
+    `pins` holds (name, electrical type, hidden, angle, length) per pin.
+    The rule is the generator's own (`symbol.pin_stack_problem`), so the
+    editor and this check cannot disagree: the same name, at most one pin
+    visible, the hidden pins of the visible pin's type (or `passive` under
+    a supply or output pin), no not-connected pin, one angle and length.
+    Before 2026-11-18 only the name and the visible count were compared,
+    so a stack of different electrical types passed. A file with no visible
+    pin in the stack is still tolerated here (the generator never writes one).
+    """
+    return pin_stack_problem(pins, require_visible=False) is None
+
+
+def _field_findings(symbol, name: str) -> list[Finding]:
+    """The findings on the properties (fields) of one library symbol.
+
+    A property name written more than once, compared without regard to
+    case, is an error (`field_duplicate`): kicad-cli 10 silently renames a
+    second «MPN» to «MPN_1» and drops a «value» beside the mandatory Value
+    (measured 2026-11-19, see `symbol.field_name_problem`). A user field
+    (not one of `symbol.RESERVED_FIELD_NAMES`, not `ki_…`) with an empty
+    value is a warning (`field_empty`): it reaches the schematic and the BOM
+    as a blank column. The standard properties are left to the metadata
+    checks, which already judge an empty datasheet or description.
+    """
+    findings = []
+    counts: dict[str, list] = {}
+    for item in symbol[2:] if len(symbol) > 2 else []:
+        if not (isinstance(item, list) and len(item) > 2 and item[0] == 'property'):
+            continue
+        field, value = str(item[1]), str(item[2])
+        counts.setdefault(field.casefold(), []).append(field)
+        folded = field.casefold()
+        standard = folded in {reserved.casefold() for reserved in RESERVED_FIELD_NAMES} or folded.startswith(
+            RESERVED_FIELD_PREFIX)
+        if not standard and not value.strip():
+            findings.append(_warning('field_empty', tx(
+                'Simbolo «{name}»: il campo «{field}» è vuoto.', name=name, field=field)))
+    for spellings in counts.values():
+        if len(spellings) > 1:
+            findings.append(_error('field_duplicate', tx(
+                'Simbolo «{name}»: il campo «{field}» compare {count} volte.',
+                name=name, field=spellings[0], count=len(spellings))))
+    return findings
 
 
 def _forms(tree, name: str):
@@ -708,7 +754,8 @@ def _check_symbol_text(text: str) -> list[Finding]:
         (error), duplicate pin number or two pins at one position (error),
         pin length other than 2.54 mm, pin texts other than 1.27 mm, body
         outline other than 0.254 mm/background fill, missing pin name
-        offset (warnings).
+        offset (warnings); a property name repeated (error) or a user field
+        left empty (warning), see `_field_findings`.
     @note The body is the largest rectangle of the symbol: that is what the
         KLC calls the outline, whatever the symbol is called.
     """
@@ -742,9 +789,11 @@ def _check_symbol_text(text: str) -> list[Finding]:
             findings.append(_warning('pin_names_offset', tx(
                 'Simbolo «{name}»: offset dei nomi dei pin {offset} mm invece di 0,508 mm.',
                 name=name, offset=offset_value)))
+        findings.extend(_field_findings(symbol, name))
         numbers: dict[str, int] = {}
         # Positions are compared within one unit only (KLC S4: units are
-        # separate drawings); `positions[unit][(x, y)]` lists (name, hidden).
+        # separate drawings); `positions[unit][(x, y)]` lists what
+        # `_is_pin_stack` compares for each pin there.
         positions: dict[str, dict[tuple[float, float], list]] = {}
         for unit, pin in _unit_pins(symbol):
             at = _child(pin, 'at')
@@ -789,7 +838,11 @@ def _check_symbol_text(text: str) -> list[Finding]:
                     'Simbolo «{name}»: il nome del pin {pin} contiene spazi; KiCad li sostituisce con «_».',
                     name=name, pin=pin_number)))
             key = (round(x, 4), round(y, 4))
-            positions.setdefault(unit, {}).setdefault(key, []).append((pin_name, _pin_hidden(pin)))
+            # What the stack rule compares: name, electrical type (the token
+            # after `pin`), hidden flag, angle and length.
+            angle = _number(at[3]) if len(at) > 3 else None
+            positions.setdefault(unit, {}).setdefault(key, []).append(
+                (pin_name, str(pin[1]) if len(pin) > 1 else '', _pin_hidden(pin), angle, length_value))
         for pin_number, count in numbers.items():
             if count > 1:
                 findings.append(_error('pin_duplicate', tx(

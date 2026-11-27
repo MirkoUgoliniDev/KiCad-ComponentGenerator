@@ -70,7 +70,7 @@ Beispiel, Schritt für Schritt.</p>
     <li><a href="#analisi">Die Analyse starten und die Kosten prüfen</a></li>
     <li><a href="#revisione">Die im Foto gefundenen Körper prüfen</a></li>
     <li><a href="#generazione">Erzeugung: Footprint und STEP-Modell</a></li>
-    <li><a href="#simbolo">Die Registerkarte „Schaltplansymbol“</a></li>
+    <li><a href="#simbolo">Die Registerkarte „Symbol“</a></li>
     <li><a href="#modello3d">Die Registerkarte „STEP-Modell“</a></li>
     <li><a href="#step">Das STEP-Modell eines Bauteils wählen</a></li>
     <li><a href="#pin">Stiftleisten unter der Platine</a></li>
@@ -389,7 +389,7 @@ nicht rückgängig.</p>
 <p>Nach erfolgreicher Erzeugung bleibt das Fenster mit allen abgehakten Schritten und dem
 Status „Abgeschlossen“ geöffnet: Es wird mit <span class="ui">Schließen</span> geschlossen. Bei einem Fehler
 oder Abbruch schließt es sich von selbst, und der Fehler wird angezeigt.</p>
-<p>Die Registerkarte <span class="ui">Footprint-Vorschau</span> zeigt die 2D-Zeichnung
+<p>Die Registerkarte <span class="ui">Footprint</span> zeigt die 2D-Zeichnung
 maßstäblich mit den Maßen, den Pin-Nummern und dem <span class="ui">Raster</span> (Abstand
 1 mm oder 0.1 in, mit einem gepunkteten Unterraster für Zeichnungen); das Tabellensymbol
 öffnet die Pinbelegung. Die Vorschau ist ein <strong>Entwurf</strong>, wie das Symbol:
@@ -431,8 +431,8 @@ und erzeugt das STEP-Modell nicht neu. Die Einstellungen sind mit denen des Schr
 des 3D-Moduls, aus dem Foto gewonnen, bleibt unverändert. Ein castellated Kontakt,
 der nur ein Halbloch besitzt, wird nicht in eine Durchgangsbohrung umgewandelt.</p>
 
-<h2 id="simbolo">9. Die Registerkarte „Schaltplansymbol“</h2>
-<p>Zwischen „Footprint-Vorschau“ und „STEP-Modell“ finden Sie das Symbol für den
+<h2 id="simbolo">9. Die Registerkarte „Symbol“</h2>
+<p>Zwischen „Projekt“ und „Footprint“ finden Sie das Symbol für den
 Schaltplan. Die Nummern sind die der elektrischen Pads des Footprints und lassen sich
 in dieser Tabelle nicht ändern. Sie können die Funktion korrigieren, den elektrischen Typ wählen und
 die Pins im Editor frei verschieben.</p>
@@ -496,9 +496,9 @@ oder im Footprint fehlende Nummern verhindern den Export.</p>
 bereits mit dem Footprint <code>KiCadGen:nome_componente</code> verknüpft: Ein Export
 ist nicht nötig. <strong>KiCad-Symbol exportieren</strong> speichert trotzdem eine Kopie
 des Symbols in einer <code>.kicad_sym</code>-Datei Ihrer Wahl, um sie anderswo zu verwenden.</p>
-<p>Tastenkürzel: Strg+3 öffnet das Symbol, Strg+4 das STEP-Modell, Strg+5 KiCad.</p>
+<p>Tastenkürzel: Strg+1 öffnet das Projekt, Strg+2 das Symbol, Strg+3 den Footprint, Strg+4 das STEP-Modell, Strg+5 KiCad, Strg+6 die Exporte.</p>
 <h3>Von der KI vorgeschlagene elektrische Typen</h3>
-<p>In der Registerkarte <span class="ui">Schaltplansymbol</span> verwendet <span class="ui">Pin-Typen mit KI vorschlagen</span>
+<p>In der Registerkarte <span class="ui">Symbol</span> verwendet <span class="ui">Pin-Typen mit KI vorschlagen</span>
 die als Pinbelegung oder Datenblatt deklarierten Dokumente und das konfigurierte KI-Modell. Vor dem Aufruf
 werden Modell und Dokumente angezeigt; die Analyse kann Kosten verursachen. Die Vorschläge enthalten Quelle
 und Begründung: Prüfen Sie sie und wählen Sie diejenigen aus, die Sie verwenden möchten. Unsichere Fälle bleiben zu prüfen;
@@ -651,7 +651,7 @@ installieren, das STEP-Modell neu erzeugen und den Befehl wiederholen.</p>
 sammelt: Die übrigen Symbole bleiben unverändert, und ein Symbol mit demselben Namen
 wird nach einer Bestätigung ersetzt. Hat das Bauteil noch keine Symboldatei, bringt
 die Installation nur Footprint und STEP-Modell, und der Bericht nennt die Abhilfe
-(<span class="ui">Übernehmen</span> in der Registerkarte „Schaltplansymbol“).</p>
+(<span class="ui">Übernehmen</span> in der Registerkarte „Symbol“).</p>
 <p>Bevor ein bereits installiertes Bauteil überschrieben oder eine bereits an anderer Stelle registrierte
 Bibliothek <code>KiCadGen</code> verschoben wird, fragt das Programm nach einer Bestätigung. Bevor
 es eine Tabelle ändert, legt es eine Kopie <code>.kicadgen-backup</code> an, und wenn ein
@@ -793,6 +793,25 @@ ohne 3D-Ansicht); die Installation bleibt deaktiviert, bis ein Footprint vorhand
 Die ursprünglichen 3D-Verweise und -Transformationen werden getrennt von der
 normalisierten temporären Kopie geprüft. Nicht aufgelöste relative Pfade oder KiCad-Variablen
 müssen im Zielprojekt geprüft werden.</p>
+
+<p><span class="ui">Prüfbericht…</span> in Schritt 1 speichert den Bericht des Bauteils in drei
+Dateien (<code>&lt;Name&gt;-verifica.json</code>, <code>.html</code> und <code>.pdf</code>) im
+Ordner Ihrer Wahl: Prüfungen, Pads, Körper, Dokumente, KI-Modelle und Bilder von Symbol und
+Footprint. Er ist nach einer vollständigen Prüfung der aktuellen Dateien verfügbar; gibt es die
+Dateien schon, werden Sie einmal gefragt, bevor sie überschrieben werden. Während der Bericht
+vorbereitet wird, deckt ein Fenster das Programm ab und zeigt seine Phasen: Dateien und
+KiCad-Version lesen, Bilder erstellen, zusammenstellen, schreiben.
+<span class="ui">Abbrechen</span> hält ihn sofort an, ohne Rückfrage: Hat das Schreiben der
+Dateien noch nicht begonnen, wird nichts geschrieben. Am Ende öffnet
+<span class="ui">Bericht öffnen</span> das HTML im Browser und
+<span class="ui">Ordner öffnen</span> den Ordner der Dateien; <span class="ui">Schließen</span>
+oder <kbd>Esc</kbd> schließen das Fenster. Lässt sich das PDF nicht erstellen (zum Beispiel weil
+es in einem anderen Programm geöffnet ist) oder ist KiCad nicht installiert und die Bilder
+fehlen, wird der Bericht trotzdem gespeichert, und das Fenster sagt es gelb bei der
+betreffenden Phase.</p>
+<p>Hinterlässt eine Erzeugung Pads mit geschätzten Werten, meldet ihr Abschlussfenster das gelb
+und bietet <span class="ui">Bauteilprüfung öffnen</span> an: Es schließt das Fenster und führt
+hierher, zu Schritt 1, wo die geschätzten Pads aufgeführt sind.</p>
 
 <h2 id="log">14. Wo die Protokolle liegen</h2>
 <table>

@@ -47,7 +47,10 @@ def _saved_review_bundle(tmp_path):
 
 
 def test_the_configuration_menu_opens_the_ai_account_window(window, monkeypatch):  # noqa: F811
-    config_menu = window.menuBar().actions()[1].menu()
+    # CONTRACT CHANGED 2026-11-19 (item 20): «Modifica» now sits at index 1
+    # of the menu bar; the configuration menu is found by its own name.
+    config_menu = window.menu_config
+    assert config_menu in [action.menu() for action in window.menuBar().actions()]
     assert window.action_ai_account in config_menu.actions()
     refreshed = []
     monkeypatch.setattr(window.ai_account, "refresh_balance", lambda: refreshed.append(True))

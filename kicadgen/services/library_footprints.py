@@ -37,6 +37,42 @@ come from the drawing.
     all (check_layout). It CAN contradict a correct reading when the part
     number names a footprint of another part sharing the same segments; the
     boundary and specificity rules exist to make that rare, not impossible.
+
+@note DECLARED HEURISTIC, family names, for SUGGESTIONS only
+    (`find_family_footprints`): a footprint that covers a whole family says
+    so in its name with the word «Series» (KiCad 10: ``..._SRD_Series_...``,
+    ``..._HF3Series_...``, ``..._1400series``), and its stem is often too
+    short or has no digit («SRD», «IM»), so it is no series code above. The
+    stem before «Series» (the previous token, or the same token's prefix)
+    must hold a letter (a catalogue number such as «100_series» or
+    «1400series» opens part numbers of any maker) and matches a part number
+    only as its LEADING part, from the first character to a separator or to
+    a letter followed by a digit: a maker's family name opens its part
+    numbers, with or without a separator («SRD-05VDC-SL-C», «IM06GR»).
+    Measured on KiCad 10 (2026-11-20): 36 footprint names say «series»;
+    the stems read are «srd» (3 footprints), «hf3» (2) and «im» (3); the
+    digit-only stems «100», «030», «395», «1400» (17 footprints) are
+    refused, and «Series194-…» (the word first) is not read. Over the 8953
+    footprint-name tokens with a digit taken as part numbers, 5 get a
+    family suggestion, all wrong ones and all from the two-letter stem «im»
+    («IM-1», «IM-10-28»: inductors of another maker); before the letter
+    rule, 7 (2 more: digit-only tokens on digit-only stems). The letter to
+    digit boundary added no suggestion on that corpus. A short stem stays the weak
+    point of this rule. MEASURED ON THREE STEMS ONLY: «srd», «hf3» and «im»
+    are every stem KiCad 10 yields, so the rule is checked on a sample of
+    three families, not shown general. KNOWN FALSE SUGGESTIONS: every part
+    number opening with «IM» and a digit («IM1234», «IM-10-28», an inductor
+    of another maker) gets the AXICOM IM relays; a third-party library with
+    other stems may add more. «<word>Series<number>» (KiCad 10: CTS
+    «Series194-…», 11 footprints) names a digit-only family, which the
+    letter rule refuses for the same reason as «100_series»; it is not read
+    and no general rule for it is claimed. It is weaker evidence than a series code, so it never
+    feeds the geometry witness (`find_footprints`, check_layout): a family
+    footprint of another variant would contradict a correct reading. It only
+    lists candidates the user DECLARES or not («Scegli…»). Limits: a family
+    name the maker does not put first, or a footprint that does not write
+    «Series», is not found; a part number of another maker opening with the
+    same segment gets the family as a (wrong) suggestion.
 """
 from __future__ import annotations
 
@@ -214,6 +250,104 @@ def find_footprints(part_number: str, root: Optional[Path] = None) -> list:
     longest = max(best for best, _path in found)
     chosen = sorted((path for best, path in found if best == longest), key=str)
     return [] if len(chosen) > MAX_CANDIDATES else chosen
+
+
+#: The word a footprint name uses to say it covers a family («SRD_Series»,
+#: «HF3Series», «1400series»), case-insensitive.
+_SERIES_WORD = "series"
+#: Shortest family stem, literal letters and digits: one character is no
+#: family name (a stem «A» before «Series» would open thousands of part
+#: numbers). Two is the shortest stem KiCad 10 writes («IMSeries»).
+MIN_FAMILY_CHARS = 2
+
+
+def _family_stems(name: str) -> list:
+    """The squashed family stems a footprint file name declares with the word «Series».
+
+    A token equal to «Series» names the token before it; a token ending in
+    «Series» names its own prefix. Size and arrangement tokens are no stem.
+    """
+    tokens = name.split("_")
+    stems = []
+    for index, token in enumerate(tokens):
+        lower = token.lower()
+        if lower == _SERIES_WORD:
+            raw = tokens[index - 1] if index else ""
+        elif lower.endswith(_SERIES_WORD):
+            raw = token[:-len(_SERIES_WORD)]
+        else:
+            continue
+        if not raw or _SIZE_TOKEN.match(raw) or _ARRANGEMENT_TOKEN.match(raw):
+            continue
+        stem, _bounds = _segments(raw)
+        # A family name has a letter: a number before «series» («100_series»,
+        # «395Series», «1400series») is a catalogue number, and the same
+        # digits open part numbers of every other maker («100-…», «1400…»).
+        if len(stem) >= MIN_FAMILY_CHARS and re.search(r"[a-z]", stem):
+            stems.append(stem)
+    return stems
+
+
+def _family_ends(squashed: str, bounds: set) -> set:
+    """Where a family stem may end in a part number: a separator, or a letter followed by a digit.
+
+    A maker writes its family name and the variant digits with or without a
+    separator («SRD-05VDC», «IM06GR»); a stem ending inside a run of letters
+    («IM» in «IMP809») or of digits («HF3» in «HF351») is no family name.
+    """
+    ends = set(bounds)
+    ends.update(index for index in range(1, len(squashed))
+                if squashed[index - 1].isalpha() and squashed[index].isdigit())
+    return ends
+
+
+def find_family_footprints(part_number: str, root: Optional[Path] = None) -> list:
+    """@brief Library footprints whose name declares a family («<stem>_Series») that opens `part_number`.
+
+    @param part_number The part number typed by the user; blank finds nothing.
+    @param root Footprint folder to search; None means footprints_root().
+    @return Paths of ``*.kicad_mod`` files, sorted by path, whose family stem
+        is the part number's LEADING part -- it starts at the first
+        character and ends at a separator or where a letter meets a digit
+        (`_family_ends`: «SRD» opens «SRD-05VDC-SL-C» and «SRD05VDC», «IM»
+        opens «IM06GR»; «SRD» does not open «SRDX-1» nor «XSRD-1») --
+        keeping only the longest such stem; empty when nothing matches or
+        more than MAX_CANDIDATES share it.
+    @note CONTRACT CHANGED 2026-11-20 (generality audit G3): a stem must
+        hold a letter (digit-only stems «100», «030», «395», «1400» gave false
+        suggestions) and may end at a letter-to-digit boundary (before, only
+        at a separator: «IM06GR» found nothing).
+    @note For SUGGESTIONS of a reference footprint only, never for the
+        geometry witness (see the module note «family names»); a caller
+        offers these when `find_footprints` finds no series code.
+    """
+    squashed, bounds = _segments(part_number)
+    root = footprints_root() if root is None else Path(root)
+    if len(squashed) < MIN_FAMILY_CHARS or root is None or not root.is_dir():
+        return []
+    ends = _family_ends(squashed, bounds)
+    found = []
+    for path in root.glob("*.pretty/*.kicad_mod"):
+        best = max((len(stem) for stem in _family_stems(path.stem)
+                    if squashed.startswith(stem) and len(stem) in ends), default=0)
+        if best:
+            found.append((best, path))
+    if not found:
+        return []
+    longest = max(best for best, _path in found)
+    chosen = sorted((path for best, path in found if best == longest), key=str)
+    return [] if len(chosen) > MAX_CANDIDATES else chosen
+
+
+def suggestion_footprints(part_number: str, root: Optional[Path] = None) -> list:
+    """@brief Footprints to SUGGEST as a declared reference: series codes first, family names as fallback.
+
+    @param part_number The part number typed by the user.
+    @param root Footprint folder; None for the installed KiCad's.
+    @return `find_footprints` when it finds any; otherwise
+        `find_family_footprints`. Never used as a geometry witness.
+    """
+    return find_footprints(part_number, root) or find_family_footprints(part_number, root)
 
 
 def read_footprint(path: Path) -> Optional[LibraryFootprint]:

@@ -35,6 +35,7 @@ from kicadgen.cad3d import kicad_models as km
 from kicadgen.cad3d import model_size_cache, process_log, step_generator
 from kicadgen.cad3d.body_params import Body3DParams
 from kicadgen.cad3d.step_generator import Cad3DError
+from tests.fake_step import FREECAD_STEP
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -413,7 +414,10 @@ def _fake_build(monkeypatch, behaviour):
 
 
 def _write_step(payload):
-    Path(payload["step_path"]).write_text(COMPLETE_STEP, encoding="utf-8")
+    # Shaped like a FreeCAD export (tests/fake_step.py): the run names the
+    # model after its component, so the warnings asserted below are only the
+    # ones each test is about.
+    Path(payload["step_path"]).write_text(FREECAD_STEP, encoding="utf-8")
     return f"KICADGEN_STEP_OK:{payload['step_path']}\n"
 
 

@@ -49,6 +49,7 @@ from PyQt6.QtWidgets import (QGraphicsEllipseItem, QGraphicsItem, QGraphicsLineI
 from ..core.package_geometry import _rotate_kicad, pad_outline
 from . import canvas_menus
 from .canvas_clicktools import ToolSpec
+from .canvas_probe import is_probe_item
 from .theme import BASE
 
 # ── Constants ──────────────────────────────────────────────────────────────
@@ -1051,18 +1052,31 @@ def add_dimension_line(scene, p1, p2, text: str, style: DimensionStyle, *, norma
 
 
 def bounds_without_measures(scene):
-    """@brief The bounding rectangle of a scene's items, measures left out.
+    """@brief The bounding rectangle a camera frames: a scene's items, measures and cross-probe marks left out.
 
     @param scene The QGraphicsScene.
     @return The union of the scene bounding rectangles of every item that
-        does not carry `MEASURE_ITEM_ROLE` (as `itemsBoundingRect`, which
-        unites the same rectangles); a null QRectF for an empty scene.
+        carries neither `MEASURE_ITEM_ROLE` nor the cross-probe role
+        `canvas_probe.PROBE_ITEM_ROLE` (as `itemsBoundingRect`, which
+        unites the same rectangles); a null QRectF when no such item is
+        there (an empty scene, or one holding only overlay items).
+    @note THE framing rule of both canvases (review R2 of 2026-11-19, L6):
+        the symbol editor's scene rectangle and the footprint preview's
+        camera framing (`MainWindow._preview_framing_rect`) both start from
+        it and add only their own margin. A null result means «nothing to
+        frame»: a caller must not fall back to `itemsBoundingRect`, which
+        would frame the very overlay this rule leaves out.
     @note Measures are an overlay and never frame a camera: their labels
         ignore transformations, so their scene rectangles are screen pixels.
+    @note The cross-probe highlights (item 17) are a view state, never
+        framed either (review of W5b, probe 8): a ring around an outer pin
+        of the symbol reaches 1.27 mm past the pin end, and the scene rect a
+        no-op drag recomputes with the rings on screen grew by it.
     """
+    # Only the base `data` of each item is read: safe on a wrapper of any type.
     rect = QRectF()
     for item in scene.items():
-        if not item.data(MEASURE_ITEM_ROLE):
+        if not item.data(MEASURE_ITEM_ROLE) and not is_probe_item(item):
             rect = rect.united(item.sceneBoundingRect())
     return rect
 

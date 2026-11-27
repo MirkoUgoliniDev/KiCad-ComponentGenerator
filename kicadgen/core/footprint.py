@@ -266,6 +266,566 @@ def mirrored_justify(layer: str, justify: Optional[Tuple[str, ...]] = None) -> O
     return tuple(justify or ()) + ("mirror",)
 
 
+# ── Local overrides: solder mask, solder paste, clearance, zone connection ──
+
+#: Zone connection names of `LocalOverrides.zone_connect` and the integer
+#: KiCad writes for each in `(zone_connect N)`: KiCad's ZONE_CONNECTION enum
+#: (NONE 0, THERMAL 1, FULL 2, THT_THERMAL 3; INHERITED is -1 and is never
+#: written -- the token is simply absent). Checked with kicad-cli 10.0
+#: `fp upgrade --force` (2026-11-18): 0, 1, 2 and 3 are read and written
+#: back unchanged, at pad and at footprint level, and `(zone_connect -1)` is
+#: dropped. KiCad's own libraries hold 0, 1 and 2. In KiCad's dialogs:
+#: «None», «Thermal reliefs», «Solid», «Thermal reliefs for PTH» (thermal
+#: reliefs on through-hole pads, solid on the others).
+ZONE_CONNECT_TOKENS = {"none": 0, "thermal_relief": 1, "solid": 2, "tht_thermal_relief": 3}
+
+#: Field names of `LocalOverrides` in the order KiCad writes their tokens,
+#: with the token of each. The order was read from a footprint that
+#: kicad-cli 10.0 re-saved (`fp upgrade --force`, 2026-11-18) after being
+#: given the tokens in the reverse order, for the pad and for the footprint.
+LOCAL_OVERRIDE_TOKENS = (
+    ("solder_mask_margin_mm", "solder_mask_margin"),
+    ("solder_paste_margin_mm", "solder_paste_margin"),
+    ("solder_paste_margin_ratio", "solder_paste_margin_ratio"),
+    ("clearance_mm", "clearance"),
+    ("zone_connect", "zone_connect"),
+    ("thermal_bridge_width_mm", "thermal_bridge_width"),
+    ("thermal_gap_mm", "thermal_gap"),
+)
+
+#: The fields a FOOTPRINT may not set: KiCad has the thermal spoke width
+#: and gap on pads (and zones) only. kicad-cli 10.0 refuses a footprint-level
+#: `(thermal_bridge_width ...)` and silently drops a footprint-level
+#: `(thermal_gap ...)` (2026-11-18).
+PAD_ONLY_OVERRIDES = ("thermal_bridge_width_mm", "thermal_gap_mm")
+
+#: Levels a `LocalOverrides` may belong to.
+OVERRIDE_LEVELS = ("pad", "footprint")
+
+#: The fields that are LENGTHS in mm (the ratio is a pure number and the
+#: zone connection a name).
+OVERRIDE_LENGTHS = ("solder_mask_margin_mm", "solder_paste_margin_mm", "clearance_mm",
+                    "thermal_bridge_width_mm", "thermal_gap_mm")
+
+#: Largest magnitude, mm, a length override may have: beyond it KiCad does
+#: not refuse the file, it silently saturates the value. Measured with
+#: kicad-cli 10.0 `fp upgrade --force` (2026-11-19): `(solder_mask_margin
+#: 2147.4)` is kept, while 2147.48364, 2147.483647, 3000 and 1e12 are all
+#: re-saved as 2147.483637 (and -3000 as -2147.483637), for the clearance
+#: and the thermal gap too. That is 10 nm INSIDE the coordinate limit
+#: `KICAD_COORD_LIMIT_MM` of `require_kicad_reach` (declared further down),
+#: so the measured bound is written out here instead of borrowing the
+#: wider one.
+KICAD_OVERRIDE_LIMIT_MM = 2147.483637
+
+#: Token old files use for the FOOTPRINT-level paste ratio, with the name
+#: KiCad saves today. Measured with kicad-cli 10.0 `fp upgrade --force`
+#: (2026-11-19): a footprint-level `(solder_paste_ratio -0.15)` is re-saved
+#: as `(solder_paste_margin_ratio -0.15)`; the same legacy token inside a
+#: PAD makes KiCad refuse the whole file, so it has no pad-level meaning.
+LEGACY_OVERRIDE_TOKENS = {"solder_paste_ratio": "solder_paste_margin_ratio"}
+
+
+def _finite_number(value) -> bool:
+    """Whether `value` is an int or a float (never a bool) that a float can hold and is finite.
+
+    An integer too large for a float (a JSON 10**400) is NOT finite here:
+    `math.isfinite` would raise OverflowError on it, where every other
+    numeric field of the model answers with ValueError.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
+@dataclass(frozen=True)
+class LocalOverrides:
+    """@brief KiCad's local overrides of one pad or of a whole footprint.
+
+    Every field defaults to None, which means «not set: inherit» (the pad
+    inherits from its footprint, the footprint from the board). Zero is a
+    real value, never a stand-in for unset: `(solder_paste_margin 0)` on a
+    pad cancels its footprint's margin. All values are the USER's
+    declaration: no reading or estimate of the program fills them, so they
+    carry no provenance entry (`PinSpec.sources`).
+
+    @param solder_mask_margin_mm Expansion of the solder mask opening beyond
+        the pad's copper, mm PER SIDE; negative shrinks the opening.
+    @param solder_paste_margin_mm Expansion of the paste aperture beyond the
+        copper, mm per side; negative (the usual case) shrinks it.
+    @param solder_paste_margin_ratio Relative paste expansion as the FILE
+        stores it: a fraction of the pad size on each axis, per side (-0.2
+        is what KiCad's dialogs show as «-20 %»). It ADDS to the absolute
+        margin, see `solder_paste_margins`.
+    @param clearance_mm Local copper clearance, mm, >= 0.
+    @param zone_connect How copper zones connect to the pad: a key of
+        `ZONE_CONNECT_TOKENS`.
+    @param thermal_bridge_width_mm Width of the thermal relief spokes, mm,
+        > 0. Pads only (`PAD_ONLY_OVERRIDES`).
+    @param thermal_gap_mm Gap between the pad and the zone in a thermal
+        relief, mm, > 0. Pads only.
+    @note The thermal values are accepted and written whatever
+        `zone_connect` is, as KiCad does (a pad written with
+        `(zone_connect 2) (thermal_bridge_width 0.3)` is re-saved with both,
+        kicad-cli 10.0, 2026-11-18): the connection may be inherited as a
+        thermal relief from the footprint or from the zone, which the
+        footprint cannot know. With an explicit «none» or «solid» they are
+        simply unused by KiCad.
+    """
+
+    solder_mask_margin_mm: Optional[float] = None
+    solder_paste_margin_mm: Optional[float] = None
+    solder_paste_margin_ratio: Optional[float] = None
+    clearance_mm: Optional[float] = None
+    zone_connect: Optional[str] = None
+    thermal_bridge_width_mm: Optional[float] = None
+    thermal_gap_mm: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        """@brief Store every number as a float, a negative zero as zero.
+
+        @note One value has ONE stored form: 0, 0.0 and -0.0 are equal, are
+            written as the same token, and also give the same
+            `dataclasses.asdict` (so the same JSON and the same recovery
+            fingerprint). A value out of contract (a bool, a text, an
+            integer no float can hold) is left as given for `validate`,
+            which refuses it: construction never raises.
+        """
+        for name in OVERRIDE_LENGTHS + ("solder_paste_margin_ratio",):
+            value = getattr(self, name)
+            if value is not None and _finite_number(value):
+                # `+ 0.0` turns -0.0 into 0.0.
+                object.__setattr__(self, name, float(value) + 0.0)
+
+    def is_empty(self) -> bool:
+        """@brief Whether no override is set.
+
+        @return True when every field is None: the object then writes
+            nothing and means the same as no object at all.
+        """
+        return all(getattr(self, name) is None for name, _token in LOCAL_OVERRIDE_TOKENS)
+
+    def validate(self, level: str = "pad", owner: str = "") -> None:
+        """@brief Refuse values KiCad could not hold or that mean nothing.
+
+        @param level "pad" or "footprint": a footprint may not set the
+            fields of `PAD_ONLY_OVERRIDES`.
+        @param owner Text naming what the overrides belong to in the error
+            (a pad number); "" for the footprint.
+        @throws ValueError When `level` is unknown, a numeric field is not a
+            finite int/float (a bool or a numeric string is refused, never
+            converted; an integer too large for a float too), a length is
+            beyond `KICAD_OVERRIDE_LIMIT_MM` in magnitude once rounded to
+            the file's resolution, the clearance is
+            negative, a thermal value is not > 0 ONCE ROUNDED to the file's
+            resolution, the zone connection is not a key of
+            `ZONE_CONNECT_TOKENS`, or a footprint sets a pad-only field.
+        @note The lengths are bounded by what KiCad can hold, not by what
+            is sensible: beyond the bound KiCad saturates the value in
+            silence (`KICAD_OVERRIDE_LIMIT_MM`). A thermal value is judged
+            as the file will hold it (`core.sexpr.format_number`, the
+            writer's own formatter): 4e-7 mm is written «0», which KiCad
+            reads as zero. No bound is put on the ratio, nor a sensible
+            one on the margins: a paste ratio of -0.5 or below removes all
+            the paste and is a legitimate explicit choice (a pad soldered
+            by hand, a test point);
+            `services.footprint_checks.check_paste_opening` reports it so it
+            is never silent.
+        """
+        if level not in OVERRIDE_LEVELS:
+            raise ValueError(f"unknown override level {level!r}")
+        where = None
+        for name, token in LOCAL_OVERRIDE_TOKENS:
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if where is None:
+                # Composed only once a value is set: the effective margins
+                # validate every pad on every check, mostly with nothing set.
+                where = (tx("pad {number}", number=owner or "«»") if level == "pad" else tx("footprint"))
+            if level == "footprint" and name in PAD_ONLY_OVERRIDES:
+                raise ValueError(tx("{where}: {token} si imposta solo sui pad, non sul footprint.",
+                                    where=where, token=token))
+            if name == "zone_connect":
+                if not isinstance(value, str) or value not in ZONE_CONNECT_TOKENS:
+                    raise ValueError(tx("{where}: connessione alle zone non valida: {value!r} "
+                                        "(ammesse: {allowed}).", where=where, value=value,
+                                        allowed=", ".join(ZONE_CONNECT_TOKENS)))
+                continue
+            if not _finite_number(value):
+                raise ValueError(tx("{where}: {token} deve essere un numero finito.",
+                                    where=where, token=token))
+            # Bounded as the FILE holds it too: a value that rounds to the
+            # limit at the file's 6 decimals is the limit KiCad keeps.
+            if name in OVERRIDE_LENGTHS and abs(float(format_number(float(value)))) > KICAD_OVERRIDE_LIMIT_MM:
+                raise ValueError(tx("{where}: {token} supera i ±{limit:.0f} mm che KiCad sa rappresentare.",
+                                    where=where, token=token, limit=KICAD_OVERRIDE_LIMIT_MM))
+            if name == "clearance_mm" and value < 0:
+                raise ValueError(tx("{where}: {token} deve essere >= 0.", where=where, token=token))
+            # Judged as the FILE holds it: a positive value below the
+            # resolution is written «0», the value KiCad would then read.
+            if name in PAD_ONLY_OVERRIDES and (value <= 0 or format_number(float(value)) == "0"):
+                raise ValueError(tx("{where}: {token} deve essere > 0.", where=where, token=token))
+
+    def to_dict(self) -> dict:
+        """@brief The overrides that are set, as a JSON-compatible mapping.
+
+        @return {field name: value} for the fields that are not None, in
+            KiCad's order; {} when nothing is set. The inverse is
+            `from_mapping`.
+        """
+        return {name: getattr(self, name) for name, _token in LOCAL_OVERRIDE_TOKENS
+                if getattr(self, name) is not None}
+
+    @classmethod
+    def from_mapping(cls, data) -> Optional["LocalOverrides"]:
+        """@brief Build the overrides from a saved mapping; None when nothing is set.
+
+        @param data None, a `LocalOverrides` (returned as it is, or None
+            when empty), or a mapping of field names to values as `to_dict`
+            or `dataclasses.asdict` write it (null values mean «not set»).
+        @return The overrides, or None when `data` is None, empty or holds
+            only nulls: «no override» has ONE representation, so two states
+            that write the same file compare equal.
+        @throws ValueError When `data` is not a mapping or names a field
+            that does not exist (a typo would otherwise be dropped in
+            silence). Values are NOT checked here: `validate` does, with
+            the level it belongs to.
+        """
+        if data is None:
+            return None
+        if isinstance(data, cls):
+            return None if data.is_empty() else data
+        if not isinstance(data, dict):
+            raise ValueError(tx("Override locali non validi: {value!r}.", value=data))
+        known = {name for name, _token in LOCAL_OVERRIDE_TOKENS}
+        unknown = sorted(str(key) for key in data if key not in known)
+        if unknown:
+            raise ValueError(tx("Override locali sconosciuti: {names}.", names=", ".join(unknown)))
+        result = cls(**{name: data[name] for name in known if data.get(name) is not None})
+        return None if result.is_empty() else result
+
+    def nodes(self) -> list:
+        """@brief The S-expression nodes of the overrides that are set, in KiCad's order.
+
+        @return One node per set field (`LOCAL_OVERRIDE_TOKENS`); [] when
+            nothing is set. `zone_connect` is written as its integer.
+        @throws KeyError When `zone_connect` is not a known name (call
+            `validate` first; the writers do).
+        """
+        result = []
+        for name, token in LOCAL_OVERRIDE_TOKENS:
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if name == "zone_connect":
+                value = ZONE_CONNECT_TOKENS[value]
+            result.append(sx(token, value))
+        return result
+
+    def signature(self) -> tuple:
+        """@brief The overrides as the FILE states them: comparable (token, text) pairs.
+
+        @return One (token, value text) pair per set field, in KiCad's
+            order; () when nothing is set. A number is the text the writer
+            puts in the file (`core.sexpr.format_number`: 0, 0.0 and -0.0
+            are all "0"), the zone connection its integer as text. Equal to
+            `overrides_signature_from_node` of the node `nodes()` writes.
+        @throws KeyError When `zone_connect` is not a known name.
+        @throws ValueError When a number is not finite.
+        """
+        result = []
+        for name, token in LOCAL_OVERRIDE_TOKENS:
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if name == "zone_connect":
+                result.append((token, str(ZONE_CONNECT_TOKENS[value])))
+            else:
+                result.append((token, format_number(float(value))))
+        return tuple(result)
+
+
+def normalised_overrides(overrides, level: str = "pad", owner: str = "") -> Optional[LocalOverrides]:
+    """@brief Validated local overrides in their one stored form.
+
+    @param overrides None, a `LocalOverrides` or its mapping form.
+    @param level "pad" or "footprint" (`LocalOverrides.validate`).
+    @param owner Pad number named by an error; "" for the footprint.
+    @return The `LocalOverrides`, or None when nothing is set.
+    @throws ValueError When the mapping or a value is out of contract.
+    """
+    result = LocalOverrides.from_mapping(overrides)
+    if result is not None:
+        result.validate(level, owner)
+    return result
+
+
+def overrides_signature(overrides) -> tuple:
+    """@brief Canonical, comparable value of the local overrides of a MODEL object.
+
+    @param overrides `Pad.overrides` or `Footprint.overrides` (also
+        `PinSpec.overrides`, `PackageGeometry.overrides`): None, a
+        `LocalOverrides` or its mapping form.
+    @return `LocalOverrides.signature()`: ((token, value text), ...) in
+        KiCad's order, () when nothing is set. It equals
+        `overrides_signature_from_node` of the pad or footprint node the
+        writer produces from the same object, and differs as soon as one
+        override is set, cleared or changed by at least the file's
+        resolution (1e-6).
+    @throws ValueError When the mapping names an unknown field or holds a
+        value that cannot be written (not a finite int/float -- a bool or a
+        numeric string is refused, never converted, as
+        `LocalOverrides.validate` refuses it -- or an unknown zone
+        connection).
+    @note The level is not needed: the tokens are the same at both levels.
+        Only what makes a value unwritable is judged here; the RANGES of the
+        contract (clearance >= 0, thermal values > 0, KiCad's bound) are
+        `LocalOverrides.validate`'s, which the model applies before a file
+        is built. Pure: nothing is read but the argument.
+    """
+    result = LocalOverrides.from_mapping(overrides)
+    if result is None:
+        return ()
+    # The writer formats each number with `format_number(float(value))`:
+    # `float("0.2")` would quietly accept a text the model refuses, so a
+    # signature could match a file no valid object writes.
+    for name in OVERRIDE_LENGTHS + ("solder_paste_margin_ratio",):
+        value = getattr(result, name)
+        if value is not None and not _finite_number(value):
+            raise ValueError(tx("Override locali non validi: {value!r}.", value=overrides))
+    try:
+        return result.signature()
+    except (KeyError, TypeError, OverflowError) as exc:
+        raise ValueError(tx("Override locali non validi: {value!r}.", value=overrides)) from exc
+
+
+def overrides_signature_from_node(node) -> tuple:
+    """@brief Canonical, comparable value of the local overrides a parsed `.kicad_mod` node states.
+
+    @param node The parsed S-expression of ONE `(pad ...)` or of the
+        `(footprint ...)` root, as `generators.symbol_glyphs.parse_sexpr`
+        returns it: a list whose first item is the node name and whose
+        list items are its children (numbers as float). Only the DIRECT
+        children are read, so the root gives the footprint-level overrides
+        and never those of its pads.
+    @return ((token, value text), ...) in KiCad's order
+        (`LOCAL_OVERRIDE_TOKENS`), () when the node sets none: the same
+        value `overrides_signature` gives for the object the node was
+        written from. Numbers are compared as the file's formatter writes
+        them (`core.sexpr.format_number`: `0`, `0.0` and `-0` are one
+        value); at footprint level the legacy token `solder_paste_ratio`
+        (`LEGACY_OVERRIDE_TOKENS`) is read as `solder_paste_margin_ratio`,
+        as KiCad reads it (inside a pad KiCad refuses that token, so it is
+        not an override there and is ignored like any unknown token);
+        `(zone_connect -1)`, KiCad's «inherited», is the same as no token
+        (KiCad drops it when it saves).
+    @note Never raises on a foreign file: a token without a readable
+        number is reported with the value text "?", which no value of the
+        model can equal. Pure.
+    """
+    known = {token for _name, token in LOCAL_OVERRIDE_TOKENS}
+    is_pad = isinstance(node, (list, tuple)) and bool(node) and node[0] == "pad"
+    found = {}
+    for child in node if isinstance(node, (list, tuple)) else ():
+        if not isinstance(child, (list, tuple)) or not child or not isinstance(child[0], str):
+            continue
+        token = child[0] if is_pad else LEGACY_OVERRIDE_TOKENS.get(child[0], child[0])
+        if token not in known:
+            continue
+        value = child[1] if len(child) > 1 else None
+        if not _finite_number(value):
+            found[token] = "?"
+        elif token == "zone_connect" and float(value) == -1:
+            continue
+        else:
+            found[token] = format_number(float(value))
+    return tuple((token, found[token]) for _name, token in LOCAL_OVERRIDE_TOKENS if token in found)
+
+
+def _layer_kinds(layers, suffix: str) -> frozenset:
+    """Board sides («F», «B») on which a KiCad layer list names a layer ending in `suffix` (".Mask", ".Paste", ".Cu").
+
+    «*.Mask» and the legacy «F&B.Cu» name both sides; inner copper layers
+    («In1.Cu») name neither outer side and are reported as «I».
+    """
+    sides = set()
+    for name in layers or ():
+        text = str(name)
+        if not text.endswith(suffix):
+            continue
+        prefix = text[:-len(suffix)]
+        if prefix in ("*", "F&B"):
+            sides.update("FB")
+        elif prefix in ("F", "B"):
+            sides.add(prefix)
+        else:
+            sides.add("I")
+    return frozenset(sides)
+
+
+def pad_mask_sides(pad) -> frozenset:
+    """@brief The board sides on which a pad opens the solder mask.
+
+    @param pad A `Pad` (anything with KiCad `layers`).
+    @return A subset of {"F", "B"}: empty for a pad without a mask layer
+        (a pad kept under the mask).
+    """
+    return _layer_kinds(pad.layers, ".Mask") & frozenset("FB")
+
+
+def pad_paste_sides(pad) -> frozenset:
+    """@brief The board sides on which a pad has a solder paste aperture.
+
+    @param pad A `Pad` (anything with KiCad `layers`).
+    @return A subset of {"F", "B"}: empty for a pad without a paste layer
+        (every through-hole pad, an edge connector finger).
+    """
+    return _layer_kinds(pad.layers, ".Paste") & frozenset("FB")
+
+
+def pad_takes_margins(pad) -> bool:
+    """@brief Whether KiCad applies mask and paste margins to a pad at all.
+
+    @param pad A `Pad` (anything with KiCad `layers`).
+    @return False for a pad on no copper layer (a paste or mask APERTURE
+        drawn as a pad): KiCad plots its shape as it is and ignores every
+        margin, the pad's own included. True otherwise.
+    @note Measured with kicad-cli 10.0 `fp export svg` (2026-11-18): a 2 x 1
+        mm pad on «F.Paste» «F.Mask» only is plotted 2 x 1 mm on both layers
+        with a footprint margin, and with its own
+        `(solder_paste_margin -0.1) (solder_mask_margin 0.1)` too.
+    """
+    return bool(_layer_kinds(pad.layers, ".Cu"))
+
+
+def _inherited(name: str, pad_overrides, footprint_overrides, board_default: float) -> float:
+    """One override resolved along KiCad's chain: the pad's value, else the footprint's, else the board's.
+
+    Each level may be a `LocalOverrides`, its mapping form or None, and is
+    held to its contract first (`normalised_overrides`): a value assigned
+    after construction that is not a finite number in KiCad's range raises
+    ValueError here, like everywhere else a value enters, instead of a raw
+    float() error or a NaN that every comparison would let through.
+    """
+    for kind, level in (("pad", pad_overrides), ("footprint", footprint_overrides)):
+        level = normalised_overrides(level, kind)
+        value = getattr(level, name, None) if level is not None else None
+        if value is not None:
+            return float(value)
+    if not _finite_number(board_default):
+        raise ValueError(tx("Override locali non validi: {value!r}.", value=board_default))
+    return float(board_default)
+
+
+def solder_mask_margin(pad, footprint_overrides: Optional[LocalOverrides] = None,
+                       board_margin_mm: float = 0.0) -> float:
+    """@brief The solder mask expansion KiCad applies to a pad, mm per side.
+
+    @param pad A `Pad`; its `overrides` and `size` are read.
+    @param footprint_overrides The footprint's overrides
+        (`Footprint.overrides`), or None.
+    @param board_margin_mm The board's own «solder mask expansion», used
+        when neither the pad nor the footprint sets one. 0 by default: a
+        library footprint does not know its board, and 0 is KiCad's default
+        for a new board.
+    @return The pad's margin when set, else the footprint's, else the
+        board's; 0 for a pad on no copper layer (`pad_takes_margins`). A
+        negative margin is limited to minus half the smaller pad side,
+        where the opening vanishes.
+    @note Precedence and clamp follow KiCad's PAD::GetSolderMaskExpansion
+        (pcbnew/pad.cpp), and were measured with kicad-cli 10.0 `fp export
+        svg` on F.Mask (2026-11-18): footprint margin 0.05 -> a 2 x 1 pad
+        opens 2.1 x 1.1; the pad's own 0.1 -> 2.2 x 1.2; the pad's own 0
+        -> 2 x 1 (zero overrides the footprint); -0.6 -> nothing is plotted.
+    """
+    if not pad_takes_margins(pad):
+        return 0.0
+    margin = _inherited("solder_mask_margin_mm", getattr(pad, "overrides", None), footprint_overrides,
+                        board_margin_mm)
+    return max(margin, -min(float(pad.size[0]), float(pad.size[1])) / 2)
+
+
+def solder_paste_margins(pad, footprint_overrides: Optional[LocalOverrides] = None,
+                         board_margin_mm: float = 0.0, board_ratio: float = 0.0) -> Tuple[float, float]:
+    """@brief The solder paste expansion KiCad applies to a pad along its two axes, mm per side.
+
+    @param pad A `Pad`; its `overrides` and `size` are read.
+    @param footprint_overrides The footprint's overrides, or None.
+    @param board_margin_mm The board's absolute paste clearance, used when
+        neither the pad nor the footprint sets one (0, KiCad's default).
+    @param board_ratio The board's relative paste clearance, likewise.
+    @return (margin along the pad's local X, along its local Y): on each
+        axis ``margin + ratio x pad size on that axis``, limited to minus
+        half that size (where the aperture vanishes). (0, 0) for a pad on no
+        copper layer (`pad_takes_margins`).
+    @note The absolute margin and the ratio are inherited INDEPENDENTLY
+        (each along pad -> footprint -> board) and then ADDED, as KiCad's
+        PAD::GetSolderPasteMargin does (pcbnew/pad.cpp). Measured with
+        kicad-cli 10.0 `fp export svg` on F.Paste, pads of 2 x 1 mm
+        (2026-11-18): margin -0.1 -> 1.8 x 0.8; ratio -0.1 with the
+        footprint's margin -0.05 -> 1.5 x 0.7; margin -0.1 and ratio -0.1 ->
+        1.4 x 0.6; a footprint ratio -0.1 with a pad margin -0.1 -> 1.4 x
+        0.6; a pad ratio 0 cancels the footprint's ratio; ratio -0.6 ->
+        nothing is plotted.
+    """
+    if not pad_takes_margins(pad):
+        return (0.0, 0.0)
+    own = getattr(pad, "overrides", None)
+    margin = _inherited("solder_paste_margin_mm", own, footprint_overrides, board_margin_mm)
+    ratio = _inherited("solder_paste_margin_ratio", own, footprint_overrides, board_ratio)
+    width, height = float(pad.size[0]), float(pad.size[1])
+    return (max(margin + ratio * width, -width / 2), max(margin + ratio * height, -height / 2))
+
+
+def mask_opening_size(pad, footprint_overrides: Optional[LocalOverrides] = None,
+                      board_margin_mm: float = 0.0) -> Optional[Tuple[float, float]]:
+    """@brief Size of a pad's solder mask opening along its local axes, mm.
+
+    @param pad A `Pad`.
+    @param footprint_overrides The footprint's overrides, or None.
+    @param board_margin_mm The board's mask expansion (`solder_mask_margin`).
+    @return (width, height) = pad size + 2 x `solder_mask_margin` on each
+        axis, never negative; None for a pad without a mask layer
+        (`pad_mask_sides`), which has no opening. A zero side means the
+        opening vanished.
+    @note This is the NOMINAL size: the enclosing box of the opening for a
+        rect, roundrect, circle and oval pad. The outline itself (which
+        corners KiCad rounds) and the opening of a trapezoid, which KiCad
+        offsets as a polygon, are given by
+        `services.footprint_checks.mask_opening`.
+    """
+    if not pad_mask_sides(pad):
+        return None
+    margin = solder_mask_margin(pad, footprint_overrides, board_margin_mm)
+    return (max(float(pad.size[0]) + 2 * margin, 0.0), max(float(pad.size[1]) + 2 * margin, 0.0))
+
+
+def paste_opening_size(pad, footprint_overrides: Optional[LocalOverrides] = None,
+                       board_margin_mm: float = 0.0, board_ratio: float = 0.0) -> Optional[Tuple[float, float]]:
+    """@brief Size of a pad's solder paste aperture along its local axes, mm.
+
+    @param pad A `Pad`.
+    @param footprint_overrides The footprint's overrides, or None.
+    @param board_margin_mm The board's absolute paste clearance.
+    @param board_ratio The board's relative paste clearance.
+    @return (width, height) = pad size + 2 x `solder_paste_margins` on each
+        axis, never negative; None for a pad without a paste layer
+        (`pad_paste_sides`). A zero side means KiCad plots no paste for the
+        pad.
+    @note The NOMINAL size, as `mask_opening_size`: the outline, and the
+        aperture of a trapezoid (offset by the X margin alone), are given
+        by `services.footprint_checks.paste_opening`.
+    """
+    if not pad_paste_sides(pad):
+        return None
+    margin_x, margin_y = solder_paste_margins(pad, footprint_overrides, board_margin_mm, board_ratio)
+    return (max(float(pad.size[0]) + 2 * margin_x, 0.0), max(float(pad.size[1]) + 2 * margin_y, 0.0))
+
+
 class Movable:
     """@brief Mixin of every item the footprint writes at a position: pads and graphics.
 
@@ -332,6 +892,12 @@ class Pad(Movable):
       shape="trapezoid" and refused for every other shape.
     - lead, sources: metadata for the checks (the terminal's section and the
       provenance of hole, pad size and shape); NOT part of the file format.
+    - overrides: KiCad's local overrides (`LocalOverrides`: solder mask and
+      paste margins, clearance, zone connection, thermal relief), written to
+      the file; None sets none. Out-of-contract values raise ValueError.
+    - exposed_pad_role: (role, EP number) of a pad added for an exposed-pad
+      treatment (paste window, thermal via, back copy of the land); metadata,
+      NOT part of the file format.
     """
 
     number: str
@@ -355,11 +921,30 @@ class Pad(Movable):
     #: METADATA too (`PinSpec.lead_fit`): "press_fit" exempts the pad from
     #: the terminal-in-hole rule (`footprint_checks.check_hole_vs_lead`).
     lead_fit: Optional[str] = None
+    #: WRITTEN to the file: KiCad's local overrides of this pad (solder mask
+    #: and paste margins, clearance, zone connection, thermal relief), a
+    #: `LocalOverrides` or its mapping form; None, the default, sets none
+    #: and writes nothing. Validated and normalised by `__post_init__`
+    #: (an empty object becomes None). The effective openings are computed
+    #: by `mask_opening_size` and `paste_opening_size`.
+    overrides: Optional[LocalOverrides] = None
+    #: METADATA, never written to the file: (role, EP number) for a pad the
+    #: package writer added for an exposed-pad treatment
+    #: (`core.exposed_pad.ExposedPadTreatment`): role "paste_window",
+    #: "thermal_via" or "bottom_land" (`core.exposed_pad.EXPOSED_PAD_ROLES`).
+    #: None for every other pad. Lets the preview tell these pads, which no
+    #: `PinSpec` describes, from the pins; the checks never read it (they
+    #: judge the pads by their layers, so a footprint built elsewhere is
+    #: judged the same way).
+    exposed_pad_role: Optional[Tuple[str, str]] = None
 
     #: `at` is the hole; a drill offset is pad-local and moves with it.
     _POINT_FIELDS = ("at",)
 
     def __post_init__(self) -> None:
+        # Refused here, like every other pad value out of contract: a pad
+        # that exists can be written.
+        self.overrides = normalised_overrides(self.overrides, "pad", str(self.number))
         if self.pad_type not in PAD_TYPES:
             raise ValueError(tx("pad_type non valido: {pad_type!r} (attesi: {PAD_TYPES})",
                                 pad_type=self.pad_type,
@@ -453,11 +1038,27 @@ class Pad(Movable):
             raise ValueError(tx("pad {number!r}: rect_delta ammesso solo per la forma trapezoid",
                                 number=self.number))
 
+    def override_nodes(self) -> list:
+        """@brief The nodes of this pad's local overrides, in KiCad's order.
+
+        @return [] without overrides; otherwise `LocalOverrides.nodes()` of
+            the validated overrides. A subclass that writes its own pad node
+            adds them after its shape options and before the uuid.
+        @throws ValueError When `overrides` was assigned a value out of
+            contract after construction.
+        """
+        overrides = normalised_overrides(self.overrides, "pad", str(self.number))
+        return [] if overrides is None else overrides.nodes()
+
     def to_sexpr(self) -> SExpr:
         """@brief Serialize this pad to a KiCad `(pad ...)` S-expression.
 
         @return The pad node; `at` is the pad position (for a drilled pad, the
             hole position: KiCad places the copper at `at` plus the drill offset).
+            The local overrides, when set, follow the shape options
+            (`override_nodes`); a pad without overrides is written exactly
+            as before they existed.
+        @throws ValueError When `overrides` is out of contract (`override_nodes`).
         """
         node = sx("pad", self.number, Symbol(self.pad_type), Symbol(self.shape))
         node.add(_at_node(self.at, self.rotation))
@@ -473,6 +1074,13 @@ class Pad(Movable):
             # Always present for a trapezoid (`_validate_rect_delta`): it is
             # the geometry of the shape, not an option.
             node.add(sx("rect_delta", *self.rect_delta))
+        if self.overrides is not None:
+            # After the shape options and before the uuid, in KiCad's own
+            # order (`LOCAL_OVERRIDE_TOKENS`), so a file re-saved by KiCad
+            # keeps them where they are. Validated again: the field may
+            # have been assigned after construction.
+            for item in self.override_nodes():
+                node.add(item)
         node.add(sx("uuid", _uuid()))
         return node
 
@@ -2250,7 +2858,7 @@ def skipped_drawings_note(count: int) -> str:
     if count <= 0:
         return ""
     return tx("{count} disegni del footprint ridotti a un punto o a una linea senza area non sono "
-              "stati scritti nel file: correggili o eliminali nell'anteprima del footprint.",
+              "stati scritti nel file: correggili o eliminali nella scheda «Footprint».",
               count=count)
 
 
@@ -2736,12 +3344,30 @@ class Footprint:
     #: ``("left", "bottom")``); a key without an entry keeps KiCad's centred
     #: text (a Footprint built directly, as before 2026-10-16).
     text_justify: dict = field(default_factory=dict)
+    #: Footprint-level local overrides (`LocalOverrides` or its mapping
+    #: form): solder mask margin, solder paste margin and ratio, clearance
+    #: and zone connection, inherited by every pad that does not set its
+    #: own. None, the default, sets none and writes nothing. The thermal
+    #: fields are pad-only and refused here. Validated and normalised at
+    #: construction (`__post_init__`, as `Pad` does) and again wherever the
+    #: value is used (`to_sexpr`, the effective margins), since the field
+    #: may be assigned later.
+    overrides: Optional[LocalOverrides] = None
 
     pads: list = field(default_factory=list)
     #: Graphic items (`Movable`: FpLine, FpRect, FpCircle, FpArc, FpPoly,
     #: FpCurve, FpText, FpTextBox, FpDimension) and keepout zones (FpZone,
     #: written after the pads as KiCad does).
     graphics: list = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        """@brief Hold the footprint-level overrides to their contract and store their one form.
+
+        @throws ValueError When `overrides` is out of contract
+            (`LocalOverrides.validate`, level "footprint"): a footprint
+            that exists can be checked and written.
+        """
+        self.overrides = normalised_overrides(self.overrides, "footprint")
 
     def place_default_texts(self, grid_origin: Optional[Point] = None) -> "Footprint":
         """@brief Move Reference and Value to their geometry-derived defaults.
@@ -2934,8 +3560,12 @@ class Footprint:
         """@brief Serialize the complete footprint to a KiCad S-expression.
 
         @return The root `footprint` node: header, properties (Reference,
-            Value, hidden Datasheet and Description), attribute, graphics,
-            pads and keepout zones, in the order KiCad writes them.
+            Value, hidden Datasheet and Description), local overrides when
+            set, attribute, graphics, pads and keepout zones, in the order
+            KiCad writes them.
+        @throws ValueError When an attribute flag is unknown, or the
+            footprint's or a pad's `overrides` are out of contract
+            (`LocalOverrides.validate`).
         """
         root = sx("footprint", self.name)
         root.add(sx("version", KICAD_VERSION))
@@ -2953,6 +3583,15 @@ class Footprint:
         # editor edits the properties, so an empty one looks like missing data.
         root.add(self._property_node("Datasheet", self.datasheet, (0, 0), "F.Fab", hide=True))
         root.add(self._property_node("Description", self.description, (0, 0), "F.Fab", hide=True))
+
+        # KiCad writes the footprint's local overrides between the
+        # properties and `(attr ...)` (kicad-cli 10.0 `fp upgrade --force`,
+        # 2026-11-18; e.g. Package_DFN_QFN.pretty/Qorvo_DFN-8-1EP_2x2mm_
+        # P0.5mm.kicad_mod of the installed library).
+        overrides = normalised_overrides(self.overrides, "footprint")
+        if overrides is not None:
+            for item in overrides.nodes():
+                root.add(item)
 
         flags = normalised_attribute_flags(self.attributes)
         if self.attr or flags:

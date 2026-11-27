@@ -21,9 +21,9 @@ from dataclasses import dataclass, field
 from math import floor, hypot, isfinite
 from typing import Iterator, Optional, Tuple
 
-from ..core.footprint import (COURTYARD_WIDTH_MM, FAB_WIDTH_MM, SILK_OUTSIDE_FAB_MM, SILK_WIDTH_MM, Footprint, FpRect, Pad,
-                              courtyard_corners, fab_reference_text, require_kicad_reach,
-                              validate_pad_number)
+from ..core.footprint import (COURTYARD_WIDTH_MM, FAB_WIDTH_MM, SILK_OUTSIDE_FAB_MM, SILK_WIDTH_MM, Footprint, FpRect,
+                              LocalOverrides, Pad, courtyard_corners, fab_reference_text, normalised_overrides,
+                              require_kicad_reach, validate_pad_number)
 from ..core.output_names import validate_output_name
 from ..core.pad_limits import is_integer_count, validate_grid_counts
 from ..core.silk import (PIN_ONE_UNMARKED_NOTE, SILK_PAD_CLEARANCE_MM, keepout_box, marker_ink_box,
@@ -144,6 +144,12 @@ class PinHeaderParams:
     body_width: Optional[float] = None
     body_offset_x: float = 0.0
     body_offset_y: float = 0.0
+    #: Footprint-level local overrides written to the .kicad_mod
+    #: (`core.footprint.LocalOverrides` or its mapping form): solder mask
+    #: margin, paste margin and ratio, clearance, zone connection. None, the
+    #: default, sets none. A pad's own are the "overrides" entry of its
+    #: `pad_overrides` item (`validate_pad_overrides`).
+    overrides: Optional[LocalOverrides] = None
 
     def effective_row_spacing(self) -> float:
         """@brief Return row spacing in mm, defaulting to the pin pitch.
@@ -181,6 +187,8 @@ class PinHeaderParams:
         """@brief Validate finite geometry and a complete optional body.
 
         @throws ValueError If dimensions, offsets or pin mapping are invalid,
+            the local `overrides` (of the footprint or of a pad) are out of
+            contract (`core.footprint.LocalOverrides.validate`),
             two `pad_overrides`/`pin_map` keys name the same pin, rows or
             columns are not whole numbers or exceed
             `core.pad_limits.MAX_PAD_POSITIONS` positions together, or a
@@ -204,6 +212,9 @@ class PinHeaderParams:
             raise ValueError(tx("Le dimensioni del corpo devono essere > 0."))
         if self.margin < 0:
             raise ValueError(tx("Il margine del courtyard deve essere >= 0."))
+        # One stored form of the footprint-level overrides, validated at
+        # footprint level (the thermal fields are pad-only).
+        self.overrides = normalised_overrides(self.overrides, "footprint")
         if not self.name.strip():
             raise ValueError(tx("Il nome del footprint non puo' essere vuoto."))
         # The name becomes the stem of every generated file and of the
@@ -515,13 +526,18 @@ def normalise_pad_overrides(overrides) -> dict:
 def validate_pad_overrides(overrides, numbers, drill: float) -> None:
     """@brief Check per-pin host pad overrides: one rule for every header path.
 
-    @param overrides {pin number: {"shape": "circle"|"rect", "size": mm}}.
+    @param overrides {pin number: {"shape": "circle"|"rect", "size": mm}};
+        an entry may also hold "overrides", the pad's KiCad local overrides
+        (`core.footprint.LocalOverrides` or its mapping form: solder mask
+        margin, clearance, zone connection, thermal relief...), written to
+        the pad by `build_pin_header`.
     @param numbers The `pin_key` of every pin an override may name.
     @param drill Drill of the lands, mm: an override must be larger.
     @throws ValueError When `overrides` is not a mapping, an override names
         a pin not in `numbers` or is not a mapping, or its shape is not
         circle/rect or its size is not a finite number (bool excluded)
-        larger than `drill`.
+        larger than `drill`, or its "overrides" entry is out of contract
+        (`core.footprint.LocalOverrides.validate`, level "pad").
     @note Shared by PinHeaderParams.validate and
         host_mounting.header_footprint_params, whose package and castellated
         paths used to trust the overrides ({"size": None} escaped as a
@@ -539,6 +555,38 @@ def validate_pad_overrides(overrides, numbers, drill: float) -> None:
                 or size <= drill:
             raise ValueError(tx("Forma o dimensione non valida per il pad {number}.",
                                 number=number))
+        # Optional: the pad's local overrides, held to the pad-level contract.
+        normalised_overrides(override.get("overrides"), "pad", pin_key(number))
+
+
+def validated_pad_override_entry(entry, number="") -> tuple:
+    """@brief The KiCad local overrides of ONE saved `pad_overrides` entry, in the form that is saved.
+
+    @param entry One value of a saved `pad_overrides` mapping, as read from
+        a project or recovery file: normally {"shape", "size"} with an
+        optional "overrides" (`core.footprint.LocalOverrides.to_dict`);
+        anything else is accepted and gives nothing.
+    @param number The pad number the entry belongs to, named by the reason.
+    @return (extra, reason). `extra` is {"overrides": mapping} with the
+        VALID local overrides in `LocalOverrides.to_dict()` form (JSON
+        compatible, floats normalised), to merge into the entry the caller
+        rebuilds; {} when the entry sets none or they are refused. `reason`
+        is "" unless they were refused: then the translated text of the
+        error (which names the pad and the token), for the caller to log.
+    @note Persistence helper for a reader that keeps what is well formed
+        and drops the rest (`gui.main_window._valid_pad_overrides`); the
+        generators refuse instead (`validate_pad_overrides`). "shape" and
+        "size" are NOT judged here: they stay the caller's. Pure, never
+        raises.
+    """
+    raw = entry.get("overrides") if isinstance(entry, dict) else None
+    if raw is None:
+        return {}, ""
+    try:
+        overrides = normalised_overrides(raw, "pad", pin_key(number))
+    except (ValueError, TypeError) as exc:
+        return {}, str(exc)
+    return ({}, "") if overrides is None else ({"overrides": overrides.to_dict()}, "")
 
 
 def pad_copper_gap(xa, ya, shape_a, radius_a, xb, yb, shape_b, radius_b) -> float:
@@ -662,6 +710,8 @@ def build_pin_header(params: PinHeaderParams) -> Footprint:
         tags=params.tags,
         datasheet=params.datasheet,
         attr="through_hole",
+        # Footprint-level local overrides; None writes nothing.
+        overrides=params.overrides,
     )
 
     m = params.margin
@@ -684,6 +734,8 @@ def build_pin_header(params: PinHeaderParams) -> Footprint:
             size=(size, size),
             drill=params.drill,
             layers=["*.Cu", "*.Mask"],
+            # The pad's own KiCad local overrides, when its entry has them.
+            overrides=override.get("overrides"),
         ))
     if params.body_length is not None:
         start = (params.body_offset_x, params.body_offset_y)

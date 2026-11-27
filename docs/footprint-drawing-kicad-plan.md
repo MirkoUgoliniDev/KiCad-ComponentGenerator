@@ -185,7 +185,7 @@ coordinates; the line mode cycles with **Shift+Space**. We follow KiCad.
 Rules for every agent: never touch a file outside its list; no `git` writes;
 new UI strings are NOT added to `i18n.py` by agents: each agent lists them in
 its report with IT/EN/FR/DE; run only focused tests with its own
-`--basetemp=.venv/claude-<agent>`; downloads (KiCad sources for syntax) only
+`--basetemp=.venv/pytest-work/agent-<N>` (a fixed slot since 2026-11-20); downloads (KiCad sources for syntax) only
 into the session scratchpad, never into the repository (trap of commit 40b2f1d).
 
 ## 3. Contracts (what the tests must pin)

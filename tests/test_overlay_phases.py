@@ -177,6 +177,8 @@ def test_the_running_step_of_a_generation_pulses_too(overlay):
     for _ in range(overlay._PULSE_TICKS // 4):
         overlay._tick()
     after_html, after_text = overlay.steps.text(), overlay.steps_plain_text()
-    marks = lambda page: re.findall(r"<span style=\"color:(#[0-9a-f]{6})\">&#9679;</span>", page)
+    # CONTRACT CHANGED 2026-11-27: the mark has a column of its own, and its colour is that
+    # cell's (the pulse still moves only the mark: the name is in the next cell).
+    marks = lambda page: re.findall(r"color:(#[0-9a-f]{6}); font-weight:600'>&#9679;</td>", page)
     assert len(marks(before_html)) == 1 and marks(before_html) != marks(after_html)
     assert before_text == after_text

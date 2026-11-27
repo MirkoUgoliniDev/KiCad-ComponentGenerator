@@ -70,7 +70,7 @@ passo per passo.</p>
     <li><a href="#analisi">Avviare l'analisi e controllare i costi</a></li>
     <li><a href="#revisione">Rivedere i corpi trovati sulla foto</a></li>
     <li><a href="#generazione">Generazione: footprint e modello STEP</a></li>
-    <li><a href="#simbolo">La scheda «Simbolo elettrico»</a></li>
+    <li><a href="#simbolo">La scheda «Simbolo»</a></li>
     <li><a href="#modello3d">La scheda «Modello STEP»</a></li>
     <li><a href="#step">Scegliere il modello STEP di un componente</a></li>
     <li><a href="#pin">Pin maschi sotto la scheda</a></li>
@@ -389,7 +389,7 @@ scritto.</p>
 <p>A generazione riuscita la finestra resta aperta con tutti i passi spuntati e lo
 stato «Completato»: si chiude con <span class="ui">Chiudi</span>. In caso di errore
 o interruzione si chiude da sola e l'errore viene mostrato.</p>
-<p>La scheda <span class="ui">Anteprima footprint</span> mostra il disegno 2D in
+<p>La scheda <span class="ui">Footprint</span> mostra il disegno 2D in
 scala con le quote, i numeri dei pin e la <span class="ui">Griglia</span> (passo
 1 mm oppure 0.1 in, con una sotto-griglia puntinata per i disegni); l'icona della
 tabella apre il pinout. L'anteprima è una <strong>bozza</strong>, come il simbolo:
@@ -431,8 +431,8 @@ e non rigenera il modello STEP. Le scelte sono sincronizzate con quelle del pass
 del modulo 3D, ricavata dalla foto, resta invariata. Un contatto castellated
 che possiede soltanto un mezzo foro non viene trasformato in un foro passante.</p>
 
-<h2 id="simbolo">9. La scheda «Simbolo elettrico»</h2>
-<p>Tra «Anteprima footprint» e «Modello STEP» trovi il simbolo da usare nello
+<h2 id="simbolo">9. La scheda «Simbolo»</h2>
+<p>Tra «Progetto» e «Footprint» trovi il simbolo da usare nello
 schema. I numeri sono quelli dei pad elettrici del footprint e non si modificano
 in questa tabella. Puoi correggere la funzione, scegliere il tipo elettrico e
 spostare liberamente i pin nell'editor.</p>
@@ -496,9 +496,9 @@ duplicati o assenti dal footprint impediscono l'esportazione.</p>
 collegato al footprint <code>KiCadGen:nome_componente</code>: non serve
 esportarlo. <strong>Esporta simbolo KiCad</strong> salva comunque una copia del
 simbolo in un file <code>.kicad_sym</code> scelto da te, per usarla altrove.</p>
-<p>Scorciatoie: Ctrl+3 apre il simbolo, Ctrl+4 il modello STEP, Ctrl+5 KiCad.</p>
+<p>Scorciatoie: Ctrl+1 apre il progetto, Ctrl+2 il simbolo, Ctrl+3 il footprint, Ctrl+4 il modello STEP, Ctrl+5 KiCad, Ctrl+6 le esportazioni.</p>
 <h3>Tipi elettrici suggeriti dall'AI</h3>
-<p>Nel tab <span class="ui">Simbolo elettrico</span>, <span class="ui">Suggerisci tipi pin con AI</span>
+<p>Nella scheda <span class="ui">Simbolo</span>, <span class="ui">Suggerisci tipi pin con AI</span>
 usa i documenti dichiarati pinout o datasheet e il modello AI configurato. Prima della chiamata
 sono mostrati modello e documenti; l'analisi può comportare costi. Le proposte includono fonte
 e motivazione: controllarle e selezionare quelle da usare. I casi incerti restano da verificare;
@@ -650,7 +650,7 @@ FreeCAD, rigenera il modello STEP e ripeti il comando.</p>
 installati lì: gli altri simboli restano come sono, e un simbolo con lo stesso nome
 viene sostituito dopo una conferma. Se il componente non ha ancora il file del
 simbolo, l'installazione porta solo footprint e modello STEP e il rapporto dice
-come rimediare (<span class="ui">Applica</span> nella scheda «Simbolo elettrico»).</p>
+come rimediare (<span class="ui">Applica</span> nella scheda «Simbolo»).</p>
 <p>Prima di sovrascrivere un componente già installato, o di spostare una libreria
 <code>KiCadGen</code> già registrata altrove, il programma chiede conferma. Prima
 di cambiare una tabella ne conserva una copia <code>.kicadgen-backup</code> e, se un
@@ -781,6 +781,24 @@ l'installazione resta disabilitata finché non c'è il footprint.
 I riferimenti e le trasformazioni 3D originali sono controllati separatamente dalla
 copia temporanea normalizzata. Percorsi relativi o variabili KiCad non risolti
 richiedono verifica nel progetto di destinazione.</p>
+
+<p><span class="ui">Rapporto di verifica…</span>, nel passo 1, salva il rapporto del
+componente in tre file (<code>&lt;nome&gt;-verifica.json</code>, <code>.html</code> e
+<code>.pdf</code>) nella cartella che scegli: controlli, pad, corpo, documenti, modelli AI e
+immagini di simbolo e footprint. È disponibile dopo un controllo completo dei file attuali; se
+i file esistono già viene chiesto una volta prima di sovrascriverli. Mentre il rapporto si
+prepara una finestra copre il programma e ne mostra le fasi: lettura dei file e della versione
+di KiCad, creazione delle immagini, composizione, scrittura.
+<span class="ui">Interrompi</span> lo ferma subito, senza domande: se la scrittura dei file non
+è ancora iniziata non viene scritto nulla. Alla fine <span class="ui">Apri il rapporto</span>
+apre l'HTML nel browser e <span class="ui">Apri cartella</span> la cartella dei file;
+<span class="ui">Chiudi</span> o <kbd>Esc</kbd> chiudono la finestra. Se il PDF non si può creare
+(per esempio perché è aperto in un altro programma) o se KiCad non è installato e le immagini
+mancano, il rapporto viene salvato lo stesso e la finestra lo dice, in giallo, sulla fase che
+riguarda.</p>
+<p>Quando una generazione lascia pad con valori stimati, la sua finestra finale lo segnala in
+giallo e offre <span class="ui">Apri il controllo del componente</span>: chiude la finestra e
+porta qui, al passo 1, dove i pad stimati sono elencati.</p>
 
 <h2 id="log">14. Dove sono i log</h2>
 <table>

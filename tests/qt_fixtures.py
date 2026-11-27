@@ -71,6 +71,71 @@ def application():
     return _APP
 
 
+def release_leftover_input() -> bool:
+    """@brief Release the mouse buttons and keyboard modifiers a previous test left «held» in the process.
+
+    @return True when something was held and has been released; False when
+        the state was already neutral or there is no QApplication (nothing
+        is sent, nothing is created).
+    @throws RuntimeError When a button or modifier is still held after the
+        releases: the neutral state is checked, not assumed (review R2 of
+        2026-11-19, L3).
+    @note Every held button is released, not a fixed list: each set bit of
+        `QGuiApplication.mouseButtons()` (Left ... ExtraButton24) gets its
+        own release.
+    @note Why (HANDOFF 19/11, M10b task B): Qt 6.11 stamps every
+        `QTest.mouseMove` with `QGuiApplication.keyboardModifiers()` and
+        `mouseButtons()`, the LAST state any input event carried, process
+        wide. A test whose last event was a Shift click
+        (`test_symbol_measure_parity.py::test_symbol_clear_measures_also_drops_the_pending_point`)
+        left Shift held, so the first hover of the next test was «free»
+        (Shift = no object snap) and
+        `test_footprint_measure_parity.py::test_footprint_a_click_anywhere_on_the_copper_takes_the_pad_centre_with_its_tag`
+        failed only after it. A real user's Shift is real: the product reads
+        the event as it must; the leak is the test harness's. The release
+        events go to a widget that is never shown, so no view of the test
+        sees them.
+    """
+    try:
+        from PyQt6.QtCore import QPoint, Qt
+        from PyQt6.QtGui import QGuiApplication
+        from PyQt6.QtTest import QTest
+        from PyQt6.QtWidgets import QApplication, QWidget
+    except ImportError:
+        return False
+    if QApplication.instance() is None:
+        return False
+    buttons = QGuiApplication.mouseButtons()
+    modifiers = QGuiApplication.keyboardModifiers()
+    if buttons == Qt.MouseButton.NoButton and modifiers == Qt.KeyboardModifier.NoModifier:
+        return False
+    sink = QWidget()
+    try:
+        # Every held button, whichever it is (review R2 of 2026-11-19, L3: a
+        # fixed list of five left an ExtraButton4 held): each set bit of the
+        # state is one button, released on its own.
+        held = buttons.value
+        for bit in range(held.bit_length()):
+            if held & (1 << bit):
+                QTest.mouseRelease(sink, Qt.MouseButton(1 << bit), Qt.KeyboardModifier.NoModifier, QPoint(0, 0))
+        # A Shift release carrying no modifier resets the whole modifier
+        # state (Shift, Control, Alt, Meta alike), measured on Qt 6.11.
+        QTest.keyRelease(sink, Qt.Key.Key_Shift, Qt.KeyboardModifier.NoModifier)
+    finally:
+        # Deleted now, not with deleteLater: a pending top-level widget would
+        # look like a leftover of the test to `_collect_new_top_level_widgets`.
+        from PyQt6 import sip
+        sip.delete(sink)
+    # Verified, never assumed: a state the releases above could not clear
+    # would make the next test order-dependent again, silently.
+    left_buttons = QGuiApplication.mouseButtons()
+    left_modifiers = QGuiApplication.keyboardModifiers()
+    if left_buttons != Qt.MouseButton.NoButton or left_modifiers != Qt.KeyboardModifier.NoModifier:
+        raise RuntimeError(f"input state still held after the release: buttons {left_buttons!r}, "
+                           f"modifiers {left_modifiers!r}")
+    return True
+
+
 @pytest.fixture(scope="session")
 def qapp():
     """@brief The single QApplication of the test session.

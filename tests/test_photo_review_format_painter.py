@@ -229,3 +229,38 @@ def test_the_detector_paste_keeps_the_target_provenance(qapp):
         assert "_yolo_low_confidence" not in dialog.get_components()[0]
     finally:
         dialog.close()
+
+
+def test_the_detector_paste_onto_an_earlier_row_keeps_the_target_uid(qapp):
+    """@brief The stable uid is identity, never format (`DETECTOR_TARGET_FIELDS`).
+
+    @note Positive: the source is the LATER row; once its whole row was
+        pasted onto the earlier one, a copied uid would make the target keep
+        the source's identity and the source a new one (the first row in list
+        order wins). Each row keeps its own. Negative: a target without a uid
+        does not receive the source's.
+    """
+    from kicadgen.gui.component_state import COMPONENT_UID_KEY
+    target_uid, source_uid = "a" * 32, "b" * 32
+    rows = [dict(_id=1, _box=(.2, .2, .3, .3), name="r 1", kind="resistor", x_mm=-10.0,
+                 y_mm=0.0, length_mm=3.0, width_mm=1.0, _yolo_class="resistor",
+                 **{COMPONENT_UID_KEY: target_uid}),
+            dict(_id=2, _box=(.6, .2, .65, .25), name="led 2", kind="led", x_mm=5.0, y_mm=2.0,
+                 length_mm=4.0, width_mm=2.0, _yolo_class="led",
+                 **{COMPONENT_UID_KEY: source_uid}),
+            dict(_id=3, _box=(.8, .2, .85, .25), name="ic 3", kind="ic", x_mm=12.0, y_mm=2.0,
+                 length_mm=2.0, width_mm=2.0, _yolo_class="ic")]
+    dialog = PhotoReviewDialog(_png(), [dict(r) for r in rows], 40, 20, stage=STAGE_DETECTOR)
+    try:
+        dialog._select_row(1)
+        dialog.format_button.setChecked(True)
+        dialog._select_row(0)
+        dialog._select_row(2)
+        target, source, bare = dialog.get_components()
+        assert target["_yolo_class"] == "led" and target["length_mm"] == 4.0
+        assert target[COMPONENT_UID_KEY] == target_uid
+        assert source[COMPONENT_UID_KEY] == source_uid
+        assert bare["_yolo_class"] == "led"
+        assert COMPONENT_UID_KEY not in bare
+    finally:
+        dialog.close()

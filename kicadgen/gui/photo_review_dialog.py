@@ -105,8 +105,8 @@ from ..services.photo_yolo import (DETECTOR_REVIEW_ONLY_FIELD, MOVE_HANDLE,
                                    manual_proposal, mark_manual_box, set_review_only)
 from . import quit_wait
 from .canvas_selection import is_click
-from .component_state import (height_is_estimated, mark_height_measured,
-                              mark_height_placeholder)
+from .component_state import (COMPONENT_UID_KEY, height_is_estimated,
+                              mark_height_measured, mark_height_placeholder)
 from .review_tools import (ZOOM_STEP, AnchoredPopup, InfoPopup, asset_icon,
                            give_combos_their_keys, set_tool_texts, tool_button,
                            toolbar_divider)
@@ -889,8 +889,13 @@ FORMAT_SOURCE_TEXT_COLOR = "#1e1e2e"
 ## (origin, low confidence, left out for review and the detector's own verdict
 ## on it, source line), which is a fact
 ## about that box, not a format (adversarial review B4, 2026-10-02).
+## The stable uid (`component_state.COMPONENT_UID_KEY`) is identity too: a
+## paste that copied the source's uid onto an EARLIER row would make the
+## target keep the source's identity and the source receive a new one
+## (`ensure_component_uids` keeps the first in list order).
 ## Everything else comes from the source.
-DETECTOR_TARGET_FIELDS = ("_id", "name", "_yolo_proposal_id", "x_mm", "y_mm", "_box",
+DETECTOR_TARGET_FIELDS = ("_id", COMPONENT_UID_KEY, "name", "_yolo_proposal_id",
+                          "x_mm", "y_mm", "_box",
                           "_yolo_original_box", "_yolo_origin", "_yolo_low_confidence",
                           "_yolo_review_only", DETECTOR_REVIEW_ONLY_FIELD,
                           "_source", "_yolo_source_before_manual")

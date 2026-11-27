@@ -23,6 +23,8 @@ in the log (`MainWindow._plausibility_warnings`), never refused.
 from __future__ import annotations
 
 import math
+import re
+import uuid
 from typing import Callable
 
 #: Largest length the program handles, in mm: the edge of the largest board
@@ -277,24 +279,229 @@ def _optional_size(value):
     return number if 0 < number < 200 else None
 
 
-def height_is_estimated(component: dict) -> bool:
-    """@brief Whether the height of a photo component is an estimate, not a reading.
+#: Keys of a photo component row that can hold the source keyword of its
+#: height, in the order they are consulted: the pipeline's attribute, then
+#: the older spelling without the underscore.
+HEIGHT_SOURCE_KEYS = ("_height_source", "height_source")
+
+
+def declared_height_source(component: dict) -> str:
+    """@brief The source keyword a photo component declares for its height, or "".
+
+    @param component Photo component dict.
+    @return The first of `HEIGHT_SOURCE_KEYS` holding a non-empty string; ""
+        when neither does. A value of another type (a number, a list) is
+        «not told», so the next spelling is consulted.
+    @note The ONE reader of the keyword: the verdict
+        (`declared_height_estimated`) and the provenance handed to the CAD
+        box (`component_box_provenance`) both use it, so a row can never
+        show a source without the verdict that source implies.
+    """
+    for key in HEIGHT_SOURCE_KEYS:
+        value = component.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
+def declared_height_estimated(component: dict):
+    """@brief What a photo component declares about its height: estimate, reading, or nothing.
 
     @param component Photo component dict.
     @return The declared `_height_estimated` flag when it is a bool (the
-        pipeline's attribute, which wins); otherwise True when a
-        `_height_source` is declared and is not one of
-        MEASURED_HEIGHT_SOURCES, and True when the dict has no `height_mm` at
-        all (the editors then show a placeholder). A height with no declared
-        provenance (older projects) is not flagged: nothing says it is a guess.
+        pipeline's attribute, which wins); otherwise True when a height
+        source is declared (`declared_height_source`, either spelling) and
+        is not one of MEASURED_HEIGHT_SOURCES, False when it is one of them,
+        and True when the dict has no `height_mm` at all (whatever is drawn
+        is then a placeholder). None when a height is present with no
+        declared provenance (older projects): nothing says whether it is a
+        guess.
     """
     flag = component.get("_height_estimated")
     if isinstance(flag, bool):
         return flag
-    source = component.get("_height_source")
-    if isinstance(source, str) and source:
+    source = declared_height_source(component)
+    if source:
         return source not in MEASURED_HEIGHT_SOURCES
-    return "height_mm" not in component
+    return True if "height_mm" not in component else None
+
+
+def height_is_estimated(component: dict) -> bool:
+    """@brief Whether the height of a photo component is an estimate, not a reading.
+
+    @param component Photo component dict.
+    @return True when `declared_height_estimated` says it is an estimate. A
+        height with no declared provenance (older projects) is not flagged:
+        nothing says it is a guess.
+    """
+    return declared_height_estimated(component) is True
+
+
+#: Key of a photo component row holding its stable identity (see
+#: `ensure_component_uids`). Not `_`-prefixed and not in the extraction
+#: whitelist (`datasheet_extractor._components_3d`): an AI answer can never
+#: supply one, and a re-analysed body arrives without it.
+COMPONENT_UID_KEY = "uid"
+
+
+#: Number of hexadecimal digits of a uid: a UUID's 128 bits.
+COMPONENT_UID_DIGITS = 32
+
+#: The ONE form a uid has: exactly what `new_component_uid` returns,
+#: `COMPONENT_UID_DIGITS` lowercase hexadecimal digits. Everything that reads
+#: a uid (`valid_component_uid`) accepts this form only, so a value typed
+#: into a project file -- of any length -- is never carried into the CAD
+#: payload, the preview file or the saved choices. The FreeCAD child cannot
+#: import this module and repeats the pattern (`freecad_build_body.py`,
+#: COMPONENT_UID_PATTERN); `tests/test_component_identity.py` pins that both
+#: are the same.
+COMPONENT_UID_PATTERN = "[0-9a-f]{%d}" % COMPONENT_UID_DIGITS
+_COMPONENT_UID = re.compile(COMPONENT_UID_PATTERN)
+
+
+def new_component_uid() -> str:
+    """@brief A fresh identity for a mounted component.
+
+    @return 32 hexadecimal digits of a random UUID (version 4), lowercase:
+        the form `COMPONENT_UID_PATTERN` describes.
+    @note Random on purpose: the token encodes no name, class, row or
+        position, so no rule can ever be built on its content, and two rows
+        created apart (two windows, a duplicated project file) never need a
+        shared counter to stay distinct.
+    """
+    return uuid.uuid4().hex
+
+
+def valid_component_uid(value) -> str:
+    """@brief A value read as a component uid: itself when well formed, else "".
+
+    @param value Anything: a row's field, a payload field, a preview part's.
+    @return `value` when it is a string of exactly the form
+        `new_component_uid` produces (`COMPONENT_UID_PATTERN`); "" for every
+        other value -- another type, blank, padded with spaces, upper case,
+        shorter or longer. A malformed uid is an ABSENT uid, never a
+        trimmed or repaired one.
+    """
+    if isinstance(value, str) and _COMPONENT_UID.fullmatch(value):
+        return value
+    return ""
+
+
+def component_uid(component) -> str:
+    """@brief The stable identity a photo component row carries, or "".
+
+    @param component Photo component dict (anything else has no identity).
+    @return The row's `COMPONENT_UID_KEY` when it is a well-formed uid
+        (`valid_component_uid`); "" otherwise (a row no
+        `ensure_component_uids` has seen yet, or a damaged value, which is
+        not an identity).
+    """
+    return valid_component_uid(
+        component.get(COMPONENT_UID_KEY) if isinstance(component, dict) else None)
+
+
+def ensure_component_uids(components):
+    """@brief Give every photo component row a stable identity, keeping the ones it has.
+
+    @param components List of photo component dicts, CHANGED IN PLACE: a row
+        without a valid uid receives a new one (`new_component_uid`); a row
+        with one keeps it. Entries that are not dicts are left alone.
+    @return The same list, so the call can wrap an argument.
+    @note For callers that OWN their rows (a list they built or copied: the
+        hand editor's rows, a project state being loaded, a test's rows). A
+        caller holding somebody else's rows -- the result of an analysis,
+        the rows a dialog emitted -- uses `with_component_uids`, which
+        leaves its input untouched.
+    @note Idempotent: a second call changes nothing. Together with
+        `with_component_uids`, which applies the same rule, this is the ONE
+        place a uid is born, and every way a row reaches the table goes
+        through it: a new body (analysis, drawn or added by hand) arrives
+        without a uid and gets one; an edited row (moved, resized, renamed,
+        another model, another height) arrives with its uid and keeps it; a
+        row of a project saved before uids existed gets one when the project
+        is loaded, stable from the next save on. A malformed uid
+        (`valid_component_uid`) is no uid and is replaced.
+    @note A uid met twice in the list is a COPY of a row (a duplicate, a
+        whole-row paste): the first row in list order keeps the uid and each
+        later one gets a new uid, so no two rows ever share an identity.
+        FALLBACK, declared: list order is all this function has to tell the
+        original from its copy. It is right for a copy appended after its
+        source; a caller that copies a whole row over an EARLIER row must
+        keep the target's `COMPONENT_UID_KEY` itself (as `paste_format`
+        does, which never copies it).
+    @note The SAME dict object listed twice is one row, not a row and its
+        copy: it is given its uid once and left alone the second time. Two
+        positions holding one object cannot carry two identities; a caller
+        that needs two rows passes two dicts (`with_component_uids` makes
+        them).
+    """
+    seen = set()
+    #: Identities (`id`) of the dict objects already handled.
+    handled = set()
+    for component in components or ():
+        if not isinstance(component, dict) or id(component) in handled:
+            continue
+        handled.add(id(component))
+        uid = component_uid(component)
+        if not uid or uid in seen:
+            uid = new_component_uid()
+        seen.add(uid)
+        component[COMPONENT_UID_KEY] = uid
+    return components
+
+
+def with_component_uids(components) -> list:
+    """@brief The rows of `components` with a stable identity each, the input left untouched.
+
+    @param components Iterable of photo component dicts, NEVER modified,
+        neither the list nor its rows; None counts as empty.
+    @return A new list. Every dict of the input becomes a NEW dict (a
+        shallow copy: the values are shared with the input row) that carries
+        a valid uid by the rule of `ensure_component_uids`: its own when it
+        has a well-formed one that no earlier row of the list has, a new one
+        otherwise. Entries that are not dicts are carried over as they are.
+    @note The form for a caller that does not own its rows: the result of an
+        analysis must stay as the analysis returned it, and the rows a
+        dialog emitted are the dialog's. The copies are always new objects,
+        also for a row whose uid is kept, so no later edit of the returned
+        rows can reach the caller's.
+    @note The same dict listed twice in the input becomes two rows with two
+        identities here (the first keeps the uid, as for any copy): the
+        result never holds one object at two positions.
+    @note Stable across calls for rows that already have a uid; a row
+        WITHOUT one gets a different uid at every call, so a caller keeps
+        and passes on the returned rows (to the table AND to whatever is
+        saved from them), never the input again.
+    """
+    rows = [dict(component) if isinstance(component, dict) else component
+            for component in components or ()]
+    return ensure_component_uids(rows)
+
+
+#: Fields of `ComponentBox` that say WHO a mounted body is and where its
+#: height comes from, never what it physically is: the keys of
+#: `component_box_provenance`, and what a physical comparison of two bodies
+#: leaves out (`cad3d.header_reuse`).
+COMPONENT_BOX_PROVENANCE_FIELDS = ("uid", "height_source", "height_estimated")
+
+
+def component_box_provenance(component: dict) -> dict:
+    """@brief The identity and height provenance a photo row hands to its CAD box.
+
+    @param component Photo component dict.
+    @return Keyword arguments of `ComponentBox`, one per entry of
+        `COMPONENT_BOX_PROVENANCE_FIELDS`: `uid` (`component_uid`, "" when
+        the row has none), `height_source` (`declared_height_source`: the
+        declared `_height_source`, else the older `height_source` spelling,
+        "" when neither is a non-empty string) and `height_estimated`
+        (`declared_height_estimated`, decided from the same source keyword:
+        True, False, or None when the row does not say).
+    @note The declared values, never a re-derivation: the 3D preview shows
+        what the project states about the body.
+    """
+    return dict(zip(COMPONENT_BOX_PROVENANCE_FIELDS, (
+        component_uid(component), declared_height_source(component),
+        declared_height_estimated(component))))
 
 
 def mark_height_measured(component: dict) -> None:

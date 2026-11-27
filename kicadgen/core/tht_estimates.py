@@ -12,11 +12,22 @@ lengths in mm:
 
     "lead":    {"shape": "round", "diameter_mm": d}
             or {"shape": "flat", "width_mm": w, "thickness_mm": t}
+               each dimension "<x>_mm" may carry its printed limits
+               "<x>_min_mm" and/or "<x>_max_mm" (2026-11-19, optional):
+               {"shape": "round", "diameter_mm": 0.5, "diameter_max_mm": 0.55}
     "sources": {"drill_mm": s, "pad_size": s, "shape": s, "lead": s}
                with s in "read" | "derived" | "estimated"; any key may be missing.
 
-Both are optional: a mapping without them (a project saved before
-2026-11-10) behaves exactly as before, with no mark and no finding.
+All are optional: a mapping without them (a project saved before
+2026-11-10, a lead without limits saved before 2026-11-19) behaves exactly
+as before, with no mark and no finding.
+
+The hole estimated from a terminal is made from its MAXIMUM section when the
+drawing prints it (a lead at the top of its tolerance must still pass), and
+from the nominal otherwise -- then the estimate says that the maximum is
+unknown (`hole_estimate`). The allowance, the drill step and the estimated
+land come from a FABRICATION PROFILE (`core.fab_profiles`), the program's
+former constants being the default profile.
 
 Everything here is pure geometry on declared sections: no part name, no
 package family, no threshold tuned to a component.
@@ -28,49 +39,65 @@ import math
 from typing import NamedTuple, Optional
 
 from ..services.messages import tx
+from .fab_profiles import DEFAULT_PROFILE, FabProfile, resolved_profile
 
-#: Clearance, in mm, between a lead and the hole it goes through when the
-#: hole has to be estimated from the lead: the usual 0.2-0.3 mm of the
-#: project rules for through-hole parts (middle of the range, declared).
-#: The KiCad getting-started guide teaches «largest pin dimension + 0.2 mm»
-#: (docs/reference/kicad9-getting-started-notes.md), the low end of that range.
-LEAD_TO_HOLE_CLEARANCE_MM = 0.25
-#: Copper, in mm, added to an estimated hole DIAMETER for an estimated pad:
-#: a 0.4 mm ring per side. DECLARED HEURISTIC (review G8, 2026-11-03): no
-#: standard is cited for it -- it is a common through-hole design-rule
-#: choice, comfortably above the minimum ring of MIN_ANNULAR_RING_MM
-#: and the usual fabrication allowance, chosen so an estimated pad stays
-#: solderable. It is only ever applied to values already marked ESTIMATED
-#: (a lifted drill, a pad that no longer clears it); a pad diameter read from
-#: the drawing or the manufacturer's land pattern makes it superfluous.
-HOLE_TO_PAD_ANNULUS_MM = 0.8
-#: Smallest copper ring per side, in mm, around a plated hole: the ONE value
-#: used by the extraction (a pad that must be lifted with its hole) and by
-#: the footprint checks (`footprint_checks.check_annular_ring`).
-#: Source, the only one verified: the KiCad «Getting Started» guide (KiCad
-#: 9.0, chapter «Creating New Footprints», paraphrased in
-#: docs/reference/kicad9-getting-started-notes.md) advises a ring of at least
-#: 0.15 mm, preferably larger (0.3 mm in the guide). It is a teaching value,
-#: NOT a KLC rule and NOT a fabrication limit: the KLC publishes no number
-#: for the ring, and no IPC clause was checked for it (an earlier comment
-#: named IPC-7251 without a verified clause: withdrawn). A board house's own
-#: minimum ring would make it superfluous; until then a finding built on it
-#: is a warning that names the guide, never an error.
-MIN_ANNULAR_RING_MM = 0.15
-
-#: Step, in mm, an estimated hole is rounded UP to. DECLARED HEURISTIC: metric
-#: drill sets are commonly stocked in 0.05 mm increments (no standard is
-#: cited for it), so an estimate such as 1.327 mm (a 1 x 0.4 mm blade) names
-#: no tool a fabricator has; rounding UP never removes clearance and adds
-#: less than one step (0.05 mm) to it. It applies only to holes this module
-#: estimates, never to a hole read from the drawing. A drill table of the
-#: chosen board house would make it superfluous.
-ESTIMATED_DRILL_STEP_MM = 0.05
+# The four former constants are the DEFAULT profile's values, kept under
+# their names for the callers that read them (the extraction's notes and the
+# footprint checks). Their sources and caveats now live in one place,
+# `core.fab_profiles.DEFAULT_PROFILE.field_citations`; in short:
+#: Allowance, mm, added to the largest lead section for an estimated hole
+#: (default profile, `lead_hole_allowance_mm`): the usual 0.2-0.3 mm of the
+#: project rules (middle of the range, declared); the KiCad getting-started
+#: guide teaches «largest pin dimension + 0.2 mm», the low end of the range.
+LEAD_TO_HOLE_CLEARANCE_MM = DEFAULT_PROFILE.lead_hole_allowance_mm
+#: Copper, mm, added to an estimated hole DIAMETER for an estimated pad (a
+#: 0.4 mm ring per side; default profile, `pad_annulus_mm`). DECLARED
+#: HEURISTIC (review G8): no standard is cited for it; it is only ever
+#: applied to values already marked ESTIMATED or DERIVED, and a land printed
+#: in the drawing or the manufacturer's land pattern makes it superfluous.
+HOLE_TO_PAD_ANNULUS_MM = DEFAULT_PROFILE.pad_annulus_mm
+#: Smallest copper ring per side, mm, around a plated hole (default profile,
+#: `min_annular_ring_mm`): the KiCad «Getting Started» guide's 0.15 mm, a
+#: teaching value, NOT a KLC rule and NOT a fabrication limit (no IPC clause
+#: was checked). Used by the extraction and by
+#: `footprint_checks.check_annular_ring`; a finding built on it is a warning
+#: that names the guide, never an error.
+MIN_ANNULAR_RING_MM = DEFAULT_PROFILE.min_annular_ring_mm
+#: Step, mm, an ESTIMATED hole is rounded UP to (default profile,
+#: `drill_step_mm`). DECLARED HEURISTIC: metric drill sets are commonly
+#: stocked in 0.05 mm increments (no standard is cited); rounding UP never
+#: removes clearance. Never applied to a hole read from the drawing.
+ESTIMATED_DRILL_STEP_MM = DEFAULT_PROFILE.drill_step_mm
 
 #: Lead section shapes of the data contract.
 LEAD_SHAPES = ("round", "flat")
-#: Dimension keys each lead shape requires, in mm; no other key is accepted.
+#: Dimension keys each lead shape requires, in mm.
 LEAD_FIELDS = {"round": ("diameter_mm",), "flat": ("width_mm", "thickness_mm")}
+#: Suffixes of the optional printed limits of a lead dimension: "diameter_mm"
+#: may carry "diameter_min_mm" and "diameter_max_mm". No other key is accepted.
+LEAD_LIMIT_SUFFIXES = ("_min_mm", "_max_mm")
+
+
+def lead_limit_key(key: str, side: str) -> str:
+    """@brief The key of one printed limit of a lead dimension.
+
+    @param key A dimension key of LEAD_FIELDS, e.g. "width_mm".
+    @param side "min" or "max".
+    @return E.g. "width_max_mm".
+    @throws ValueError When `side` is neither "min" nor "max" or `key` does
+        not end with "_mm".
+    """
+    if side not in ("min", "max") or not key.endswith("_mm"):
+        raise ValueError(f"no limit key for {key!r}, {side!r}")
+    return f"{key[:-3]}_{side}_mm"
+
+
+def _lead_keys(shape: str) -> tuple:
+    """Every key a lead of `shape` may carry, in the order a clean copy writes them."""
+    keys = []
+    for key in LEAD_FIELDS[shape]:
+        keys += [key, lead_limit_key(key, "min"), lead_limit_key(key, "max")]
+    return tuple(keys)
 
 #: Per-pad values whose provenance `sources` may state.
 SOURCE_KEYS = ("drill_mm", "pad_size", "shape", "lead")
@@ -112,16 +139,25 @@ def normalised_lead(raw, number: str = "") -> Optional[dict]:
     """@brief Validate a declared lead section and return a clean copy.
 
     @param raw None, or a mapping {"shape": "round", "diameter_mm": d} or
-        {"shape": "flat", "width_mm": w, "thickness_mm": t}, lengths in mm.
+        {"shape": "flat", "width_mm": w, "thickness_mm": t}, lengths in mm;
+        each dimension may add its printed limits "<x>_min_mm" and/or
+        "<x>_max_mm" (`lead_limit_key`).
     @param number Pin number named in the error message.
     @return None for None (no lead declared); otherwise a new dict with the
-        shape and exactly the dimension keys of that shape, as floats.
+        shape, the dimension keys of that shape and the limits given, as
+        floats, each limit right after its dimension. A lead without limits
+        is exactly the mapping of the program before they existed.
     @throws ValueError When `raw` is not a mapping, the shape is unknown, a
-        required dimension is missing or is not a finite number > 0, or a key
-        outside the contract is present (a typo such as "diametre_mm" must
-        not be dropped in silence: the lead would lose its size).
+        required dimension is missing or is not a finite number > 0, a limit
+        given is not a finite number > 0, a minimum exceeds the nominal or a
+        maximum is below it, or a key outside the contract is present (a
+        typo such as "diametre_mm" must not be dropped in silence: the lead
+        would lose its size).
     @note A flat lead keeps width and thickness as declared: no order between
         them is imposed, and `lead_passes` tries both orientations.
+    @note A limit is never assumed: a dimension without "<x>_max_mm" has no
+        known maximum (`maximum_lead`), it does not get one from a default
+        tolerance.
     """
     if raw is None:
         return None
@@ -131,15 +167,63 @@ def normalised_lead(raw, number: str = "") -> Optional[dict]:
     if not isinstance(shape, str) or shape not in LEAD_SHAPES:
         raise ValueError(tx("pin {number}: forma del terminale non valida: {shape!r}",
                             number=number, shape=shape))
-    fields = LEAD_FIELDS[shape]
-    unknown = sorted(str(key) for key in raw if key != "shape" and key not in fields)
+    allowed = _lead_keys(shape)
+    unknown = sorted(str(key) for key in raw if key != "shape" and key not in allowed)
     if unknown:
         raise ValueError(tx("pin {number}: chiave non ammessa in {name}: {key}",
                             number=number, name="lead", key=", ".join(unknown)))
     clean = {"shape": shape}
-    for key in fields:
-        clean[key] = _positive(raw.get(key), f"lead.{key}", number)
+    for key in LEAD_FIELDS[shape]:
+        nominal = _positive(raw.get(key), f"lead.{key}", number)
+        clean[key] = nominal
+        low_key, high_key = lead_limit_key(key, "min"), lead_limit_key(key, "max")
+        # A null limit states nothing, like an absent one (a saved form may
+        # carry it); only a given value is checked and kept.
+        low = None if raw.get(low_key) is None else _positive(raw[low_key], f"lead.{low_key}", number)
+        high = None if raw.get(high_key) is None else _positive(raw[high_key], f"lead.{high_key}", number)
+        # Structural: a printed limit on the wrong side of its own nominal is
+        # a misread value (or a swapped pair), never a tolerance; the half
+        # KiCad unit absorbs float noise only.
+        if ((low is not None and low > nominal + _KICAD_UNIT_MM / 2)
+                or (high is not None and high < nominal - _KICAD_UNIT_MM / 2)):
+            raise ValueError(tx("pin {number}: limiti di {name} incoerenti con il nominale: "
+                                "{low} / {nominal} / {high}", number=number, name=f"lead.{key}",
+                                low="-" if low is None else low, nominal=nominal,
+                                high="-" if high is None else high))
+        if low is not None:
+            clean[low_key] = low
+        if high is not None:
+            clean[high_key] = high
     return clean
+
+
+def maximum_lead(lead: dict) -> tuple:
+    """@brief The lead at the top of its printed tolerance, and the dimensions whose maximum is unknown.
+
+    @param lead A lead mapping of the data contract (validated here).
+    @return (section, unknown): `section` a lead mapping of the contract
+        WITHOUT limits whose every dimension is its "<x>_max_mm" when given
+        and its nominal otherwise; `unknown` the tuple of dimension keys
+        (LEAD_FIELDS order) that had no maximum -- empty when the whole
+        section is at its maximum.
+    @throws ValueError When the lead is None or out of contract.
+    @note `lead_passes(maximum_lead(lead)[0], ...)` is the worst case a hole
+        must clear; with `unknown` not empty that worst case is not known
+        and must be said so, never filled with an assumed tolerance.
+    """
+    clean = normalised_lead(lead)
+    if clean is None:
+        raise ValueError(tx("pin {number}: lead deve essere un oggetto", number=""))
+    section = {"shape": clean["shape"]}
+    unknown = []
+    for key in LEAD_FIELDS[clean["shape"]]:
+        high = clean.get(lead_limit_key(key, "max"))
+        if high is None:
+            unknown.append(key)
+            section[key] = clean[key]
+        else:
+            section[key] = high
+    return section, tuple(unknown)
 
 
 def normalised_sources(raw, number: str = "") -> Optional[dict]:
@@ -207,31 +291,133 @@ def lead_circumscribed_diameter(lead: dict) -> float:
     return math.hypot(clean["width_mm"], clean["thickness_mm"])
 
 
-def estimated_hole(lead: dict) -> float:
+#: Code of the note of a hole estimated from a lead section whose maximum is
+#: not printed (`HoleEstimate.note_codes`); its values are "number" (pin
+#: number), "keys" (the dimension keys taken at the nominal) and "profile"
+#: (the profile's label, catalog SOURCE text, translated when shown).
+NOTE_HOLE_FROM_NOMINAL = "hole_from_nominal_section"
+
+
+class HoleEstimate(NamedTuple):
+    """@brief A round hole estimated for one lead, mm, and what it was made from.
+
+    @note The notes are kept as codes with their values and translated only
+        when shown (`notes_text`, or the `notes` property in the active
+        language), so a note built before a language change is shown in the
+        new language (review 2026-11-19, L8).
+    """
+    #: Round hole diameter, mm.
+    drill_mm: float
+    #: True when every dimension of the lead was taken at its printed
+    #: maximum; False when at least one was taken at its nominal.
+    from_maximum: bool
+    #: Dimension keys (LEAD_FIELDS) taken at the nominal because their
+    #: maximum is not printed; empty when `from_maximum`.
+    unknown_maximum: tuple
+    #: The profile's stable name (`core.fab_profiles.FabProfile.name`).
+    profile: str
+    #: The notes as ((code, ((key, value), ...)), ...): one
+    #: NOTE_HOLE_FROM_NOMINAL when a maximum is unknown, none otherwise.
+    #: Language-free: plain codes, numbers' text and catalog source texts.
+    note_codes: tuple = ()
+
+    @property
+    def notes(self) -> tuple:
+        """@brief The notes for the user in the active language, translated now.
+
+        @return `notes_text()`: one text when a maximum is unknown, none
+            otherwise.
+        """
+        return self.notes_text()
+
+    def notes_text(self, translate=tx) -> tuple:
+        """@brief The notes translated by `translate` at the moment of the call.
+
+        @param translate The catalog function, `tx(source, **values)`; the
+            active language by default.
+        @return One text per note code, in order. An unknown code (a newer
+            program's note) is left out, never shown as a raw code.
+        """
+        texts = []
+        for code, values in self.note_codes:
+            fields = dict(values)
+            if code == NOTE_HOLE_FROM_NOMINAL:
+                texts.append(translate(
+                    "pin {number}: foro stimato dalla sezione NOMINALE del terminale ({keys}): il massimo "
+                    "non è stampato, quindi il foro non copre la tolleranza del terminale (profilo «{profile}»).",
+                    number=fields.get("number", ""), keys=", ".join(fields.get("keys", ())),
+                    profile=translate(fields.get("profile", ""))))
+        return tuple(texts)
+
+
+def hole_estimate(lead: dict, profile: Optional[FabProfile] = None, number: str = "") -> HoleEstimate:
+    """@brief Round hole, mm, ESTIMATED for a lead whose hole the drawing does not print, with its basis.
+
+    @param lead A lead mapping of the data contract.
+    @param profile The fabrication profile (`core.fab_profiles`); None is
+        the default profile, the program's former constants.
+    @param number Pin number named in the note and in an error message.
+    @return HoleEstimate: the circumscribed diameter of the lead at its
+        MAXIMUM (`maximum_lead`: the diameter, or the diagonal of a flat
+        lead with both sides at their maximum) plus the profile's
+        `lead_hole_allowance_mm`, raised to its `min_drill_mm`, rounded UP
+        to its `drill_step_mm` (a value already on the step within one KiCad
+        unit is kept, not lifted by float noise). A dimension whose maximum
+        is not printed is taken at its nominal and the note says so.
+    @throws ValueError When the lead is out of contract.
+    @throws ProfileNotSelectable When the profile has a value still None
+        (`core.fab_profiles`): no hole is made from a guess.
+    @throws TypeError When `profile` is neither None nor a FabProfile.
+    @note An estimate: the caller marks the pad's "drill_mm" source as
+        «derived» (the lead was read) or «estimated» (the lead was not); the
+        provenance does not change with the maximum, the note does.
+    @note With the default profile and a lead without limits the value is
+        the one of the program before profiles existed, to the bit.
+    """
+    chosen = resolved_profile(profile)
+    section, unknown = maximum_lead(lead)
+    raw = max(lead_circumscribed_diameter(section) + chosen.lead_hole_allowance_mm, chosen.min_drill_mm)
+    step = chosen.drill_step_mm
+    steps = math.ceil((raw - _KICAD_UNIT_MM / 2) / step)
+    codes = ()
+    if unknown:
+        # Codes, not text: translated when shown (`HoleEstimate.notes_text`).
+        codes = ((NOTE_HOLE_FROM_NOMINAL, (("number", str(number)), ("keys", tuple(unknown)),
+                                           ("profile", chosen.label))),)
+    return HoleEstimate(round(steps * step, 6), not unknown, unknown, chosen.name, codes)
+
+
+def estimated_hole(lead: dict, profile: Optional[FabProfile] = None) -> float:
     """@brief Round hole diameter, mm, ESTIMATED for a lead whose hole the drawing does not print.
 
     @param lead A lead mapping of the data contract.
-    @return The circumscribed diameter plus LEAD_TO_HOLE_CLEARANCE_MM,
-        rounded UP to ESTIMATED_DRILL_STEP_MM (a value already on the step
-        within one KiCad unit is kept, not lifted by float noise).
+    @param profile The fabrication profile; None is the default profile.
+    @return `hole_estimate(lead, profile).drill_mm`: the lead's maximum
+        section (its nominal where no maximum is printed) plus the profile's
+        allowance, rounded UP to its drill step.
     @throws ValueError When the lead is out of contract.
-    @note An estimate: the caller marks the pad's "drill_mm" source as
-        «derived» (the lead was read) or «estimated» (the lead was not).
+    @throws ProfileNotSelectable When the profile has a value still None.
+    @throws TypeError When `profile` is neither None nor a FabProfile.
+    @note A caller that shows notes uses `hole_estimate`, which says when
+        the maximum is unknown.
     """
-    raw = lead_circumscribed_diameter(lead) + LEAD_TO_HOLE_CLEARANCE_MM
-    steps = math.ceil((raw - _KICAD_UNIT_MM / 2) / ESTIMATED_DRILL_STEP_MM)
-    return round(steps * ESTIMATED_DRILL_STEP_MM, 6)
+    return hole_estimate(lead, profile).drill_mm
 
 
-def estimated_pad_diameter(hole_mm: float) -> float:
+def estimated_pad_diameter(hole_mm: float, profile: Optional[FabProfile] = None) -> float:
     """@brief Round pad diameter, mm, ESTIMATED for a hole when the drawing prints no land.
 
     @param hole_mm Hole diameter, mm (finite, > 0).
-    @return `hole_mm` plus HOLE_TO_PAD_ANNULUS_MM (a declared heuristic: a
-        0.4 mm ring per side), rounded to KiCad's 1 nm resolution.
+    @param profile The fabrication profile; None is the default profile.
+    @return `hole_mm` plus the profile's `pad_annulus_mm` (default profile:
+        0.8 mm, a declared heuristic of a 0.4 mm ring per side), rounded to
+        KiCad's 1 nm resolution.
     @throws ValueError When the hole is not a finite number > 0.
+    @throws ProfileNotSelectable When the profile has a value still None.
+    @throws TypeError When `profile` is neither None nor a FabProfile.
     """
-    return round(_positive(hole_mm, "drill_mm", "") + HOLE_TO_PAD_ANNULUS_MM, 6)
+    chosen = resolved_profile(profile)
+    return round(_positive(hole_mm, "drill_mm", "") + chosen.pad_annulus_mm, 6)
 
 
 class EstimatedPad(NamedTuple):
@@ -242,21 +428,51 @@ class EstimatedPad(NamedTuple):
     pad_diameter_mm: float
 
 
-def estimated_round_pad(lead: dict) -> EstimatedPad:
+class RoundPadEstimate(NamedTuple):
+    """@brief The round hole and round pad estimated for one lead, mm, with the basis of the hole."""
+    #: Round hole diameter, mm (`hole_estimate`).
+    drill_mm: float
+    #: Round pad diameter, mm (`estimated_pad_diameter`).
+    pad_diameter_mm: float
+    #: The hole estimate itself: maximum known or not, profile, notes.
+    hole: HoleEstimate
+
+
+def round_pad_estimate(lead: dict, profile: Optional[FabProfile] = None,
+                       number: str = "") -> RoundPadEstimate:
+    """@brief The round hole and round pad ESTIMATED for a lead with a profile, and the hole's basis.
+
+    @param lead A lead mapping of the data contract.
+    @param profile The fabrication profile; None is the default profile.
+    @param number Pin number named in the notes.
+    @return RoundPadEstimate(drill_mm, pad_diameter_mm, hole): the values of
+        `estimated_round_pad` and the `HoleEstimate` (notes included).
+    @throws ValueError When the lead is out of contract.
+    @throws ProfileNotSelectable When the profile has a value still None.
+    @throws TypeError When `profile` is neither None nor a FabProfile.
+    """
+    hole = hole_estimate(lead, profile, number)
+    return RoundPadEstimate(hole.drill_mm, estimated_pad_diameter(hole.drill_mm, profile), hole)
+
+
+def estimated_round_pad(lead: dict, profile: Optional[FabProfile] = None) -> EstimatedPad:
     """@brief The round hole and the round pad ESTIMATED for a lead, by the one rule of every run.
 
     @param lead A lead mapping of the data contract.
+    @param profile The fabrication profile; None is the default profile.
     @return EstimatedPad(drill_mm, pad_diameter_mm): `estimated_hole(lead)`
         and `estimated_pad_diameter` of that hole. The pad is a circle of
         that diameter (`pad_length_mm` = `pad_width_mm` = pad_diameter_mm).
     @throws ValueError When the lead is out of contract.
+    @throws ProfileNotSelectable When the profile has a value still None.
+    @throws TypeError When `profile` is neither None nor a FabProfile.
     @note The pad is round also for a flat blade: a round hole on its
         diagonal is the one hole every fabricator drills, while a slot is a
         choice (cost, minimum slot width) the data cannot make. A slot or a
         land printed in the drawing replaces the estimate.
     """
-    hole = estimated_hole(lead)
-    return EstimatedPad(hole, estimated_pad_diameter(hole))
+    hole = estimated_hole(lead, profile)
+    return EstimatedPad(hole, estimated_pad_diameter(hole, profile))
 
 
 def _rectangle_fits_stadium(along: float, across: float, length: float, width: float) -> bool:
@@ -302,8 +518,12 @@ def lead_passes(lead: dict, drill_mm: float, drill_length_mm: Optional[float] = 
         when NEITHER fits: a blade drawn across its slot is not detected. A
         declared lead angle in the schema would close this.
     @note No clearance is asked here: «passes» means «is not impossible».
-        Whether the play is comfortable is LEAD_TO_HOLE_CLEARANCE_MM's
-        business, applied only to estimates.
+        Whether the play is comfortable is the fabrication profile's
+        business (`lead_hole_allowance_mm`), applied only to estimates.
+    @note The lead's NOMINAL section is judged, as before the limits
+        existed; the worst case at the top of the tolerance is
+        `lead_passes(maximum_lead(lead)[0], ...)`, whose second element
+        names the dimensions whose maximum is unknown.
     """
     clean = normalised_lead(lead)
     if clean is None:

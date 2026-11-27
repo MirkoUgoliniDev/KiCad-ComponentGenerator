@@ -42,11 +42,41 @@ STATE_KEYS = ('drawings', 'texts', 'pad_overrides', 'package_pins')
 #: Keys added after the first recovery files were written, in the ORDER they
 #: were added (package_body: the body size edited from the preview's
 #: dimensions, 2026-11-03; anchor: the footprint anchor moved with «Sposta
-#: ancora» («Move anchor», 2026-11-09)). A file without them is still a
+#: ancora» («Move anchor», 2026-11-09); package_exposed_pads: the
+#: exposed-pad treatments, `PackageGeometry.exposed_pads` as a list of
+#: `ExposedPadTreatment` mappings or null, 2026-11-19). A file without them is still a
 #: complete state: the missing key takes the applied value, so a crash draft
 #: written by an earlier version is offered. A new key is APPENDED here: the
 #: order is what `_baseline_forms` relies on to tell which version wrote a file.
-OPTIONAL_STATE_KEYS = ('package_body', 'anchor')
+OPTIONAL_STATE_KEYS = ('package_body', 'anchor', 'package_exposed_pads')
+
+#: Keys that BIND a draft to the package it was made on, added 2026-11-19
+#: (package_identity: `MainWindow._package_identity`, the frame and family of
+#: the package, which no footprint edit changes; review H2). Kept by the
+#: reader. Unlike OPTIONAL_STATE_KEYS they are completed from the applied
+#: state only for the current-draft file, which the fingerprint of that
+#: applied state already binds; a KEPT draft is bound to no applied state, so
+#: the applied value would bind it by assumption: it stays without the key
+#: and the caller judges it by the earlier rule.
+BINDING_KEYS = ('package_identity',)
+
+#: Keys that record what a KEPT draft was made ON, added 2026-11-19 round 4
+#: (applied_pads: the fingerprint of the applied package pads when the
+#: draft was moved into KEPT_DRAFTS_FILE, `MainWindow._applied_pads_digest`;
+#: review M5). Kept by the reader, never completed from any state: a kept
+#: draft is bound to no applied state, so the stamp is the only witness of
+#: the pads it was made on, and a draft without it (written before it
+#: existed) is simply not judged by it. The current-draft file never
+#: carries it (its fingerprint binds it to the applied state already).
+STAMP_KEYS = ('applied_pads',)
+
+#: Keys of ONE pin mapping of "package_pins" added after the first recovery
+#: files were written (overrides: the pad's KiCad local overrides,
+#: `core.package_geometry.PinSpec.overrides`, 2026-11-18). The state is
+#: `dataclasses.asdict` of each pin, so every version writes all the keys it
+#: knows, null when unset: a file whose pins lack one of these was written
+#: before the key existed, never edited it and means null.
+OPTIONAL_PIN_KEYS = ('overrides',)
 
 #: Size bound of a recovery file read back (same bound as the symbol's).
 MAX_DRAFT_BYTES = 2000000
@@ -90,10 +120,11 @@ def _read_json(path):
 
 
 def _valid_state(draft):
-    """The draft restricted to STATE_KEYS and the OPTIONAL_STATE_KEYS it has, or None when it is not a complete state mapping."""
+    """The draft restricted to STATE_KEYS and the OPTIONAL_STATE_KEYS / BINDING_KEYS / STAMP_KEYS it has, or None when it is not a complete state mapping."""
     if not isinstance(draft, dict) or any(key not in draft for key in STATE_KEYS):
         return None
-    return {key: draft[key] for key in STATE_KEYS + OPTIONAL_STATE_KEYS if key in draft}
+    return {key: draft[key] for key in STATE_KEYS + OPTIONAL_STATE_KEYS + BINDING_KEYS + STAMP_KEYS
+            if key in draft}
 
 
 def _baseline_forms(baseline, draft):
@@ -109,13 +140,57 @@ def _baseline_forms(baseline, draft):
     missing an earlier key but holding a later one, so that file is bound to
     the full form only (review 2026-11-09: a fixed list of two forms refused
     every draft of the version before the newest key).
+
+    The pin mappings follow the same reasoning (`OPTIONAL_PIN_KEYS`): a draft
+    whose pins lack a pin key was bound to a baseline whose pins lacked it
+    too, so each form is also accepted with those keys taken out of the
+    baseline's pins -- only when the baseline holds null there, the one
+    value an older version could have meant.
+
+    A draft without a BINDING_KEYS key was written before it existed, by a
+    writer whose baseline lacked it too: the forms are those of the baseline
+    without it.
     """
-    forms = [fingerprint(baseline)]
+    if isinstance(baseline, dict) and isinstance(draft, dict):
+        unbound = [key for key in BINDING_KEYS if key not in draft]
+        if unbound:
+            baseline = {key: value for key, value in baseline.items() if key not in unbound}
+    states = [baseline]
     if isinstance(baseline, dict) and isinstance(draft, dict):
         missing = [key for key in OPTIONAL_STATE_KEYS if key not in draft]
         if missing and tuple(missing) == OPTIONAL_STATE_KEYS[len(OPTIONAL_STATE_KEYS) - len(missing):]:
-            forms.append(fingerprint({key: value for key, value in baseline.items() if key not in missing}))
-    return forms
+            states.append({key: value for key, value in baseline.items() if key not in missing})
+        absent = _absent_pin_keys(draft)
+        if absent:
+            states.extend(older for older in (_without_pin_keys(state, absent) for state in list(states))
+                          if older is not None)
+    return [fingerprint(state) for state in states]
+
+
+def _pin_mappings(state):
+    """The pin mappings of a state's "package_pins"; [] when it has none or they are not mappings."""
+    pins = state.get('package_pins') if isinstance(state, dict) else None
+    if not isinstance(pins, list) or not all(isinstance(pin, dict) for pin in pins):
+        return []
+    return pins
+
+
+def _absent_pin_keys(draft):
+    """The OPTIONAL_PIN_KEYS that NO pin of the draft holds: the draft was written before they existed."""
+    pins = _pin_mappings(draft)
+    return tuple(key for key in OPTIONAL_PIN_KEYS if pins and all(key not in pin for pin in pins))
+
+
+def _without_pin_keys(state, keys):
+    """`state` with `keys` removed from every pin, as an older version wrote it; None when a pin sets one.
+
+    A pin holding a non-null value for such a key describes a state the
+    older version could not have fingerprinted: no older form exists.
+    """
+    pins = _pin_mappings(state)
+    if not pins or any(pin.get(key) is not None for pin in pins for key in keys):
+        return None
+    return {**state, 'package_pins': [{k: v for k, v in pin.items() if k not in keys} for pin in pins]}
 
 
 def complete_state(draft, baseline):
@@ -130,11 +205,19 @@ def complete_state(draft, baseline):
         the current state when it holds no other edit (L8: a kept draft
         without ``package_body`` never equalled the state and was offered
         forever).
+    @note Every pin mapping of a draft whose pins all lack a key of
+        `OPTIONAL_PIN_KEYS` gains it as null, for the same reason.
     """
     if isinstance(draft, dict) and isinstance(baseline, dict):
         for key in OPTIONAL_STATE_KEYS:
             if key not in draft and key in baseline:
                 draft[key] = baseline[key]
+    # A pin written before an OPTIONAL_PIN_KEYS key existed means null for
+    # it: completed so an old draft compares equal to a current state that
+    # sets nothing there (pin by pin, there is no applied value to copy:
+    # the draft's pins are its own list).
+    for key in _absent_pin_keys(draft):
+        draft['package_pins'] = [{**pin, key: None} for pin in draft['package_pins']]
     return draft
 
 
@@ -172,6 +255,12 @@ def load_footprint_draft(path, baseline):
     if draft is None or data.get('baseline') not in _baseline_forms(baseline, draft):
         return None
     complete_state(draft, baseline)
+    if isinstance(baseline, dict):
+        # Bound by the fingerprint: the draft was made on THIS applied state,
+        # so its package is the applied one (BINDING_KEYS).
+        for key in BINDING_KEYS:
+            if key not in draft and key in baseline:
+                draft[key] = baseline[key]
     return None if draft == baseline else draft
 
 

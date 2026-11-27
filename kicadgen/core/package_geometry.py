@@ -7,12 +7,15 @@ seen from the top, i.e. in the same system KiCad uses.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 import math
 from typing import Optional, Sequence
-from .footprint import require_kicad_reach, same_kicad_length, validate_pad_number
+from .exposed_pad import normalised_exposed_pads
+from .footprint import (LocalOverrides, normalised_overrides, require_kicad_reach, same_kicad_length,
+                        validate_pad_number)
 from .output_names import validate_output_name
 from .tht_estimates import normalised_lead, normalised_sources
+from .tolerances import TerminalDimensions
 from ..services.messages import tx
 
 
@@ -88,7 +91,10 @@ class PinSpec:
     #: {"shape": "round", "diameter_mm": d} or {"shape": "flat", "width_mm": w,
     #: "thickness_mm": t} (`core.tht_estimates`). None when the drawing does
     #: not quote it, and for every project saved before 2026-11-10. Each pin
-    #: has its own: one part may mix round pins and flat blades.
+    #: has its own: one part may mix round pins and flat blades. Each
+    #: dimension may carry its printed limits, e.g. "diameter_max_mm"
+    #: (`tht_estimates.lead_limit_key`, 2026-11-19): absent, they are not
+    #: known, never assumed.
     lead: Optional[dict] = None
     #: How the terminal sits in its hole, as the document states it:
     #: "clearance" (it passes freely) or "press_fit" (pressed in, the hole
@@ -102,6 +108,15 @@ class PinSpec:
     #: no finding, as before the provenance existed. Never written to the
     #: .kicad_mod; the footprint checks read it from the `Pad`.
     sources: Optional[dict] = None
+    #: KiCad's local overrides of this pad, WRITTEN to the .kicad_mod
+    #: (`core.footprint.LocalOverrides`: solder mask margin, solder paste
+    #: margin and ratio, clearance, zone connection, thermal relief spoke
+    #: width and gap). None, the default and every project saved before
+    #: 2026-11-18, sets none: the pad inherits from the footprint
+    #: (`PackageGeometry.overrides`) and the board. A mapping (the saved
+    #: form) is accepted and converted. Always the USER's declaration: no
+    #: reading or estimate fills it, so `sources` has no entry for it.
+    overrides: Optional[LocalOverrides] = None
 
     def __post_init__(self) -> None:
         """@brief Normalise the shape and take private copies of `lead` and `sources`.
@@ -111,12 +126,20 @@ class PinSpec:
             empty `sources` becomes None), so the frozen pin does not share a
             dict with its caller. Values out of contract are left as given
             for `validate`, which refuses them: construction never raises.
+        @note `overrides` given as a mapping becomes a `LocalOverrides`, and
+            an empty one becomes None (one form for «no override», so pins
+            that write the same pad compare equal); a mapping out of
+            contract is left for `validate` too.
         """
         for name, normalise in (("lead", normalised_lead), ("sources", normalised_sources)):
             try:
                 object.__setattr__(self, name, normalise(getattr(self, name), str(self.number)))
             except ValueError:
                 pass
+        try:
+            object.__setattr__(self, "overrides", LocalOverrides.from_mapping(self.overrides))
+        except (ValueError, TypeError):
+            pass
         self._circle_with_two_sides_is_an_oval()
 
     def __hash__(self) -> int:
@@ -128,7 +151,11 @@ class PinSpec:
         """
         return hash((self.number, self.x_mm, self.y_mm, self.pad_length_mm, self.pad_width_mm, self.side,
                      self.name, self.pad_type, self.shape, self.rotation_deg, self.drill_mm,
-                     self.drill_length_mm, self.lead_fit))
+                     self.drill_length_mm, self.lead_fit,
+                     # A `LocalOverrides` is frozen and hashable; a mapping
+                     # left out of contract (`__post_init__`) is not, and
+                     # stays out like the two dicts.
+                     self.overrides if isinstance(self.overrides, LocalOverrides) else None))
 
     def _circle_with_two_sides_is_an_oval(self) -> None:
         """@brief Turn a "circle" with two different sides into the "oval" KiCad would need.
@@ -181,6 +208,9 @@ class PinSpec:
             `core.tht_estimates` (known shape and words, finite positive
             sizes, no unknown key); `lead_fit` is None, "clearance" or
             "press_fit".
+        @note `overrides` must follow `core.footprint.LocalOverrides.validate`
+            at pad level (finite margins and ratio, clearance >= 0, thermal
+            values > 0, a known zone connection, no unknown field).
         """
         if self.lead_fit not in LEAD_FITS:
             raise ValueError(tx("pin {number}: montaggio del terminale non valido: {fit}",
@@ -231,6 +261,9 @@ class PinSpec:
         # left such a value as it was given).
         normalised_lead(self.lead, str(self.number))
         normalised_sources(self.sources, str(self.number))
+        # The local overrides, with the pad-level contract (ranges, known
+        # zone connection): refused here, before a file is built.
+        normalised_overrides(self.overrides, "pad", str(self.number))
 
     def hole_sizes(self) -> Optional[tuple]:
         """@brief The hole as (size along the pad length, size along the pad width), mm, or None.
@@ -273,13 +306,53 @@ class PackageGeometry:
     #: structural checks that the lands lie under the body edge by design
     #: (package_doubts); "unknown" when the drawing does not show it.
     lead_form: str = "unknown"
+    #: Footprint-level local overrides, WRITTEN to the .kicad_mod
+    #: (`core.footprint.LocalOverrides` or its saved mapping form): solder
+    #: mask margin, solder paste margin and ratio, clearance, zone
+    #: connection, inherited by every pad without its own
+    #: (`PinSpec.overrides`). None, the default and every project saved
+    #: before 2026-11-18, sets none. The thermal fields are pad-only.
+    overrides: Optional[LocalOverrides] = None
+    #: The package's dimensions with their printed limits, by role
+    #: (`core.tolerances.TerminalDimensions`: span, body, terminal width and
+    #: length, pitch, height, standoff, exposed pad, pull-back, lead section;
+    #: min / nom / max in mm, a tolerance never assumed), or its saved
+    #: mapping form. None, the default and every project saved before
+    #: 2026-11-19, declares none. ANALYSED data (a reading of the document
+    #: or the user's typing), never written to the .kicad_mod; X and Y roles
+    #: are on the source frame of the pad coordinates.
+    terminal_dimensions: Optional[TerminalDimensions] = None
+    #: The user's exposed-pad treatments (`core.exposed_pad.ExposedPadTreatment`,
+    #: or their saved mappings): paste windows, thermal vias and a back copy
+    #: of the land, keyed by the EP's pad number and naming its lands among
+    #: the SMD pads of that number (`ExposedPadTreatment.lands`; a pad that
+    #: only shares the number is not treated), WRITTEN to the .kicad_mod by
+    #: `generators.package.build_package` as extra pads after the pins'.
+    #: None, the default and every project saved before 2026-11-19, declares
+    #: none and the file is the one written before the field existed. Always
+    #: the USER's declaration: never read from a document, so out of
+    #: `analysed_geometry_mapping` and refused from analysis answers.
+    exposed_pads: Optional[tuple] = None
 
     def validate(self) -> None:
         """@brief Validate the object against its supported contract.
 
         @throws ValueError When the name is not a plain file name
             (`core.output_names`), a field is out of contract, two pads
-            overlap, or pads sharing a number declare different pin names.
+            overlap, pads sharing a number declare different pin names, the
+            footprint-level `overrides` are out of contract
+            (`core.footprint.LocalOverrides.validate`, level "footprint"),
+            or `terminal_dimensions` is out of contract
+            (`core.tolerances.TerminalDimensions`), or `exposed_pads` is out
+            of contract (`core.exposed_pad.normalised_exposed_pads`) or
+            names a number that no SMD pad of the geometry carries, or a
+            land ordinal (`ExposedPadTreatment.lands`) beyond the SMD pads
+            carrying that number.
+        @note `overrides` given as a mapping is replaced by its
+            `LocalOverrides` (None when empty), in place; so is
+            `terminal_dimensions` by its `TerminalDimensions` (None when it
+            declares no role), and `exposed_pads` by a tuple of validated
+            `ExposedPadTreatment` (None when empty).
         @note Several pads may share one number, as KiCad allows (a thermal
             pad split into several lands, several GND pads): they are the same
             electrical pin. What is refused is a shared number with
@@ -316,6 +389,11 @@ class PackageGeometry:
             value = getattr(self, key)
             if value is not None:
                 _finite(value, key, True)
+        # One stored form, validated at footprint level (no thermal fields).
+        self.overrides = normalised_overrides(self.overrides, "footprint")
+        # One stored form for the toleranced dimensions: None when nothing
+        # is declared, so an empty mapping saves and hashes like no field.
+        self.terminal_dimensions = TerminalDimensions.from_mapping(self.terminal_dimensions)
         # The model exists to describe explicit pads: without pads there is no
         # footprint to write, and an empty .kicad_mod would pass as valid.
         if not self.pins:
@@ -344,6 +422,23 @@ class PackageGeometry:
             # rectangles (QFN) keep their rotated outline.
             outlines.append((pin, pad_copper_shape(pin)))
         _raise_first_overlap(outlines)
+        # The exposed-pad treatments, in their one stored form; each must
+        # name the number of at least one SMD land, the pad it treats, and
+        # every land ordinal it lists must name one of those lands.
+        self.exposed_pads = normalised_exposed_pads(self.exposed_pads)
+        if self.exposed_pads:
+            counts: dict = {}
+            for pin in self.pins:
+                if pin.pad_type == "smd":
+                    counts[str(pin.number)] = counts.get(str(pin.number), 0) + 1
+            for treatment in self.exposed_pads:
+                if treatment.number not in counts:
+                    raise ValueError(tx("Pad esposto {number}: nessun pad SMD ha questo numero.",
+                                        number=treatment.number))
+                if treatment.lands is not None and treatment.lands[-1] >= counts[treatment.number]:
+                    raise ValueError(tx("Pad esposto {number}: il trattamento nomina la parte {ordinal}, ma i pad "
+                                        "SMD con questo numero sono {count}.", number=treatment.number,
+                                        ordinal=treatment.lands[-1] + 1, count=counts[treatment.number]))
 
     def body_frame_offset(self) -> tuple:
         """@brief Point of the pad coordinates taken as the body centre, mm.
@@ -429,6 +524,9 @@ class PackageGeometry:
                 # The terminal, its fit and the provenance belong to the pad,
                 # whatever the view it is seen from.
                 lead=pin.lead, lead_fit=pin.lead_fit, sources=pin.sources,
+                # So do the local overrides: margins and clearances are
+                # scalars per side, unchanged by a rotation or a mirror.
+                overrides=pin.overrides,
             ))
         return result
 
@@ -762,16 +860,68 @@ def mark_user_verified(pin: PinSpec) -> PinSpec:
     return replace(pin, sources=sources or None)
 
 
+def analysed_geometry_mapping(geometry: PackageGeometry) -> dict:
+    """@brief A geometry as the ANALYSIS sees it, for hashing: every field but the local overrides.
+
+    @param geometry The package geometry (not modified).
+    @return `dataclasses.asdict(geometry)` without the key "overrides" of
+        the package and of each pin, without "exposed_pads" (the user's
+        exposed-pad treatments, a declaration like the overrides), and
+        without "terminal_dimensions" when it is None; a new mapping,
+        JSON-compatible as far as `asdict` is.
+    @note The local overrides (`PackageGeometry.overrides`,
+        `PinSpec.overrides`) are the USER's declarations, never analysed
+        data: a key derived from this mapping identifies what a document or
+        a photo gave, so it does not change when an override is set, and
+        for a geometry without overrides it is exactly the `asdict` of the
+        program before they existed (2026-11-18), keys and order included.
+        Pure.
+    @note `terminal_dimensions` IS analysed data (a reading of the printed
+        limits, to come with the extraction schema): when present it is in
+        the mapping, so a different reading of the limits is a different
+        analysis and a saved doubt answer about the old one is asked again.
+        When None -- every geometry before the field existed (2026-11-19)
+        and every geometry whose reading gave no limit -- the key is
+        dropped, so the mapping, and every key hashed from it, is exactly
+        the one of the program before the field existed.
+    @note A lead's printed limits ("<x>_max_mm") are in the pin's `lead`
+        mapping only when given: a lead without them is the same mapping as
+        before they existed, and a lead with them is a different analysis.
+    """
+    data = asdict(geometry)
+    data.pop("overrides", None)
+    # The user's paste windows and thermal vias (2026-11-19): a declaration,
+    # never analysed data, so setting them asks no doubt again.
+    data.pop("exposed_pads", None)
+    if data.get("terminal_dimensions") is None:
+        data.pop("terminal_dimensions", None)
+    for pin in data.get("pins") or ():
+        if isinstance(pin, dict):
+            pin.pop("overrides", None)
+    return data
+
+
 def package_from_mapping(data: dict) -> PackageGeometry:
     """@brief Build and validate a PackageGeometry from the AI tool JSON; raise ValueError when invalid.
 
     @param data The decoded JSON object returned by the AI tool: package
         fields plus a `pins` list of pad dicts (number, x_mm, y_mm,
         pad_length_mm, pad_width_mm and the optional side, name, pad_type,
-        shape, rotation_deg, drill_mm, drill_length_mm, lead, sources). A
-        null `mirrored` means «not mirrored», a null `lead_form` means «not
-        observed»; a missing or null `lead` or `sources` means «not
-        declared» (every project saved before 2026-11-10).
+        shape, rotation_deg, drill_mm, drill_length_mm, lead, sources,
+        overrides). A null `mirrored` means «not mirrored», a null
+        `lead_form` means «not observed»; a missing or null `lead` or
+        `sources` means «not declared» (every project saved before
+        2026-11-10). A missing or null `overrides`, of the package or of a
+        pin, sets no local override (every project saved before 2026-11-18);
+        otherwise it is the mapping of `core.footprint.LocalOverrides`. A
+        missing or null `terminal_dimensions` declares no toleranced
+        dimension (every project saved before 2026-11-19); otherwise it is
+        the saved form {"roles": {...}} or a plain {role: {min_mm, nom_mm,
+        max_mm, ...}} (`core.tolerances.TerminalDimensions.from_mapping`).
+        A missing or null `exposed_pads` declares no exposed-pad treatment
+        (every project saved before 2026-11-19); otherwise it is the list of
+        `core.exposed_pad.ExposedPadTreatment` mappings `asdict` wrote. An
+        AI answer never carries it (`datasheet_extractor._USER_ONLY_KEYS`).
     @return The validated PackageGeometry.
     @throws ValueError When `data` is not an object, a pin's `number` is
         null, or the resulting geometry does not validate (see
@@ -802,6 +952,10 @@ def package_from_mapping(data: dict) -> PackageGeometry:
         # of the pad's values; absent or null states nothing. Optional
         # (2026-11-14): how the terminal sits in its hole.
         lead=p.get("lead"), lead_fit=p.get("lead_fit"), sources=p.get("sources"),
+        # Optional (2026-11-18): the pad's local overrides as
+        # `dataclasses.asdict` or `LocalOverrides.to_dict` wrote them;
+        # absent, null or all-null sets none.
+        overrides=p.get("overrides"),
     ) for p in raw_pins]
     geometry = PackageGeometry(
         name=str(data.get("name") or "Package"),
@@ -815,6 +969,14 @@ def package_from_mapping(data: dict) -> PackageGeometry:
         confidence=data.get("confidence", "low"), needs_review=data.get("needs_review", True), pins=pins,
         # Optional, added 2026-10-15: absent or null means «not observed».
         lead_form="unknown" if data.get("lead_form") is None else data.get("lead_form"),
+        # Optional, added 2026-11-18: footprint-level local overrides.
+        overrides=data.get("overrides"),
+        # Optional, added 2026-11-19: dimensions with their printed limits;
+        # absent or null declares none (validate normalises the form).
+        terminal_dimensions=data.get("terminal_dimensions"),
+        # Optional, added 2026-11-19: the user's exposed-pad treatments;
+        # absent or null declares none (validate normalises the form).
+        exposed_pads=data.get("exposed_pads"),
     )
     geometry.validate()
     return geometry

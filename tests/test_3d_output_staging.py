@@ -26,19 +26,19 @@ from kicadgen.cad3d.step_generator import Cad3DError, staging_path
 from kicadgen.services.kicad_library import (
     KiCadLibraryError, discover_component_artifacts, step_file_is_complete,
 )
+from tests.fake_step import FREECAD_STEP, product_names
 
 CAD_DIR = Path(__file__).resolve().parents[1] / "kicadgen" / "cad3d"
 NAME = "Demo"
 
-#: Minimal STEP accepted by colorize_step (two solids) and by the trailer check.
-COMPLETE_STEP = (
-    "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n"
-    "#1 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) );\n"
-    "#10 = MANIFOLD_SOLID_BREP('Body',#11);\n"
-    "#11 = CLOSED_SHELL('',());\n"
-    "ENDSEC;\nEND-ISO-10303-21;\n"
-)
-TRUNCATED_STEP = COMPLETE_STEP[: COMPLETE_STEP.index("#11")]
+#: STEP shaped like a FreeCAD export (one solid): accepted by the trailer
+#: check, by colorize_step and by the identity labelling, so a complete run
+#: of the fake child is clean, as a real one.
+#: CONTRACT CHANGED 2026-11-18: the run also names the model after its
+#: component; the stand-in with an empty header was refused by that step and
+#: added a warning to every run.
+COMPLETE_STEP = FREECAD_STEP
+TRUNCATED_STEP = COMPLETE_STEP[: COMPLETE_STEP.index("CLOSED_SHELL")]
 
 #: Fake freecadcmd. It honours the staging protocol of the real child unless
 #: `direct` is set (a child that writes straight to the final names), and
@@ -134,6 +134,10 @@ def test_successful_run_publishes_all_three_new_outputs(monkeypatch, tmp_path):
     assert result["mesh_path"] == mesh
     assert "'OLD'" not in step.read_text(encoding="utf-8")
     assert "STYLED_ITEM" in step.read_text(encoding="utf-8")
+    # ... and named after its component: the root product, not the piece.
+    assert product_names(step.read_text(encoding="utf-8")) == [
+        (f"'{NAME}'", f"'{NAME}'"), ("'Body'", "'Body'")]
+    assert result["warnings"] == [], "a complete run of the fake child is clean"
     assert step_file_is_complete(step)
     assert wrl.read_text(encoding="utf-8").endswith("NEW")
     assert "old" not in mesh.read_text(encoding="utf-8")
@@ -196,7 +200,8 @@ def test_cancel_before_launch_keeps_the_previous_outputs(tmp_path):
 
 def test_colorize_failure_keeps_the_complete_uncoloured_step(monkeypatch, tmp_path):
     """The in-place colouring goes through a staging file: if publishing it
-    fails, the STEP exported by FreeCAD is intact and a warning says so."""
+    fails, the STEP exported by FreeCAD is intact and a warning says so. The
+    identity labelling publishes the same way, so it reports its own."""
     out = tmp_path / "out"
     _arm_child(monkeypatch, tmp_path)
 
@@ -207,7 +212,10 @@ def test_colorize_failure_keeps_the_complete_uncoloured_step(monkeypatch, tmp_pa
     result = _run(out)
     text = _outputs(out)[0].read_text(encoding="utf-8")
     assert text == COMPLETE_STEP
-    assert result["warnings"]
+    # One warning per rewrite that could not be published, each naming its own.
+    assert len(result["warnings"]) == 2
+    assert "senza colori" in result["warnings"][0] and "locked" in result["warnings"][0]
+    assert "nomi predefiniti" in result["warnings"][1] and "locked" in result["warnings"][1]
     assert _staged_leftovers(out) == []
 
 

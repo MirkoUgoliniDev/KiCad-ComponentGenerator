@@ -683,7 +683,13 @@ def test_a_deeply_nested_recovery_file_never_blocks_the_project(window, tmp_path
 
 
 def test_malformed_recovered_pins_keep_the_open_package_pads(project):
-    """Recovery values are re-validated: bad pins never reach the package."""
+    """Recovery values are re-validated: bad pins never reach the package.
+
+    CONTRACT CHANGED (review 2026-11-19, H2): the draft whose pads are left
+    out is no longer consumed in silence. Its other values are still
+    recovered, the log says why its pads were not, and the draft stays
+    offered («Scarta bozza» retires it).
+    """
     window, _generations = project
     state = window._footprint_state_json(window._applied_footprint_state())
     pins = list(window.package_geometry.pins)
@@ -692,9 +698,21 @@ def test_malformed_recovered_pins_keep_the_open_package_pads(project):
         save_footprint_draft(_recovery(window), state, draft)
         _crash_and_reopen(window)
         assert window._fp_recoverable is not None
-        window.recover_footprint_draft()
+        logs = []
+        window._append_log = logs.append            # the instance attribute shadows the method
+        try:
+            window.recover_footprint_draft()
+        finally:
+            del window._append_log
         assert list(window.package_geometry.pins) == pins
         assert window.footprint_drawings == validate_footprint_drawings([record()])
+        assert any("non sono stati ripresi" in line for line in logs), "said, never silent"
+        offered = window._fp_recoverable
+        # The reader completes a pin mapping with the pin keys added since
+        # (`OPTIONAL_PIN_KEYS`, null): compared without them.
+        assert offered is not None and [
+            {k: v for k, v in pin.items() if k != "overrides"} if isinstance(pin, dict) else pin
+            for pin in offered["package_pins"]] == bad, "the draft with its pads is still offered"
         window.discard_footprint_draft()
 
 

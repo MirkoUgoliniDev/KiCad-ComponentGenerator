@@ -14,8 +14,10 @@ from tests.test_photo_inventory_gui import gui  # noqa: F401 - window fixture
 
 # «reference» 2026-11-06, «Dwgs.User» 2026-11-08 (plan B6); the back layers after their front
 # twins and one «zones» row for the keepout zones 2026-11-09 (plan F1, F4).
-LAYER_KEYS = ("reference", "pads", "holes", "F.SilkS", "B.SilkS", "F.Fab", "B.Fab", "F.CrtYd", "Cmts.User",
-              "Dwgs.User", "zones", "texts", "numbers", "dimensions")
+# CONTRACT CHANGED (item 11, 2026-11-19): «F.Paste» added after «holes», the
+# paste windows of an exposed pad are drawn as paste on their own layer.
+LAYER_KEYS = ("reference", "pads", "holes", "F.Paste", "F.SilkS", "B.SilkS", "F.Fab", "B.Fab", "F.CrtYd",
+              "Cmts.User", "Dwgs.User", "zones", "texts", "numbers", "dimensions")
 
 
 def _tagged(window, tag):
@@ -223,9 +225,10 @@ def _thin_ring(window):
 
 
 def test_every_group_of_the_side_panel_starts_collapsed(window):  # noqa: F811
-    """Positive: «Layer», «Disegno», «Proprietà» and «Controlli» start closed."""
+    """Positive: «Layer», «Disegno», «Proprietà», «Controlli» and «IPC-7351» start closed."""
     groups = _groups(window)
-    assert set(groups) == {"Layer", "Disegno", "Proprietà", "Controlli"}
+    # CONTRACT CHANGED (item 25, 2026-11-19): the «IPC-7351» group joins the column, closed too.
+    assert set(groups) == {"Layer", "Disegno", "Proprietà", "Controlli", "IPC-7351"}
     assert not any(group.isExpanded() for group in groups.values())
 
 

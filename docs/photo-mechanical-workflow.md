@@ -210,7 +210,7 @@ confronta con il riferimento solo la foto annotata.
 # Offline, richiede FreeCAD: STEP, FCStd, VRML e anteprime del modello reale
 .venv/Scripts/python.exe examples/build_inventory_envelopes.py generated/mechanical-envelope/inventory.json --side left:3:5.08 --side right:4:2.54
 
-.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp=.venv/claude-test-run
+.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp=.venv/pytest-work/focused
 ```
 
 `inspect_photo_inventory.py` accetta anche `--model` e `--classifier-model`;
