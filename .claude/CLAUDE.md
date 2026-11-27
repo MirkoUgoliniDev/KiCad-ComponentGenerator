@@ -233,7 +233,7 @@ checkbox, one review window in two stages with the detector's reading kept besid
 three-section «Parametri» modal, phantom sides excluded by the photo, pulsing running mark,
 unread row spacing ignored, pad width at the pitch downgraded, lands measured on the photo)
 is 19693 passed,
-14 skipped and 19 subtests (2026-11-27 evening, branch `FOOTPRINT-ADVANCE`, NOT merged into `main`, halves 11915/10/19 and 7778/4, no red, run on frozen code:
+14 skipped and 19 subtests (2026-11-27 evening, branch `FOOTPRINT-ADVANCE` commit `20bb689`, NOT merged into `main`, halves 11915/10/19 and 7778/4, no red, run on frozen code:
 a warning/error icon beside every field that carried only a coloured border (five metadata fields, three estimated spins), with a modal
 listing the findings, «Come correggere» and «Correggi» only for a declared certain value (kicadgen/gui/field_finding_mark.py); see HANDOFF.md
 «27/11 sera»); before that, 19663 passed,

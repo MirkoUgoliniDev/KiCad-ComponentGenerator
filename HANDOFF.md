@@ -1,6 +1,6 @@
 # STATO ATTUALE (aggiornare a ogni commit)
 
-## 27/11 sera — FATTO E COMMITTATO su `FOOTPRINT-ADVANCE` (hash nel commit docs successivo): icona di avviso/errore accanto ai campi + modale
+## 27/11 sera — FATTO E COMMITTATO su `FOOTPRINT-ADVANCE` come `20bb689` (NON pushato, NON mergiato): icona di avviso/errore accanto ai campi + modale
 ESITO ore 19:22 (ora del PC): suite completa a codice fermo, log `.venv/suite-1127d.log`, `EXIT=0`, nessun
 rosso: 19693 passati, 14 saltati, 19 sottotest (meta' A 11915/10/19 in 1 h 06, meta' B 7778/4 in 51 min).
 Committato SOLO su `FOOTPRINT-ADVANCE`: push e merge in `main` NON autorizzati (utente: «attendiamo che finisca
