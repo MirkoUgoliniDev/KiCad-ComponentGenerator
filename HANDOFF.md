@@ -1,6 +1,65 @@
 # STATO ATTUALE (aggiornare a ogni commit)
 
-## 27/11 pomeriggio — RICHIESTO, DA FARE DOPO IL COMMIT IN CORSO: triangolo nei campi dei metadati
+## 27/11 sera — FATTO E COMMITTATO su `FOOTPRINT-ADVANCE` come `20bb689` (NON pushato, NON mergiato): icona di avviso/errore accanto ai campi + modale
+ESITO ore 19:22 (ora del PC): suite completa a codice fermo, log `.venv/suite-1127d.log`, `EXIT=0`, nessun
+rosso: 19693 passati, 14 saltati, 19 sottotest (meta' A 11915/10/19 in 1 h 06, meta' B 7778/4 in 51 min).
+Committato SOLO su `FOOTPRINT-ADVANCE`: push e merge in `main` NON autorizzati (utente: «attendiamo che finisca
+tutto ok?» -> aspettare la sua parola). NON committate le 9 cartelle `tmp*/` della radice.
+CORREZIONE: gli orari scritti in questo blocco (17:40, 18:45, 18:55, 19:15) e nel blocco sotto (16:40, 17:55)
+erano circa UN'ORA AVANTI rispetto all'orologio del PC (stima sbagliata del coordinatore); l'ordine dei fatti e' giusto.
+Restano veri: le correzioni della revisione dell'icona e il terzo giro del 27/11 NON sono stati ri-revisionati
+da un agente; l'utente NON ha ancora detto di aver provato; la corsa «Tests» di GitHub su `main` `47b99b7` non
+e' stata controllata. PROSSIMO (dopo conferma dell'intento, una domanda alla volta): (b) «Metadati del
+componente» prima di «Installa nella libreria»; (c) un solo pulsante del rapporto.
+(storico del lavoro, iniziato dopo il commit 506d4c6:)
+Ricerca fatta: il bordo `klc` ha DUE soli chiamanti (`_mark_metadata_fields`, `_mark_estimated_fields`) = 5 campi dei metadati + 3 spin; nessun altro campo segnalato solo dal colore. Piano: `klc_checks` (fix dichiarato del designatore, rilievi per campo), `gui/field_finding_mark.py` (pulsante-icona condiviso), `finding_details.py` (modale con piu' rilievi e «Correggi»), `main_window` (righe, clic, fix), 2 SVG, catalogo, test.
+STATO ore 17:40: CODICE FATTO, NON committato, IN REVISIONE (agente read-only), utente NON ha ancora provato.
+File: `kicadgen/gui/field_finding_mark.py` (NUOVO: `FieldFinding`, `FieldFindingMark`,
+`build_field_findings_dialog`, `show_field_findings`), `assets/finding-warning.svg` e `finding-error.svg`
+(triangolo giallo / ottagono rosso), `klc_checks` (`FIX_REFERENCE_CONVENTION`, `FIELD_VALUE_FIXES`,
+`field_finding_list`; il rilievo `reference_convention` dichiara `fix` + `fix_value`), `main_window`
+(`_new_field_mark`, `_show_field_findings`, `_field_finding_of`, `_apply_field_value_fix`, `_set_field_finding`
+con `findings=`, `ESTIMATE_FIELD_TITLES`, `ESTIMATE_REMEDY`, `_remark_estimated_fields` al cambio lingua),
+`theme` (fuoco visibile sull'icona), catalogo (4 testi nuovi x 4 lingue), `tests/test_field_finding_mark.py`
+(21 test). Conseguenza voluta: la riga del riquadro KLC dello stesso rilievo ha ora anch'essa «Correggi»
+(stesso fix, due posti). Trovato e corretto guardando l'immagine vera: il contenitore del pulsante «Correggi»
+nelle righe KLC era opaco e COPRIVA il testo della riga (difetto preesistente, valeva anche per il fix del nome
+con spazi); la modale nasceva alta e mezza vuota (altezza ora calcolata alla larghezza fissa di 520 px).
+Mirata: 285 verdi (mark, klc, finding_details, component_check_gui_actions, i18n, untranslated, qt
+translations, documentation, c5_review). Resa a occhio: scratchpad `render_mark.py` su copia di
+generated/VE12H-K (it, de). DA FARE: esito della revisione, guida 4 lingue, catalogo nel DB al commit, suite
+completa solo al commit. Limite noto: senza footprint il gruppo dei metadati e' disabilitato, quindi anche
+l'icona non si clicca (il tooltip resta).
+STATO ore 18:45: REVISIONE ARRIVATA E CORRETTA, NON committato, L'UTENTE PUO' PROVARE (detto, col beep).
+Revisore read-only: nessun alto; M1 Tab non passava dal campo alla sua icona (ora campo -> icona -> campo
+successivo; le ⓘ restano dopo «Applica ai file»; un'icona nascosta e' saltata da Qt); M2 l'icona di un valore
+stimato non spariva scrivendo il valore (`_dismiss_estimate_mark` su `valueChanged`, dura fino alla prossima
+analisi; «Ripristina» dello spessore la rimette); M3 Invio non apriva l'icona (`keyPressEvent`); M4 icona accanto
+agli spin «—» non usati (`FieldFindingMark.set_suppressed` da `_sync_single_tht_pad_controls`); L1 CONTRATTO
+CAMBIATO: «Chiudi» e' sempre predefinito e col fuoco, Invio non applica mai una correzione (il «Correggi» unico
+resta con l'accento); L2 rilievi in un'area di scorrimento, finestra al massimo l'80% dello schermo; L3 valore
+rifiutato dal validatore/lunghezza mai inserito; L4 test rinforzati. Test: `tests/test_field_finding_mark.py`
+29; mirata ampia 560 verdi. Prova vera (scratchpad `real_click.py`, copia di generated/VE12H-K, eventi veri di
+tastiera e mouse): scrivo RELE -> icona gialla; Tab -> icona; Invio -> modale col fuoco su «Chiudi»; clic su
+«Correggi» -> campo «K», icona sparita, fuoco sul campo, file del simbolo NON toccato; Ctrl+Z -> «RELE» e icona
+di nuovo. Guida 4 lingue aggiornata. LIMITI DICHIARATI: un valore stimato controllato e trovato GIUSTO non si
+puo' «confermare» senza cambiarlo (l'icona resta: servirebbe un comando «verificato», da chiedere all'utente);
+scrivere il valore toglie l'icona ma la provenienza nel rapporto di verifica resta quella dell'analisi (pad e
+foro); queste ultime correzioni NON sono state ri-revisionate da un agente. DA FARE: prova dell'utente; al
+commit catalogo nel DB + suite completa; poi i punti (b) riordino scheda KiCad e (c) pulsante unico del
+rapporto, da ridire all'utente prima del codice.
+ore 18:55 — utente: «ok procedi» (dopo che gli e' stato detto: suite completa, poi commit dell'icona; push e
+merge da richiedere dopo). L'utente NON ha detto di aver provato. Catalogo portato nel DB dei profili
+(ProfileStore sul file, 4 righe per la chiave nuova, controllo segreti `[]`). Suite completa LANCIATA a codice
+fermo, log `.venv/suite-1127c.log`: se finisce con `EXIT=0` e nessun rosso -> pre-commit-check, numeri in
+testa qui e in CLAUDE.md, commit (NON le cartelle `tmp*/`), secondo commit con l'hash; senza `EXIT=0` va rifatta.
+ore 19:15 — la prima corsa (`suite-1127c.log`) FERMATA dal coordinatore al primo rosso, riprodotto da solo:
+`tests/test_3d_tab_workflow_icons.py::test_every_icon_of_the_bar_shares_one_style` vieta nel tema ogni regola
+`QToolButton#nome` (barre di icone uniformi); la regola del fuoco dell'icona stava nel tema. Contratto
+RISPETTATO, non allentato: lo stile del fuoco e' ora sul widget (`FieldFindingMark.setStyleSheet`), la regola
+tolta da `theme.py`, test nuovo in `test_field_finding_mark.py` (30). Suite RILANCIATA a codice fermo, log
+`.venv/suite-1127d.log`: stesso criterio (`EXIT=0` e nessun rosso -> commit).
+(richiesta originale:) triangolo nei campi dei metadati
 Utente (schermata della scheda KiCad, campo «Designatore di riferimento» = «RELE» col bordo giallo): «cosi' non
 si capisce, e' meglio mettere un triangolo dove si verifica il problema; se ci clicchi, in una modale ti dice il
 problema e un pulsante per fixare». Intento ridetto e confermato («ok procedi»):
@@ -46,8 +105,11 @@ Suite completa a codice fermo (log `.venv/suite-1127b.log`, `EXIT=0`): 19663 pas
 nessun rosso (meta' A 11885/10/19 in 1 h 09, meta' B 7778/4 in 57 min). Durante la corsa toccati SOLO
 `HANDOFF.md` e la memoria (nessun test li legge). Committato tutto il lavoro dalla base `841e03f` (giri
 18/11-22/11 e 27/11, README e schermate), database dei profili compreso (controllo segreti `[]`); NON
-committate le 9 cartelle `tmp*/` della radice (residui: l'utente o chi riprende le toglie a mano). NON
-pushato e NON mergiato in main: da chiedere all'utente. Restano veri: il terzo giro di correzioni del 27/11
+committate le 9 cartelle `tmp*/` della radice (residui: l'utente o chi riprende le toglie a mano).
+AGGIORNAMENTO ore 17:55 (utente: «ok fai commit push merge in main e push»): `FOOTPRINT-ADVANCE` pushato a
+`5fd8ce1`; merge in `main` come `47b99b7` (fatto in un worktree separato, per non cambiare i file sotto
+l'agente revisore) e pushato. L'icona accanto ai campi NON e' in questi commit: interpretazione mia, detta
+all'utente, e' che il suo commit arrivi dopo revisione + suite completa. Restano veri: il terzo giro di correzioni del 27/11
 non e' stato ri-revisionato da un agente; l'utente non ha ancora provato nel programma vero.
 
 ## 27/11 — (storico, CHIUSO dal blocco qui sopra) suite completa e commit (utente: «ok fai tuttook ?»)

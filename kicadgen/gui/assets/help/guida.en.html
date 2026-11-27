@@ -604,7 +604,11 @@ are <strong>required</strong>: without them, installation is blocked and the
 commands' tooltip says which fields are missing. The
 <span class="ui">KiCad checks (KLC)</span> list updates while you type (⛔ error,
 ⚠ warning) and <span class="ui">Apply to files</span> writes the values into the footprint and
-the symbol; a ⛔ error makes the application be refused.</p>
+the symbol; a ⛔ error makes the application be refused. A field with a problem has
+an icon beside it, yellow for a warning and red for an error: a click opens a window
+with the explanation and how to fix it. When the right value is certain the window
+offers <span class="ui">Fix</span>, which writes it in the field (<kbd>Ctrl+Z</kbd>
+undoes it); it reaches the files with <span class="ui">Apply to files</span>.</p>
 <p>The tab is a path in <strong>three steps</strong>, in the order in which they
 are done: <span class="ui">1 · Component check</span> (it starts by itself, see
 <a href="#controllo">below</a>), <span class="ui">2 · Look at it in KiCad
