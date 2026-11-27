@@ -1,6 +1,6 @@
 # STATO ATTUALE (aggiornare a ogni commit)
 
-## 27/11 sera — FATTO E COMMITTATO su `FOOTPRINT-ADVANCE` come `20bb689` (NON pushato, NON mergiato): icona di avviso/errore accanto ai campi + modale
+## 27/11 sera — FATTO E COMMITTATO su `FOOTPRINT-ADVANCE` come `20bb689`, pushato e mergiato in `main` come `7e0089e` (utente: «ok», 27/11 sera): icona di avviso/errore accanto ai campi + modale
 ESITO ore 19:22 (ora del PC): suite completa a codice fermo, log `.venv/suite-1127d.log`, `EXIT=0`, nessun
 rosso: 19693 passati, 14 saltati, 19 sottotest (meta' A 11915/10/19 in 1 h 06, meta' B 7778/4 in 51 min).
 Committato SOLO su `FOOTPRINT-ADVANCE`: push e merge in `main` NON autorizzati (utente: «attendiamo che finisca
@@ -8,8 +8,8 @@ tutto ok?» -> aspettare la sua parola). NON committate le 9 cartelle `tmp*/` de
 CORREZIONE: gli orari scritti in questo blocco (17:40, 18:45, 18:55, 19:15) e nel blocco sotto (16:40, 17:55)
 erano circa UN'ORA AVANTI rispetto all'orologio del PC (stima sbagliata del coordinatore); l'ordine dei fatti e' giusto.
 Restano veri: le correzioni della revisione dell'icona e il terzo giro del 27/11 NON sono stati ri-revisionati
-da un agente; l'utente NON ha ancora detto di aver provato; la corsa «Tests» di GitHub su `main` `47b99b7` non
-e' stata controllata. PROSSIMO (dopo conferma dell'intento, una domanda alla volta): (b) «Metadati del
+da un agente; l'utente NON ha ancora detto di aver provato. La corsa «Tests» di GitHub su `main` `47b99b7` e'
+VERDE (controllata); quella su `7e0089e` e' partita col push e va controllata. PROSSIMO (dopo conferma dell'intento, una domanda alla volta): (b) «Metadati del
 componente» prima di «Installa nella libreria»; (c) un solo pulsante del rapporto.
 (storico del lavoro, iniziato dopo il commit 506d4c6:)
 Ricerca fatta: il bordo `klc` ha DUE soli chiamanti (`_mark_metadata_fields`, `_mark_estimated_fields`) = 5 campi dei metadati + 3 spin; nessun altro campo segnalato solo dal colore. Piano: `klc_checks` (fix dichiarato del designatore, rilievi per campo), `gui/field_finding_mark.py` (pulsante-icona condiviso), `finding_details.py` (modale con piu' rilievi e «Correggi»), `main_window` (righe, clic, fix), 2 SVG, catalogo, test.
