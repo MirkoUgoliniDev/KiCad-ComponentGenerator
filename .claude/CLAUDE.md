@@ -233,7 +233,7 @@ checkbox, one review window in two stages with the detector's reading kept besid
 three-section «Parametri» modal, phantom sides excluded by the photo, pulsing running mark,
 unread row spacing ignored, pad width at the pitch downgraded, lands measured on the photo)
 is 19663 passed,
-14 skipped and 19 subtests (2026-11-27, branch `FOOTPRINT-ADVANCE`, NOT merged into `main`, halves 11885/10/19 and 7778/4, no red, run on frozen code:
+14 skipped and 19 subtests (2026-11-27, branch `FOOTPRINT-ADVANCE` commit `506d4c6`, NOT merged into `main`, halves 11885/10/19 and 7778/4, no red, run on frozen code:
 the «professional tool» items of the 2026-11-18 brainstorm for the Footprint, Symbol and STEP model tabs with their adversarial fix rounds of
 2026-11-19..22 (IPC-7351 lands, exposed pads, pad numbering, pin-pad table, cross probe, edit history, vendor STEP models, library comparison,
 fabrication profiles, local overrides), fixed test work folders under `.venv/pytest-work`, main tabs renamed and reordered (Symbol before

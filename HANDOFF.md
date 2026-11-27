@@ -41,7 +41,7 @@ triangolo NON e' stato chiesto, da decidere con l'utente dopo), `_mark_metadata_
 gli altri campi con bordo `klc` solo se l'utente la chiede. NON INIZIATO: la suite del commit gira a codice
 fermo, nessun file di codice va toccato prima della sua fine.
 
-## 27/11 ore 16:40 — SUITE VERDE, COMMIT FATTO su `FOOTPRINT-ADVANCE` (hash nel commit successivo di documentazione)
+## 27/11 ore 16:40 — SUITE VERDE, COMMIT `506d4c6` su `FOOTPRINT-ADVANCE`
 Suite completa a codice fermo (log `.venv/suite-1127b.log`, `EXIT=0`): 19663 passati, 14 saltati, 19 sottotest,
 nessun rosso (meta' A 11885/10/19 in 1 h 09, meta' B 7778/4 in 57 min). Durante la corsa toccati SOLO
 `HANDOFF.md` e la memoria (nessun test li legge). Committato tutto il lavoro dalla base `841e03f` (giri
