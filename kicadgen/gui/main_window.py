@@ -26,7 +26,7 @@ from pathlib import Path
 
 from PyQt6.QtCore import QEvent, QEventLoop, QObject, QPointF, QRectF, QThread, QTimer, Qt, QSize, pyqtSignal
 from PyQt6.QtGui import (QBrush, QColor, QCursor, QFont, QIcon, QKeySequence, QPainter, QPainterPath, QPen,
-                         QPixmap, QPolygonF, QShortcut, QTextCursor, QTransform)
+                         QPixmap, QPolygonF, QShortcut, QTextCursor, QTransform, QValidator)
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
     QFormLayout, QGraphicsEllipseItem, QGraphicsRectItem, QGraphicsScene,
@@ -100,6 +100,7 @@ from ..app_paths import (DEFAULT_YOLO_ONNX, DEFAULT_YOLO_PT, DEFAULT_YOLO_SMD_ON
 # that replace the module with a fake must not change its contract.
 from ..services.photo_yolo import yolo_settings as validate_yolo_settings
 from .component_editor_dialog import ComponentEditorDialog
+from .field_finding_mark import FieldFinding, FieldFindingMark, show_field_findings
 from .finding_details import FINDING_DETAILS_ROLE, finding_details, show_finding_details
 from .project_wizard import CollapsibleTools, ProjectWizard
 from ..generators.host_mounting import header_footprint_params
@@ -6107,6 +6108,7 @@ class MainWindow(QMainWindow):
             # The marked fields' tooltips and the findings are composed
             # texts: only a refresh writes them in the new language.
             self._refresh_klc_findings()
+        self._remark_estimated_fields()
         if getattr(self, "fp_checks_list", None) is not None and self._fp_last_checks_source() is not None:
             # The footprint «Controlli» rows and the details they open are
             # composed in the language of their last run: re-run them on the
@@ -6494,10 +6496,23 @@ class MainWindow(QMainWindow):
             lambda value: self._set_single_tht_footprint_value("field_drill", value))
         for spin in (self.spin_single_tht_pad, self.spin_single_tht_drill):
             spin.editingFinished.connect(lambda: self._save_project_config())
+        self.spin_single_tht_pad.valueChanged.connect(
+            lambda _value: self._dismiss_estimate_mark("spin_single_tht_pad"))
+        self.spin_single_tht_drill.valueChanged.connect(
+            lambda _value: self._dismiss_estimate_mark("spin_single_tht_drill"))
         single_tht_layout.addWidget(QLabel("Pad Ø:"))
         single_tht_layout.addWidget(self.spin_single_tht_pad)
+        # Marks of an estimated value (user, 2026-11-27). No reserved place
+        # here: the marks change only when an analysis is applied, and a
+        # permanent gap would part each field from the label that follows.
+        single_tht_layout.addWidget(self._new_field_mark(
+            "spin_single_tht_pad", self.spin_single_tht_pad,
+            self.ESTIMATE_FIELD_TITLES["spin_single_tht_pad"], reserve=False))
         single_tht_layout.addWidget(QLabel("Foro Ø:"))
         single_tht_layout.addWidget(self.spin_single_tht_drill)
+        single_tht_layout.addWidget(self._new_field_mark(
+            "spin_single_tht_drill", self.spin_single_tht_drill,
+            self.ESTIMATE_FIELD_TITLES["spin_single_tht_drill"], reserve=False))
         # Shown only while the explicit pads are the footprint (2026-11-13):
         # the two diameters above are then not used, and say so.
         self.label_single_tht_pads_unused = QLabel(
@@ -6584,6 +6599,8 @@ class MainWindow(QMainWindow):
             "Spessore della sola scheda, senza componenti. Un valore scritto qui vale per "
             "il progetto e una nuova analisi non lo cambia. Basta rigenerare il modello STEP.")
         self.spin_pcb_thickness.valueChanged.connect(self._on_pcb_thickness_edited)
+        self.spin_pcb_thickness.valueChanged.connect(
+            lambda _value: self._dismiss_estimate_mark("spin_pcb_thickness"))
         self.label_pcb_thickness_source = QLabel()
         # Text already translated by _refresh_pcb_thickness_row: the generic
         # pass would use it as a key.
@@ -6597,6 +6614,9 @@ class MainWindow(QMainWindow):
         pcb_row = QHBoxLayout()
         pcb_row.setContentsMargins(0, 0, 0, 0)
         pcb_row.addWidget(self.spin_pcb_thickness)
+        pcb_row.addWidget(self._new_field_mark(
+            "spin_pcb_thickness", self.spin_pcb_thickness,
+            self.ESTIMATE_FIELD_TITLES["spin_pcb_thickness"], reserve=False))
         pcb_row.addWidget(self.label_pcb_thickness_source, 1)
         pcb_row.addWidget(self.btn_pcb_thickness_reset)
         # Label bound to the field (audit 138, C6): with a layout as a
@@ -7343,6 +7363,12 @@ class MainWindow(QMainWindow):
             spin.setValue(spin.minimum() if unused else field.value())
             spin.setEnabled(not unused)
             spin.blockSignals(blocked)
+        # No mark beside a field that is not in use: its window would say
+        # to write a value where nothing can be typed (review 2026-11-27, M4).
+        for key in ("spin_single_tht_pad", "spin_single_tht_drill"):
+            entry = getattr(self, "_field_marks", {}).get(key)
+            if entry is not None:
+                entry[0].set_suppressed(unused)
         label = getattr(self, "label_single_tht_pads_unused", None)
         if label is not None:
             label.setVisible(unused)
@@ -7435,6 +7461,9 @@ class MainWindow(QMainWindow):
         self._pcb_thickness_source = source
         self.field_cast_pcb.setValue(value)
         self._refresh_pcb_thickness_row()
+        # The analysis' value is back, and with it its «estimated» mark.
+        getattr(self, "_estimate_marks_dismissed", set()).discard("spin_pcb_thickness")
+        self._remark_estimated_fields()
         self._append_log(tx("Spessore PCB ripristinato: {value} mm ({source}).",
                             value=f"{self.field_cast_pcb.value():.2f}",
                             source=self.i18n.text(PCB_THICKNESS_SOURCE_LABELS[source])))
@@ -19109,11 +19138,17 @@ class MainWindow(QMainWindow):
         form.addRow("Footprint di riferimento KiCad:", reference_box)
         #: The declared «Libreria:Nome», None for none (project key `library_reference`).
         self._library_reference = None
-        QWidget.setTabOrder(self.field_reference, self.field_meta_description)
-        QWidget.setTabOrder(self.field_meta_description, self.field_meta_keywords)
-        QWidget.setTabOrder(self.field_meta_keywords, self.field_datasheet)
-        QWidget.setTabOrder(self.field_datasheet, self.field_fp_filters)
-        previous = self.field_fp_filters
+        # Each field, then its mark, then the next field (review 2026-11-27,
+        # M1): a hidden mark is skipped by Qt, so the Tab order between the
+        # fields gains a stop only where there is a problem to read. The
+        # help icons stay after the apply button, as before.
+        previous = None
+        for key, field in self._metadata_fields().items():
+            if previous is not None:
+                QWidget.setTabOrder(previous, field)
+            mark = self._field_marks[key][0]
+            QWidget.setTabOrder(field, mark)
+            previous = mark
         for box in self.field_attributes.values():
             QWidget.setTabOrder(previous, box)
             previous = box
@@ -19267,6 +19302,11 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
         layout.addWidget(field, 1)
+        if key in self.METADATA_MARKED_FIELDS:
+            # The place is reserved: the findings change at every key typed
+            # and the field must not grow and shrink with them.
+            layout.addWidget(self._new_field_mark(key, field, self.METADATA_HELP_TITLES[key]),
+                             0, Qt.AlignmentFlag.AlignVCenter)
         button = self._icon_only_button("info.svg")
         button.setProperty("metadata_help", key)
         button.clicked.connect(lambda _checked=False, key=key: self._show_metadata_help(key))
@@ -19275,6 +19315,49 @@ class MainWindow(QMainWindow):
         self._metadata_help_buttons[key] = button
         self._refresh_metadata_help_tooltips()
         return row
+
+    #: Metadata fields that can carry a finding of their own
+    #: (`klc_checks.METADATA_FIELD_OF_CODE` values): each gets a mark beside it.
+    METADATA_MARKED_FIELDS = ("reference", "description", "keywords", "datasheet", "fp_filters")
+
+    def _new_field_mark(self, key: str, field: QWidget, title: str, reserve: bool = True) -> FieldFindingMark:
+        """@brief Create the warning/error mark that stands beside a field.
+
+        @param key Stable key of the field, the one given to `_set_field_finding`.
+        @param field The editor the mark is about: it takes the focus back
+            when the mark's window closes.
+        @param title Italian source of the field's name (translated at each
+            refresh, so a language change is followed).
+        @param reserve Keep the mark's place while hidden (`FieldFindingMark`).
+        @return The mark, hidden until `_set_field_finding` gives it findings.
+        @note User request (2026-11-27): the problem is shown beside the
+            field it is about, and a click explains it in a modal window.
+        """
+        marks = getattr(self, "_field_marks", None)
+        if marks is None:
+            marks = self._field_marks = {}
+        mark = FieldFindingMark(self.i18n.text, reserve=reserve)
+        mark.clicked.connect(lambda _checked=False, key=key: self._show_field_findings(key))
+        marks[key] = (mark, field, title)
+        return mark
+
+    def _show_field_findings(self, key: str) -> bool:
+        """@brief Open the window of the findings of one field; run the fix the user asks for.
+
+        @param key Key of the field (`_new_field_mark`).
+        @return True when a fix was applied.
+        @note Whatever the outcome the keyboard focus goes back to the field:
+            the window was opened to act on it.
+        """
+        entry = getattr(self, "_field_marks", {}).get(key)
+        if entry is None:
+            return False
+        mark, field, _title = entry
+        chosen = show_field_findings(self, mark.title(), mark.findings(), self.i18n.text)
+        applied = chosen is not None and chosen.fix is not None and self._apply_klc_fix(chosen.fix)
+        if not applied and field.isEnabled():
+            field.setFocus(Qt.FocusReason.OtherFocusReason)
+        return bool(applied)
 
     def _refresh_metadata_help_tooltips(self) -> None:
         """@brief Tooltip and accessible name of every metadata help icon, in the current language.
@@ -19739,6 +19822,11 @@ class MainWindow(QMainWindow):
         """
         holder = QWidget()
         holder.setProperty("i18n_skip", True)
+        # Really transparent (found on a rendered window, 2026-11-27): the
+        # application style sheet paints every plain widget with the window
+        # background, and the holder covered the whole text of its row.
+        holder.setObjectName("klcFixHolder")
+        holder.setStyleSheet("#klcFixHolder { background: transparent; }")
         layout = QHBoxLayout(holder)
         layout.setContentsMargins(0, 0, 2, 0)
         layout.addStretch(1)
@@ -19763,6 +19851,8 @@ class MainWindow(QMainWindow):
             so folder, footprint, symbol and STEP names stay consistent.
         """
         from ..services import klc_checks
+        if finding.fix in klc_checks.FIELD_VALUE_FIXES:
+            return self._apply_field_value_fix(finding)
         if finding.fix != klc_checks.FIX_NAME_SPACES or not finding.fix_value:
             return False
         if self._project_change_blocked():
@@ -19789,6 +19879,48 @@ class MainWindow(QMainWindow):
             return False
         return self._apply_project_rename(finding.fix_value) != current
 
+    def _apply_field_value_fix(self, finding) -> bool:
+        """@brief Write the value of a finding's fix in the metadata field it is about.
+
+        @param finding A `klc_checks.Finding` whose fix is one of
+            `klc_checks.FIELD_VALUE_FIXES`.
+        @return True when the field was changed.
+        @note No confirmation: the field is edited as by typing (select all,
+            then insert, so Ctrl+Z brings the old text back) and nothing
+            reaches the files before «Applica ai file» (apply to the files).
+        @note The finding may describe a state that no longer exists (the
+            window stayed open, the field was edited): the fix runs only
+            while the current findings still declare the same fix and value.
+        """
+        from ..services import klc_checks
+        field = self._metadata_fields().get(klc_checks.METADATA_FIELD_OF_CODE.get(finding.code, ""))
+        still_valid = any(current.code == finding.code and current.fix == finding.fix
+                          and current.fix_value == finding.fix_value
+                          for current in self._klc_findings())
+        if field is None or not finding.fix_value or not still_valid or not field.isEnabled() \
+                or field.isReadOnly():
+            self._refresh_klc_findings()
+            return False
+        # Asked BEFORE writing (review 2026-11-27, L3): a value the field
+        # would refuse or cut (validator, length limit) is not inserted at
+        # all, so a refused fix leaves the text as the user wrote it.
+        validator = field.validator()
+        if len(finding.fix_value) > field.maxLength() or (
+                validator is not None
+                and validator.validate(finding.fix_value, 0)[0] != QValidator.State.Acceptable):
+            return False
+        field.setFocus(Qt.FocusReason.OtherFocusReason)
+        field.selectAll()
+        field.insert(finding.fix_value)
+        if field.text() != finding.fix_value:
+            return False
+        self._append_log(tx("Campo «{field}» corretto in «{value}»: premi «Applica ai file» per "
+                            "scriverlo nei file.",
+                            field=self.i18n.text(self.METADATA_HELP_TITLES[
+                                klc_checks.METADATA_FIELD_OF_CODE[finding.code]]),
+                            value=finding.fix_value))
+        return True
+
     def _on_klc_finding_clicked(self, item) -> None:
         """@brief Open the full text and remedy of a clicked «Controlli KiCad (KLC)» row.
 
@@ -19814,11 +19946,13 @@ class MainWindow(QMainWindow):
             own tooltip source is kept in `_metadata_tooltip_sources` so a
             language switch or a cleared finding restores it exactly.
         """
-        from ..services.klc_checks import field_findings
+        from ..services.klc_checks import field_finding_list, field_findings
         grouped = field_findings(findings)
+        listed = field_finding_list(findings)
         for key, field in self._metadata_fields().items():
             severity, messages = grouped.get(key, ("", []))
-            self._set_field_finding(key, field, severity, messages)
+            self._set_field_finding(key, field, severity, messages,
+                                    [self._field_finding_of(finding) for finding in listed.get(key, [])])
         self.field_datasheet.setPlaceholderText(self.i18n.text(DATASHEET_HINT))
         self._refresh_datasheet_none_action()
 
@@ -19848,14 +19982,34 @@ class MainWindow(QMainWindow):
         action.setToolTip(self.i18n.text(self.DATASHEET_NONE_TIP))
         action.setEnabled(self.field_datasheet.text().strip() != "~")
 
-    def _set_field_finding(self, key: str, field, severity: str, messages) -> None:
-        """@brief Border one field with `severity` and put the reasons in its tooltip.
+    def _field_finding_of(self, finding) -> FieldFinding:
+        """@brief A KLC finding as the mark beside its field shows it.
+
+        @param finding A `klc_checks.Finding` of a metadata field.
+        @return The `FieldFinding`; it offers a fix only for a fix id whose
+            effect is to write `fix_value` in the field
+            (`FIELD_VALUE_FIXES`), with the sentence that says so.
+        """
+        from ..services import klc_checks
+        hint = finding.hint or klc_checks.fix_hint(finding.code)
+        fix_text = ""
+        if finding.fix in klc_checks.FIELD_VALUE_FIXES and finding.fix_value:
+            fix_text = tx("«Correggi» scrive «{value}» nel campo. Nei file arriva quando premi "
+                          "«Applica ai file».", value=finding.fix_value)
+        return FieldFinding(finding.severity, finding.message, hint, fix_text,
+                            finding if fix_text else None)
+
+    def _set_field_finding(self, key: str, field, severity: str, messages, findings=None) -> None:
+        """@brief Border one field with `severity`, put the reasons in its tooltip and beside it.
 
         @param key Stable key of the field (`_metadata_tooltip_sources`).
         @param field The editor: a QLineEdit, or a spin box whose inner line
             edit gets the same property (the style sheet borders QLineEdit).
         @param severity 'error', 'warning' or '' (no border, tooltip restored).
         @param messages Reasons, already translated, one per line.
+        @param findings The same reasons as `FieldFinding` values (remedy and
+            fix included) for the mark beside the field; None builds them
+            from `messages` with `severity`.
         @note The field's own tooltip source is kept so a language switch
             or a cleared finding restores it exactly. Shared by the KLC
             findings and the estimated values (review 2026-11-04).
@@ -19875,6 +20029,12 @@ class MainWindow(QMainWindow):
         prefix = "⛔ " if severity == "error" else "⚠ "
         lines = ([base] if base else []) + [prefix + message for message in messages]
         field.setToolTip("\n\n".join(lines))
+        entry = getattr(self, "_field_marks", {}).get(key)
+        if entry is not None:
+            mark, _field, title = entry
+            if findings is None:
+                findings = [FieldFinding(severity, message) for message in messages]
+            mark.set_findings(self.i18n.text(title), findings if severity else ())
 
     #: Extracted value keys (`ExtractedParams.value_sources`) shown in a field.
     #: Only the quotes that have a visible editor: the pad and drill of the
@@ -19884,6 +20044,16 @@ class MainWindow(QMainWindow):
     ESTIMATE_FIELD_KEYS = (("pad_diameter_mm", "spin_single_tht_pad"),
                            ("drill_mm", "spin_single_tht_drill"),
                            ("pcb_thickness_mm", "spin_pcb_thickness"))
+
+    #: Italian source of the name of each field of `ESTIMATE_FIELD_KEYS`, for
+    #: the mark beside it and the heading of its window.
+    ESTIMATE_FIELD_TITLES = {"spin_single_tht_pad": "Diametro piazzola componente THT",
+                             "spin_single_tht_drill": "Diametro foro componente THT",
+                             "spin_pcb_thickness": "Spessore PCB"}
+
+    #: Remedy shown in the window of an estimated value (Italian source).
+    ESTIMATE_REMEDY = ("Confronta il valore con una quota del disegno o con una misura del pezzo; "
+                       "se è diverso, scrivilo nel campo.")
 
     def _estimated_value_reasons(self, params) -> dict:
         """@brief Why each shown field holds an estimate, by field attribute name.
@@ -19906,23 +20076,61 @@ class MainWindow(QMainWindow):
                         self.i18n.text("Valore non dichiarato dai documenti: da verificare."))
         return reasons
 
-    def _mark_estimated_fields(self, params) -> None:
+    def _dismiss_estimate_mark(self, attribute: str) -> None:
+        """@brief The user typed a value in an estimated field: its mark and border go.
+
+        @param attribute Field attribute name, a value of `ESTIMATE_FIELD_KEYS`.
+        @note Review 2026-11-27, M2: the mark's own remedy says to write the
+            right value in the field; a mark that stayed after that was a
+            dead end, and beside the board thickness it contradicted the
+            row's «impostato da te» (set by you). Only an edit that emits
+            `valueChanged` counts: the program writes these fields with
+            their signals blocked. The dismissal lasts until the next
+            analysis (or, for the thickness, «Ripristina» (reset)).
+        @note Declared limit: a value checked and found RIGHT cannot be
+            acknowledged without changing it; the mark stays. What would
+            settle it is an explicit «verified» command, not asked for yet.
+        """
+        entry = getattr(self, "_field_marks", {}).get(attribute)
+        if entry is None or not entry[0].findings():
+            return
+        dismissed = getattr(self, "_estimate_marks_dismissed", None)
+        if dismissed is None:
+            dismissed = self._estimate_marks_dismissed = set()
+        dismissed.add(attribute)
+        self._set_field_finding(attribute, entry[1], "", [])
+
+    def _mark_estimated_fields(self, params, keep_dismissed: bool = False) -> None:
         """@brief Border the fields that hold an estimate, like the KLC fields, with the reason.
 
         @param params The extraction just applied, or None to clear every mark.
+        @param keep_dismissed True to leave out the fields the user edited since
+            (`_dismiss_estimate_mark`): a re-composition, not a new analysis.
         @note Low finding of the review 2026-11-04: estimates were said in the
             log only. The per-pad provenance of a package (`source` of each
             pad: estimated, measured on the photo) and the estimated body
             centre have no field of their own and are written in the log by
             `_log_values_to_review` and the package frame notes.
         """
+        # Kept for a language change: the reasons are composed texts and
+        # are written again in the new language (`_remark_estimated_fields`).
+        self._estimate_marks_params = params
+        if not keep_dismissed:
+            self._estimate_marks_dismissed = set()
+        dismissed = getattr(self, "_estimate_marks_dismissed", set())
         reasons = self._estimated_value_reasons(params)
+        remedy = self.i18n.text(self.ESTIMATE_REMEDY)
         for attribute in dict.fromkeys(a for _k, a in self.ESTIMATE_FIELD_KEYS):
             field = getattr(self, attribute, None)
             if field is None or not hasattr(field, "setToolTip"):
                 continue
-            messages = reasons.get(attribute, [])
-            self._set_field_finding(attribute, field, "warning" if messages else "", messages)
+            messages = [] if attribute in dismissed else reasons.get(attribute, [])
+            self._set_field_finding(attribute, field, "warning" if messages else "", messages,
+                                    [FieldFinding("warning", message, remedy) for message in messages])
+
+    def _remark_estimated_fields(self) -> None:
+        """@brief Write the estimated-value marks again in the current language."""
+        self._mark_estimated_fields(getattr(self, "_estimate_marks_params", None), keep_dismissed=True)
 
     # ── Required metadata block of the installation (user, 2026-10-15) ──
 

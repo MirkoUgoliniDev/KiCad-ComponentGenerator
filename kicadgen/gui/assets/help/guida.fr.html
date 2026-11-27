@@ -604,7 +604,12 @@ sont <strong>obligatoires</strong> : sans eux, l’installation est bloquée et
 l’infobulle des commandes indique quels champs manquent. La liste
 <span class="ui">Contrôles KiCad (KLC)</span> se met à jour pendant la saisie (⛔ erreur,
 ⚠ avertissement) et <span class="ui">Appliquer aux fichiers</span> écrit les valeurs dans l’empreinte et
-dans le symbole ; une erreur ⛔ fait refuser l’application.</p>
+dans le symbole ; une erreur ⛔ fait refuser l’application. Un champ qui a un problème
+porte à côté de lui une icône, jaune pour un avertissement et rouge pour une erreur :
+un clic ouvre une fenêtre avec l’explication et la manière de corriger. Quand la bonne
+valeur est certaine, la fenêtre propose <span class="ui">Corriger</span>, qui l’écrit
+dans le champ (<kbd>Ctrl+Z</kbd> l’annule) ; elle arrive dans les fichiers avec
+<span class="ui">Appliquer aux fichiers</span>.</p>
 <p>L’onglet est un parcours en <strong>trois étapes</strong>, dans l’ordre où on
 les fait : <span class="ui">1 · Contrôle du composant</span> (il démarre tout seul, voir
 <a href="#controllo">ci-dessous</a>), <span class="ui">2 · Voir dans KiCad

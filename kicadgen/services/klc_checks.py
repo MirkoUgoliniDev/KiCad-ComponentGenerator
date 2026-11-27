@@ -144,6 +144,26 @@ def field_findings(findings) -> dict:
     return grouped
 
 
+def field_finding_list(findings) -> dict:
+    """@brief The metadata findings themselves, grouped by the field they are about.
+
+    @param findings Iterable of `Finding`, e.g. the result of `check_all`.
+    @return {field key: [Finding, ...]}: errors first, then warnings, each
+        group in finding order. Fields without findings, and findings of no
+        field (symbol, files, names), are left out.
+    @note The companion of `field_findings` for the mark beside a field: its
+        window shows every finding with its remedy and offers the declared
+        fix (`fix`, `fix_value`), which the plain messages do not carry.
+    """
+    grouped: dict = {}
+    for finding in findings:
+        field = METADATA_FIELD_OF_CODE.get(finding.code)
+        if field is not None:
+            grouped.setdefault(field, []).append(finding)
+    return {field: sorted(items, key=lambda finding: finding.severity != 'error')
+            for field, items in grouped.items()}
+
+
 def missing_required_fields(findings) -> list[str]:
     """@brief The required metadata fields that the findings report as empty.
 
@@ -386,8 +406,18 @@ def name_findings(name: str, *, code: str, label: str, kind: str = 'footprint') 
 
 #: Fix id of a name with spaces: rename it with `proposed_name_without_spaces`.
 FIX_NAME_SPACES = 'name_spaces_to_underscore'
+#: Fix id of a designator that is not the conventional prefix of the declared
+#: kind: write the prefix (`fix_value`) in the reference designator field.
+#: Safe because the value is the one the rule itself names
+#: (`CONVENTIONAL_REFERENCE_BY_KIND`) and the field is only edited, as by
+#: typing: nothing reaches the files before the user applies the metadata.
+FIX_REFERENCE_CONVENTION = 'reference_conventional_prefix'
 #: Every automatic fix id a finding can carry.
-FIX_IDS = (FIX_NAME_SPACES,)
+FIX_IDS = (FIX_NAME_SPACES, FIX_REFERENCE_CONVENTION)
+#: The fix ids whose whole effect is to write `fix_value` in the metadata
+#: field the finding is about (`METADATA_FIELD_OF_CODE`). The others act
+#: elsewhere (a rename of the project) and are offered on the list row only.
+FIELD_VALUE_FIXES = (FIX_REFERENCE_CONVENTION,)
 
 
 def proposed_name_without_spaces(name: str) -> str:
@@ -507,10 +537,13 @@ def check_metadata(metadata: dict, footprint_name: str, *, pin_functions=None) -
         # only the codes the cited standards assign are accepted now
         # (`ACCEPTED_REFERENCES_BY_KIND`), letter case aside as before.
         if reference.upper() not in ACCEPTED_REFERENCES_BY_KIND['relay']:
-            findings.append(_warning('reference_convention', tx(
+            # The fix is declared, never read back from the message: its
+            # value is the prefix this very rule proposes (user, 2026-11-27).
+            findings.append(replace(_warning('reference_convention', tx(
                 'Designatore «{reference}»: i pin dichiarati (bobina e contatti) sono quelli di un relè, '
                 'che per convenzione (IEEE 315, IEC 81346, libreria Relay di KiCad) si indica con '
-                '«{expected}».', reference=reference, expected=expected)))
+                '«{expected}».', reference=reference, expected=expected)),
+                fix=FIX_REFERENCE_CONVENTION, fix_value=expected))
 
     description = _string(metadata, 'description')
     if _has_control(description):

@@ -232,8 +232,12 @@ contradicts the measure; point 150, `FIX` only: profile field «Modello lettura 
 checkbox, one review window in two stages with the detector's reading kept beside the AI's,
 three-section «Parametri» modal, phantom sides excluded by the photo, pulsing running mark,
 unread row spacing ignored, pad width at the pitch downgraded, lands measured on the photo)
-is 19663 passed,
-14 skipped and 19 subtests (2026-11-27, branch `FOOTPRINT-ADVANCE` commit `506d4c6`, NOT merged into `main`, halves 11885/10/19 and 7778/4, no red, run on frozen code:
+is 19693 passed,
+14 skipped and 19 subtests (2026-11-27 evening, branch `FOOTPRINT-ADVANCE`, NOT merged into `main`, halves 11915/10/19 and 7778/4, no red, run on frozen code:
+a warning/error icon beside every field that carried only a coloured border (five metadata fields, three estimated spins), with a modal
+listing the findings, «Come correggere» and «Correggi» only for a declared certain value (kicadgen/gui/field_finding_mark.py); see HANDOFF.md
+«27/11 sera»); before that, 19663 passed,
+14 skipped and 19 subtests (2026-11-27, branch `FOOTPRINT-ADVANCE` commit `506d4c6` merged into `main` as `47b99b7`, halves 11885/10/19 and 7778/4, no red, run on frozen code:
 the «professional tool» items of the 2026-11-18 brainstorm for the Footprint, Symbol and STEP model tabs with their adversarial fix rounds of
 2026-11-19..22 (IPC-7351 lands, exposed pads, pad numbering, pin-pad table, cross probe, edit history, vendor STEP models, library comparison,
 fabrication profiles, local overrides), fixed test work folders under `.venv/pytest-work`, main tabs renamed and reordered (Symbol before
