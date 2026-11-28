@@ -1,5 +1,136 @@
 # STATO ATTUALE (aggiornare a ogni commit)
 
+## 28/11 ore 12:55 — COMMITTATO `d0f6bda` su `FOOTPRINT-ADVANCE` (riordino scheda KiCad, scorrimento al passo 3, tooltip delle righe)
+Suite completa a codice fermo, log `.venv/suite-1128b.log`, `EXIT=0`, nessun rosso: 19713 passati, 14 saltati,
+19 sottotest (meta' 11933/10/19 in 1 h 22 e 7780/4 in 1 h 04). IN CORSO: push, merge in `main`, push; attesa
+di «Tests» verde su GitHub per l'HEAD di `main`; poi `publish-release.ps1 -Version 1.0.11` DA `main` (come la
+1.0.10); poi cancellare le Release v1.0.7-v1.0.10 (confermato). Dopo la release: riportare `main` in
+`FOOTPRINT-ADVANCE` (il commit `release: v1.0.11` nasce su `main`). Le sezioni «IN CORSO, NON committato» qui
+sotto sono ora COMMITTATE in `d0f6bda`. Non ancora guardate: 18 segnalazioni Dependabot. Non iniziato: punto
+(c) pulsante unico del rapporto.
+
+## 28/11 — OK DELL'UTENTE AL COMMIT: «ok, va bene per ora committa pusha mergia in main pusha poi crea MSI»
+Autorizzato per questo giro: commit su `FOOTPRINT-ADVANCE`, push, merge in `main`, push, POI creare l'MSI.
+Interpretazione mia: «crea MSI» = costruire il setup in locale (skill `build-installer`); NON pubblicare una
+release su GitHub ne' fare tag (non chiesto). Ordine: (1) suite completa a codice fermo
+(`tools/run_test_halves.py both`), (2) `pre-commit-check`, (3) commit di riordino scheda KiCad + scorrimento al
+passo 3 + tooltip delle righe, numeri in `.claude/CLAUDE.md` e qui, (4) push, merge, push, (5) MSI.
+NON aggiungere le 9 cartelle `tmp*/` della radice. Se la suite ha rossi: riprodurli da soli, niente commit.
+AGGIORNAMENTO (utente, dopo): «devi pubblicare su github e rimuovere le versioni vecchie ok?». Quindi la
+release SI PUBBLICA (`scripts/publish-release.ps1`, skill `build-installer` punto 4). La versione nel codice e'
+1.0.10, gia' pubblicata e con tag permanente: la nuova sara' 1.0.11 (interpretazione mia, unica possibile: i tag
+`v*` non si spostano). Suite completa in corso: log `.venv/suite-1128b.log`. «Rimuovere le versioni vecchie»:
+NON ESEGUITO, in attesa di conferma (azione irreversibile). Su GitHub ci sono le Release v1.0.7, v1.0.8,
+v1.0.9, v1.0.10 e «models» (pesi ONNX: NON va toccata, la build li scarica da li'). I tag `v*` restano
+comunque (ruleset): si cancellerebbero le Release coi loro MSI, non i tag. Chiesto all'utente QUALI togliere.
+CONFERMATO dall'utente («confermo»): DOPO che la Release v1.0.11 e' pubblicata e ha il suo MSI, cancellare le
+Release v1.0.7, v1.0.8, v1.0.9, v1.0.10 (`gh release delete <tag> --yes`, SENZA `--cleanup-tag`); lasciare
+v1.0.11 e «models». Mai cancellarle prima che la 1.0.11 esista: resterebbe il repository senza setup.
+
+## 28/11 — IN CORSO, NON committato: tooltip delle righe del controllo (scheda KiCad, passo 1)
+Utente (con schermata della scheda KiCad di VE12H-K, freccia sull'icona ⚠ della prima riga): «quando passo il
+mouse sopra le icone, non sempre vedo il tooltip». MISURATO (scratchpad `tip_probe.py`, pannello
+`ComponentCheckPanel` da solo, 900 px): in `_show_items` il tooltip sta solo su due etichette figlie -- l'icona
+(18x16 px, testo = il solo livello, es. «Da rivedere») e il testo; la riga non ne ha. Zone morte: sopra e sotto
+l'icona nelle righe a capo (riga alta 68 px, icona 16), i 6 px fra icona e testo, i margini della riga. Le altre
+liste con ⚠/⛔ (KLC, controlli footprint) hanno l'icona DENTRO il testo: un solo widget, nessuna zona morta.
+NON riprodotto: un tooltip che manca col puntatore fermo esattamente sull'icona (gli eventi sintetici di QTest
+non fanno partire il timer dei tooltip di Qt; non ho mosso il puntatore vero dell'utente).
+DA FARE (interpretazione mia): UN solo tooltip per tutta la riga -- «livello» + dettagli e rimedio -- messo su
+riga, icona e testo, cosi' ogni punto della riga risponde uguale. CONTRATTO CAMBIATO: l'icona non mostra piu'
+il solo livello (`tests/test_component_check_dialog_rows.py` riga 192 lo fissava): il livello resta nel nome
+accessibile e apre il tooltip. Test positivo (ogni punto della riga risponde) e negativo (fuori dalle righe
+nessun tooltip della riga); revisione read-only; suite completa DA RIFARE al commit (il codice cambia).
+STATO: CODICE FATTO, NON committato. `kicadgen/gui/component_check_dialog.py` `_show_items`: un tooltip
+(`livello` + righe dei controlli + `item.tooltip`) su riga, icona e testo; i pulsanti della riga non ne hanno
+uno loro, quindi mostrano quello della riga (propagazione di Qt). `tests/test_component_check_dialog_rows.py`:
+asserzione dell'icona aggiornata (prima riga del tooltip = livello) + 2 test in coda (ogni punto di una riga a
+capo risponde col tooltip della riga; lo spazio fra due righe non risponde e due righe non lo condividono).
+Verificato: i 2 test nuovi FALLISCONO sul codice di HEAD e passano sul nuovo; mirata 83 verdi (rows, c6,
+document, documentation). IN ATTESA: test di tutti i file che toccano il pannello (posto `focused`) e rapporto
+del revisore read-only (posto `agent-1`). La suite verde 19711 del 28/11 NON vale piu' per questo albero.
+CORREZIONE di una nota scritta qui prima («il tooltip non va a capo»): era SBAGLIATA, valeva solo per il
+pannello provato da solo; nell'applicazione il filtro dei tooltip (`tooltips.tooltip_html`) li impagina e mette
+in grassetto la PRIMA riga, che ora e' il livello (prima era «titolo: dettaglio»).
+ESITO: tutti i file di test che toccano il pannello 754 verdi + 1 rosso, `tests/test_panel_overlay_r2_check_rows.py`
+(fissava il tooltip del testo uguale alla sola frase «titolo : dettaglio»): contratto aggiornato -- la frase e'
+una RIGA intera del tooltip -- e rieseguito, 50 verdi coi file modificati. REVISORE read-only: nessun alto;
+M1 quel test (corretto); L2 l'aiuto del test sale ora fino alla finestra come Qt (corretto); L3 la docstring del
+negativo prometteva «sotto l'ultima riga», mai misurato (tolta la promessa); il revisore ha mandato veri
+QHelpEvent col filtro dell'applicazione: ogni punto delle righe risponde. LASCIATI, DA DIRE ALL'UTENTE:
+L1 un lettore di schermo sente il tooltip intero su riga, icona e testo (non riprodotto); L4 una riga senza
+dettagli mostra il solo livello; passando sui pulsanti della riga esce il tooltip della riga; stesso genere di
+difetto, piu' lieve, in `main_window.py` ~40016 (`icon_contact_style_3d` nella barra del 3D), NON toccato.
+NON provato dall'utente. Queste ultime correzioni ai test NON ri-revisionate. Suite completa da rifare al commit.
+
+## 27/11 sera — IN CORSO, NON committato: punto (b) «Metadati del componente» prima dei passi 2 e 3 nella scheda KiCad
+Intento ridetto all'utente e confermato («ok»): il gruppo «Metadati del componente» sale da in fondo alla scheda
+a subito sotto «1 · Controllo del componente»; ordine: controllo -> metadati -> «2 · Guarda in KiCad» ->
+«3 · Installa nella libreria». Cambia SOLO la posizione: contenuto, titoli, numeri dei passi e comportamento
+dei campi invariati. Da fare: spostare la chiamata in `_build_kicad_tab` (attenzione: il gruppo veniva costruito
+per ultimo, verificare che non usi widget del passo 3 non ancora creati e che il Tab segua l'ordine a schermo),
+docstring, guida 4 lingue se nomina la posizione, test positivo/negativo dell'ordine, resa vera.
+STATO: CODICE FATTO (chiamata spostata e gruppo COSTRUITO nel posto nuovo, cosi' il Tab segue lo schermo;
+2 test in `tests/test_component_metadata_gui.py`: ordine nel layout e catena del fuoco), mirata 187 verdi,
+resa vera su copia di generated/VE12H-K (scratchpad `render_order.py`): ordine giusto. IN ATTESA: test di
+tutti i file che toccano la scheda KiCad (posto `focused`) e rapporto del revisore read-only
+(kicad-workflow-reviewer). Osservato: sul progetto vero il riquadro era APERTO all'apertura (535 px): aperto
+spinge i passi 2 e 3 sotto la piega di una finestra da 900 px; comportamento preesistente dell'apertura
+automatica, ora piu' visibile -- da dire all'utente. NON committato, utente non ha provato.
+28/11 notte — utente: «risolvi tutto ok, scatena agenti che ti servono e quando hai finito salva la memoria e
+spegni il PC». Interpretazione mia: (1) M2 va risolto: dopo un «Applica ai file» partito dalla scheda KiCad,
+quando il controllo ripartito finisce e l'installazione e' offerta, la scheda scorre fino al passo 3 (solo se
+l'utente e' ancora su quella scheda e sullo stesso progetto; se il controllo trova errori o mancano metadati
+NON scorre: il rimedio e' sopra); l'installazione rifiutata per i metadati porta in vista il riquadro che
+apre. Il riquadro NON viene richiuso (non chiesto). (2) schermate README rigenerate, revisione read-only,
+suite completa a codice fermo. (3) NIENTE commit/push/merge: «risolvi tutto» non e' l'OK esplicito al commit
+(regola), quindi il lavoro resta NON committato con la suite gia' girata; all'utente basta dire «ok commit»
+se nel frattempo nulla e' cambiato. (4) punto (c) pulsante unico del rapporto NON fatto: serve la conferma
+dell'intento. (5) alla fine memoria salvata e PC spento (`shutdown /s`), come chiesto.
+STATO 28/11 (NON committato): FATTO (1): `kicad_scroll`, `kicad_install_group`, `_install_reveal_pending`,
+`KICAD_CHECK_UNSETTLED_STATES`, `_reveal_in_kicad_tab`, `_reveal_install_after_apply` (chiamata in coda a
+`_on_kicad_check_finished`), richiesta posta da `_apply_metadata_to_files`; 9 test in coda a
+`tests/test_kicad_guided_tab.py`. Prova vera (scratchpad `real_reveal.py`, copia di generated/VE12H-K,
+finestra 1440x900, clic vero su «Applica ai file» col riquadro aperto): scorrimento 0 -> 619/619, passo 3 in
+vista, installazione abilitata; un «Controlla di nuovo» da solo NON sposta la pagina.
+DIFETTO PREESISTENTE TROVATO E CORRETTO (scratchpad `why_open.py`, traccia vera): il riquadro dei metadati si
+APRIVA A OGNI APERTURA DI PROGETTO anche senza nulla da compilare. Causa: `_switch_project` scrive il nome
+PRIMA di caricare i metadati salvati, il rinfresco vede i campi vuoti e `_auto_expand_metadata` apre sul
+blocco finto. Correzione: `_auto_expand_metadata` non fa nulla mentre `_restoring_project` e' vero (il primo
+rinfresco dopo il ripristino giudica i campi caricati); 2 test (positivo e gemello negativo) in
+`tests/test_required_metadata.py`. Con questo un progetto completo si apre col riquadro CHIUSO e i tre passi
+in vista (schermate README `it-kicad.png`/`en-kicad.png` rigenerate; le altre immagini rimesse com'erano).
+SECONDO REVISORE (read-only, sul reveal): nessun alto; TUTTO CORRETTO: M-A lo scorrimento guarda i comandi
+di installazione VERI (abilitati dal cancello appena rinfrescato), non due soli motivi -- prima scorreva al
+passo 3 anche con i comandi spenti da un blocco dei file; M-B una generazione che non ha scritto nulla
+(errore, interruzione, risultato superato) lascia cadere la richiesta (`_install_reveal_written`, posta da
+`_on_generated`, letta in `_on_generation_finished`); L-1 uscire dalla scheda KiCad lascia cadere la richiesta
+(`_on_tab_changed`); L-2 anche il cambio progetto (`_switch_project`); L-3 un controllo finito prima della
+scrittura non consuma la richiesta; file riscritti identici (nessun controllo riparte) -> la fine della
+generazione serve la richiesta; L-4 guardia `sip.isdeleted` nella chiamata differita. TROVATO DAL TEST
+DALL'INIZIO ALLA FINE (vero «Applica ai file»): la richiesta era posta DOPO `_generate`, il cui esito puo'
+arrivare prima del ritorno -> ora e' posta PRIMA e lasciata cadere se la generazione non parte.
+`tests/test_kicad_guided_tab.py`: 14 test del reveal, 71 verdi col test della documentazione. Prova vera
+ripetuta dopo le correzioni: stesso esito (0 -> 619, passo 3 in vista; ricontrollo semplice non sposta).
+DA DIRE ALL'UTENTE (L-5, scelta mia, non sua): lo scorrimento avviene anche quando il controllo finisce con
+AVVISI (l'installazione e' permessa): col riquadro aperto gli avvisi freschi del passo 1 escono dall'alto.
+NON ri-revisionate da un agente: queste correzioni del secondo giro e il rimedio del riquadro che si apriva.
+SUITE COMPLETA 28/11 a codice fermo (log `.venv/suite-1128a.log`): VERDE, `EXIT=0`, nessun rosso --
+19711 passati, 14 saltati, 19 sottotest (meta' 11931/10/19 e 7780/4). Dopo la corsa NESSUN file toccato
+(solo questo handoff e la memoria): se nulla cambia, al commit basta l'OK dell'utente, senza rifarla.
+NON COMMITTATO (serve l'OK esplicito). Al commit: pre-commit-check, numeri in `.claude/CLAUDE.md` e qui,
+NON aggiungere le 9 cartelle `tmp*/` nella radice. PC spento su richiesta dell'utente a fine lavoro.
+AGGIORNAMENTO precedente: test dei file che toccano la scheda KiCad 972 verdi; guida 144 verdi. Revisore read-only:
+nessun difetto funzionale (niente nel costruttore del gruppo tocca widget dei passi 2/3; catena del fuoco
+coerente). M1 CORRETTO: README.md, README.it.md e le 4 guide dicevano «sotto i passi» -> «fra il passo 1 e il
+passo 2». L1 CORRETTO: il test del fuoco controlla anche l'ultimo comando del riquadro. M2 APERTO, DA
+DECIDERE CON L'UTENTE (comportamento nuovo, non una correzione): col riquadro aperto (si apre da solo quando
+manca un campo obbligatorio, cioe' alla prima visita di un componente nuovo) i passi 2 e 3 escono dalla vista
+e dopo «Applica ai file» nulla scorre al passo 3 ne' richiude il riquadro. L3 lasciato: «Tre passi» con un
+riquadro non numerato fra 1 e 2. DA FARE AL COMMIT: rigenerare le schermate README della scheda KiCad
+(`tools/make_readme_screenshots.py`), suite completa. «Tests» di GitHub su `main` `7e0089e`: VERDE. Punto (c)
+(un solo pulsante del rapporto) NON iniziato: da ridire all'utente prima del codice.
+
 ## 27/11 sera — FATTO E COMMITTATO su `FOOTPRINT-ADVANCE` come `20bb689`, pushato e mergiato in `main` come `7e0089e` (utente: «ok», 27/11 sera): icona di avviso/errore accanto ai campi + modale
 ESITO ore 19:22 (ora del PC): suite completa a codice fermo, log `.venv/suite-1127d.log`, `EXIT=0`, nessun
 rosso: 19693 passati, 14 saltati, 19 sottotest (meta' A 11915/10/19 in 1 h 06, meta' B 7778/4 in 51 min).
