@@ -1,6 +1,20 @@
 # STATO ATTUALE (aggiornare a ogni commit)
 
 ## 28/11 ore 12:55 — COMMITTATO `d0f6bda` su `FOOTPRINT-ADVANCE` (riordino scheda KiCad, scorrimento al passo 3, tooltip delle righe)
+FATTO, 28/11 pomeriggio: workflow di release 46145367952 VERDE; Release **v1.0.11** pubblicata («Latest»),
+`KiCadGen-1.0.11.msi` 488.890.329 byte, SHA-256 a5943563406258b40a7ad695c794377020ff6d25bb8d8d587ce406380d3dfed3,
+https://github.com/MirkoUgoliniDev/KiCad-ComponentGenerator/releases/tag/v1.0.11 . Release v1.0.7, v1.0.8,
+v1.0.9, v1.0.10 CANCELLATE (confermato dall'utente); i loro tag restano (ruleset); restano le Release v1.0.11
+e «models». `main` (`a75ff0d`) riportato in `FOOTPRINT-ADVANCE` (fast-forward). NON fatto: MSI costruito in
+locale (lo costruisce GitHub; in `dist` c'e' ancora il vecchio `KiCadGen-1.0.10.msi`, non toccato); prova di
+installazione in macchina virtuale (la fa l'utente); l'utente NON ha detto di aver provato scorrimento e
+riordino, solo «va bene per ora». APERTI: 18 segnalazioni Dependabot; punto (c) pulsante unico del rapporto
+(ridire l'intento prima del codice); icona «Tipo contatto» della barra 3D con lo stesso difetto di tooltip.
+(cronaca:) ore 14:40 circa: pushato; merge in `main` = `782efbd`, pushato; «Tests» di GitHub su `782efbd`
+VERDE (run 46141569610); `publish-release.ps1 -Version 1.0.11` eseguito DA `main`: commit `a75ff0d`
+«release: v1.0.11», tag `v1.0.11` pushato; workflow di release in corso (run 46145367952). DA FARE: quando la
+Release v1.0.11 ha il suo MSI, cancellare le Release v1.0.7-v1.0.10; riportare `main` in `FOOTPRINT-ADVANCE`;
+committare questo handoff (modificato su `main`, non committato). Checkout attuale: `main`.
 Suite completa a codice fermo, log `.venv/suite-1128b.log`, `EXIT=0`, nessun rosso: 19713 passati, 14 saltati,
 19 sottotest (meta' 11933/10/19 in 1 h 22 e 7780/4 in 1 h 04). IN CORSO: push, merge in `main`, push; attesa
 di «Tests» verde su GitHub per l'HEAD di `main`; poi `publish-release.ps1 -Version 1.0.11` DA `main` (come la
