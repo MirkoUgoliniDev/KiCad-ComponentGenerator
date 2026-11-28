@@ -1,5 +1,62 @@
 # STATO ATTUALE (aggiornare a ogni commit)
 
+## PROSSIMO LAVORO — punto (c): UN SOLO pulsante del rapporto nella scheda KiCad (NON INIZIATO, nessun codice toccato)
+Scritto il 28/11 pomeriggio su richiesta dell'utente («ok scrivi un handoff per questa ultima attivita' del
+pulsante unico»). Punto di partenza: branch `FOOTPRINT-ADVANCE` allineato a `main` `a75ff0d` (release v1.0.11)
+piu' i soli commit di documenti; albero pulito; suite 19713 passati, 14 saltati, 19 sottotest.
+
+**Richiesta dell'utente (27/11):** un solo pulsante «Rapporto» al posto di «Copia rapporto» + «Rapporto di
+verifica…».
+
+**Intento ridetto all'utente il 28/11 e sua risposta.** Proposta: un pulsante «Rapporto…» nel passo 1 che apre
+un piccolo menu con due voci, «Copia negli appunti» e «Salva come file…»; le due funzioni restano IDENTICHE,
+cambia solo da dove si lanciano; mentre un rapporto e' in preparazione il pulsante resta «Interrompi il
+rapporto». Domanda posta: «va bene cosi', o intendevi un pulsante che fa una sola delle due cose?». Risposta:
+«ok scrivi un handoff per questa ultima attivita'». INTERPRETAZIONE MIA: «ok» = la proposta del menu va bene.
+NON e' una conferma esplicita della forma a menu: chi riprende lo dica in una riga prima di scrivere codice
+(«faccio il pulsante con le due voci, confermi?»), una domanda sola.
+
+**Com'e' oggi (verificato il 28/11 leggendo il codice):**
+- «Copia rapporto»: `ComponentCheckPanel.copy_button`, `kicadgen/gui/component_check_dialog.py` ~511, nella
+  riga di «Mostra dettagli tecnici»; copia `_copy_text()` negli appunti; spento a riposo e durante il
+  controllo (~579, ~618), acceso a controllo finito (~1275); testo rimesso in `retranslate` (~679); sta nella
+  lista dei pulsanti senza auto-default (~522).
+- «Rapporto di verifica…»: `btn_verification_report`, `kicadgen/gui/main_window.py` ~18743, in una riga sua
+  sotto il pannello, con la riga di stato `label_report_status`; clic -> `_export_verification_report`
+  (~23174: chiede dove, scrive JSON, HTML e PDF fuori dal thread della GUI). Etichette `REPORT_IDLE_LABEL` /
+  `REPORT_STOP_LABEL` e dettagli in ~22861; `_refresh_verification_report_action` (~22929) lo abilita col suo
+  motivo (`_verification_report_block`) o lo trasforma in «Interrompi il rapporto» mentre gira.
+- I due pulsanti stanno in due oggetti diversi: uno nel pannello (riusabile, senza finestra), l'altro nella
+  finestra. Il pulsante unico deve vivere in UN posto: da decidere nel progetto (proposta: nella finestra,
+  al posto di `btn_verification_report`, con la voce «Copia negli appunti» che chiama il pannello;
+  `copy_button` tolto dalla riga dei dettagli o lasciato nascosto -- guardare prima chi lo usa).
+
+**Cose da non rompere (contratti esistenti):**
+- La copia e' permessa solo a controllo finito; il salvataggio ha i suoi blocchi (`_verification_report_block`)
+  con il motivo nel tooltip: le due voci del menu si abilitano SEPARATAMENTE, ognuna col suo motivo; il
+  pulsante resta cliccabile se almeno una voce lo e'.
+- Mentre il rapporto gira: un clic interrompe (niente menu), come adesso.
+- Invio non deve lanciare nulla (nessun pulsante predefinito nelle righe e nel pannello).
+- Tastiera: il menu si apre con Spazio/Invio sul pulsante e si chiude con Esc; Tab segue l'ordine a schermo.
+- Testi: ogni stringa nuova con le 4 traduzioni (skill `add-ui-text`), catalogo nel DB dei profili al commit;
+  le stringhe non piu' usate si tolgono dal catalogo solo se nessun altro le usa (cercare prima).
+- Documenti che nominano i due pulsanti: guida in 4 lingue (`kicadgen/gui/assets/help/guida*.html`),
+  `README.it.md`/`README.md`, schermate `docs/images/*-kicad.png` (`tools/make_readme_screenshots.py`).
+- Test che oggi nominano i due pulsanti (contratti da aggiornare capendo perche', non da allentare):
+  `tests/test_card_redesign_1127.py`, `tests/test_check_panel_c6_language_and_crash.py`,
+  `tests/test_fix_1121_h1_report.py`, `tests/test_window_wiring_1119.py` (e `tests/test_profile_dialog.py`,
+  da controllare: potrebbe essere un omonimo).
+
+**Come procedere (regole del progetto):** handoff prima del codice; test positivo e negativo (es. controllo non
+finito -> «Copia» spenta e «Salva» col suo motivo; rapporto in corso -> clic interrompe e non apre il menu);
+prova VERA su una copia di `generated/VE12H-K` con clic veri; revisione read-only (`kicad-workflow-reviewer`);
+suite completa solo al commit; commit/push/merge solo con l'OK esplicito dell'utente per quel giro.
+
+**Altro aperto, segnalato e MAI autorizzato:** 18 segnalazioni Dependabot su GitHub (mai guardate); icona
+«Tipo contatto» della barra 3D (`main_window.py` ~40016) con lo stesso difetto di tooltip delle righe del
+controllo; un lettore di schermo sente il tooltip intero su riga, icona e testo delle righe del controllo
+(non riprodotto); in `dist` resta il vecchio `KiCadGen-1.0.10.msi` locale.
+
 ## 28/11 ore 12:55 — COMMITTATO `d0f6bda` su `FOOTPRINT-ADVANCE` (riordino scheda KiCad, scorrimento al passo 3, tooltip delle righe)
 FATTO, 28/11 pomeriggio: workflow di release 46145367952 VERDE; Release **v1.0.11** pubblicata («Latest»),
 `KiCadGen-1.0.11.msi` 488.890.329 byte, SHA-256 a5943563406258b40a7ad695c794377020ff6d25bb8d8d587ce406380d3dfed3,
