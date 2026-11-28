@@ -12685,6 +12685,8 @@ class MainWindow(QMainWindow):
         self._stop_preview_render()
         # The closing project is free for other windows again.
         self._release_project_lock()
+        # A step-3 reveal asked in the closing project dies with it (L-2).
+        self._drop_install_reveal()
         self._restoring_project = True
         try:
             self._reset_project_runtime_state()
@@ -18647,8 +18649,9 @@ class MainWindow(QMainWindow):
             are done: 1 the component check, whose outcome stays on screen;
             2 the optional look in KiCad; 3 the installation, offered only on
             a check of the CURRENT files that found no error, with the files it
-            copies listed inside it. The metadata follow below, the box
-            opening by itself when it is what blocks.
+            copies listed inside it. The metadata sit between step 1 and
+            step 2 (user, 2026-11-27: check, metadata, look, install), the
+            box opening by itself when it is what blocks.
         @note Every command carries its name as text (user, same day: the
             icon-only row could only be read by hovering), the folder and the
             per-file remedies included; the remedies show only while their
@@ -18670,6 +18673,15 @@ class MainWindow(QMainWindow):
         outer.setSpacing(14)
         scroll.setWidget(content)
         scroll_outer.addWidget(scroll)
+        #: The tab's scroll area: a step is brought into view when the user's
+        #: own command made it the place to look at (`_reveal_in_kicad_tab`).
+        self.kicad_scroll = scroll
+        #: Project key of an «Applica ai file» whose outcome step 3 has not
+        #: shown yet, None otherwise (`_reveal_install_after_apply`).
+        self._install_reveal_pending = None
+        #: True once the generation of that «Applica ai file» has written the
+        #: footprint of the current parameters (`_on_generated`).
+        self._install_reveal_written = False
 
         intro_row = QHBoxLayout()
         intro = QLabel(
@@ -18738,6 +18750,13 @@ class MainWindow(QMainWindow):
         #: (Italian source, values) of the status line, None to hide it.
         self._report_status_source = None
         outer.addWidget(check_group)
+
+        # ── the metadata the files carry ──
+        # Right under the check (user, 2026-11-27): its rows name these
+        # fields, and they must be filled before step 3 can install, so they
+        # come before the steps that use them and not at the foot of the tab.
+        # Built here, not only placed here, so that Tab follows the screen.
+        outer.addWidget(self._build_metadata_group())
 
         # ── 2 · look in KiCad (optional) ──
         preview_group = QGroupBox("2 · Guarda in KiCad (facoltativo)")
@@ -18920,10 +18939,9 @@ class MainWindow(QMainWindow):
         self.file_paths_detail.hide()
         artifacts_form.addRow(self.file_paths_detail)
         self._align_form(artifacts_form, "kicad")
+        #: Step 3's box, the target of `_reveal_install_after_apply`.
+        self.kicad_install_group = install_group
         outer.addWidget(install_group)
-
-        # ── the metadata the files carry ──
-        outer.addWidget(self._build_metadata_group())
         outer.addStretch()
         self._refresh_output_actions()
         return tab
@@ -20519,7 +20537,14 @@ class MainWindow(QMainWindow):
             rewritten, deleted outside the program) changes nothing: the last
             known state is kept, so such a refresh during a regeneration
             cannot pose as «unblocked» and reopen the box afterwards.
+        @note A refresh while a project is being restored changes nothing
+            either (2026-11-28): the name is set before the saved metadata
+            are loaded, so the fields read empty for a moment and every
+            complete project opened its box on a block that did not exist.
+            The first refresh after the restore judges the loaded fields.
         """
+        if getattr(self, "_restoring_project", False):
+            return
         group = getattr(self, "group_metadata", None)
         key = self._metadata_project_key()
         last_key, last_blocked = getattr(self, "_metadata_block_seen", (None, False))
@@ -20548,6 +20573,8 @@ class MainWindow(QMainWindow):
         if reason:
             if hasattr(self, "group_metadata"):
                 self.group_metadata.setExpanded(True)
+                # The box is the answer: it must also be the thing in view.
+                self._reveal_in_kicad_tab(self.group_metadata)
             self._append_log(reason)
             QMessageBox.warning(self, self.i18n.text("Metadati del componente"), reason)
             return True
@@ -21686,7 +21713,16 @@ class MainWindow(QMainWindow):
                 "riscritti.\n{errors}").format(errors="\n".join("⛔ " + f.message for f in errors)))
             return
         self._save_project_config(force=True)
+        if self.tabs.currentIndex() == TAB_KICAD:
+            # The files are about to be rewritten and the check will run
+            # again: when it allows the installation, step 3 is shown
+            # (`_reveal_install_after_apply`). Asked BEFORE the generation
+            # starts: its outcome may arrive before `_generate` returns, and a
+            # request placed afterwards would miss it and wait for ever.
+            self._install_reveal_pending = self._metadata_project_key()
+            self._install_reveal_written = False
         if not self._generate(footprint_only=True):
+            self._drop_install_reveal()
             self._append_log(self.i18n.text(
                 "Metadati salvati nel progetto; i file verranno riscritti alla prossima generazione."))
             self._refresh_klc_findings()
@@ -22617,6 +22653,76 @@ class MainWindow(QMainWindow):
         self._show_kicad_check_idle()
         self._refresh_kicad_command_gate()
         self._schedule_kicad_check()
+        self._reveal_install_after_apply()
+
+    #: Check states in which the verdict about the current files is still to
+    #: come: a pending reveal of step 3 keeps waiting.
+    KICAD_CHECK_UNSETTLED_STATES = frozenset({"none", "stale", "running"})
+
+    def _reveal_in_kicad_tab(self, widget: QWidget) -> None:
+        """@brief Bring one box of the KiCad tab into view, once its layout has settled.
+
+        @param widget A box inside the tab's scroll area.
+        @note Deferred by one event-loop turn: a box that has just been
+            opened has its new height only after the layout ran. Nothing
+            happens off the KiCad tab (a scroll the user does not see would
+            only move the page they come back to) or after the window closed.
+        """
+        def reveal() -> None:
+            from PyQt6 import sip
+            # No receiver to drop this call with the window (this PyQt6 has
+            # no context overload of singleShot): the objects are checked.
+            if sip.isdeleted(self) or sip.isdeleted(widget):
+                return
+            scroll = getattr(self, "kicad_scroll", None)
+            if scroll is None or sip.isdeleted(scroll) or getattr(self, "_window_closed", False):
+                return
+            if self.tabs.currentIndex() != TAB_KICAD:
+                return
+            scroll.ensureWidgetVisible(widget, 0, 14)
+
+        QTimer.singleShot(0, reveal)
+
+    def _reveal_install_after_apply(self) -> None:
+        """@brief Show step 3 when the «Applica ai file» the user pressed has made it available.
+
+        @note Review 2026-11-27 (M2) of the metadata box moved above steps 2
+            and 3: the open box pushes step 3 out of view, so the installation
+            became available where the user could not see it. The reveal
+            belongs to that command only -- a check that ends for any other
+            reason never moves the page.
+        @note Nothing is shown while the installation is still refused (a
+            required field empty, a check error, files out of step): the
+            remedy is above, in the box and in step 1, and scrolling away from
+            it would hide it. «Refused» is read from the install commands
+            themselves, which the gate has just refreshed with every block
+            (review 2026-11-28, M-A: the KiCad gate block was left out).
+        @note Until the generation has written the footprint, or while the check has not settled
+            on the current files, the request waits (the generation's end and
+            the next run call this again). Another project, leaving the tab
+            and a generation that wrote nothing drop it (`_drop_install_reveal`).
+        """
+        pending = getattr(self, "_install_reveal_pending", None)
+        if pending is None:
+            return
+        if pending != self._metadata_project_key():
+            self._drop_install_reveal()
+            return
+        if not getattr(self, "_install_reveal_written", False):
+            # The generation has not written the footprint yet: a check that
+            # ends meanwhile read the previous files (review 2026-11-28, L-3).
+            return
+        if self._kicad_check_state() in self.KICAD_CHECK_UNSETTLED_STATES:
+            return
+        self._drop_install_reveal()
+        if not any(getattr(self, name).isEnabled() for name in ("btn_export", "btn_install_global")):
+            return
+        self._reveal_in_kicad_tab(self.kicad_install_group)
+
+    def _drop_install_reveal(self) -> None:
+        """@brief Forget the «Applica ai file» waiting to show step 3."""
+        self._install_reveal_pending = None
+        self._install_reveal_written = False
 
     #: `Check.code` of the row the window adds to the component check when
     #: the STEP on disk was not built from the current data
@@ -27423,6 +27529,17 @@ class MainWindow(QMainWindow):
         self._fp_rewrite_in_flight = False
         self._retry_footprint_rewrite()
         QTimer.singleShot(0, self._refresh_mounting_actions)
+        if getattr(self, "_install_reveal_pending", None) is not None:
+            if not getattr(self, "_install_reveal_written", False):
+                # Fault, interruption or a result of parameters changed
+                # meanwhile: nothing this command asked for was written, so
+                # no later check may move the page in its name (review
+                # 2026-11-28, M-B).
+                self._drop_install_reveal()
+            else:
+                # Files rewritten byte for byte restart no check: the request
+                # is settled here, once the gate has followed the write.
+                QTimer.singleShot(0, self._reveal_install_after_apply)
         aborted = self._abort_pending
         self._abort_pending = False
         if self._manual_cad_overlay:
@@ -27534,6 +27651,8 @@ class MainWindow(QMainWindow):
         # the symbol below is exported and the editor never shows a state it
         # cannot leave.
         self._reconcile_pinout_with_written_footprint()
+        # The «Applica ai file» waiting to show step 3 has written its file.
+        self._install_reveal_written = True
         # The rows must follow the pads just written, or the quiet save
         # refuses a stale baseline after every first generation (review C, 5).
         # A generation writes the project: the places the pins of pads it
@@ -48017,6 +48136,10 @@ class MainWindow(QMainWindow):
         @param index Index of the current tab (Qt `currentChanged`).
         """
         self._refresh_output_actions()
+        if self.tabs.currentIndex() != TAB_KICAD:
+            # The user looked away from the KiCad tab: a scroll on their
+            # return, minutes later, would answer nothing they did (L-1).
+            self._drop_install_reveal()
         # The realignment may have turned this tab off and moved the
         # window elsewhere (nested currentChanged): the work of a tab
         # that is no longer visible is not done (audit 25/09).

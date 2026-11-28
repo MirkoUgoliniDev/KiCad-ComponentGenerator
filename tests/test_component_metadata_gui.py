@@ -451,3 +451,56 @@ def test_a_datasheet_path_with_blanks_reaches_both_files(window, monkeypatch):  
     assert "C:/Documenti del progetto/ds.pdf" in footprint
     symbol = (folder / f"{name}.kicad_sym").read_text(encoding="utf-8")
     assert "C:/Documenti del progetto/ds.pdf" in symbol
+
+
+# ── Position in the guided tab (user, 2026-11-27: check, metadata, look, install) ──
+
+def _kicad_groups(window):
+    """Titled boxes of the KiCad tab's column, top to bottom, with their widgets."""
+    layout = window.group_metadata.parentWidget().layout()
+    return [layout.itemAt(index).widget() for index in range(layout.count())
+            if layout.itemAt(index).widget() is not None]
+
+
+def _focus_position(start, target, limit=4000):
+    """Steps of the focus chain from `start` to `target`, None when the chain wraps first."""
+    widget = start.nextInFocusChain()
+    for step in range(1, limit):
+        if widget is target:
+            return step
+        if widget is start:
+            return None
+        widget = widget.nextInFocusChain()
+    return None
+
+
+def test_the_metadata_sit_between_the_check_and_the_steps_that_use_them(window):  # noqa: F811
+    """@brief Positive and negative: the box follows step 1 and comes before steps 2 and 3."""
+    groups = _kicad_groups(window)
+    position = groups.index(window.group_metadata)
+    check = groups.index(window.kicad_check_panel.parentWidget())
+    preview = groups.index(window.btn_test_kicad.parentWidget())
+    install = groups.index(window.btn_export.parentWidget())
+    assert position == check + 1
+    assert position < preview < install
+    # Negative: nothing of the guided path is left after step 3.
+    assert install == len(groups) - 1
+
+
+def test_tab_meets_the_metadata_fields_in_the_order_of_the_screen(window):  # noqa: F811
+    """@brief The focus chain follows the new place: check, fields, «Apri in KiCad», install.
+
+    Negative: from the designator the chain reaches step 2 before it comes
+    back to the check's «Controlla di nuovo», so the box is not merely drawn
+    higher while Tab still visits it last.
+    """
+    rerun = window.btn_verify_component
+    reference = window.field_reference
+    to_reference = _focus_position(rerun, reference)
+    to_preview = _focus_position(rerun, window.btn_test_kicad)
+    to_install = _focus_position(rerun, window.btn_export)
+    assert to_reference is not None and to_preview is not None and to_install is not None
+    assert to_reference < to_preview < to_install
+    # The tail of the box too (review 2026-11-27, L1): its last control comes before step 2.
+    assert to_reference < _focus_position(rerun, window.btn_choose_library_reference) < to_preview
+    assert _focus_position(reference, window.btn_test_kicad) < _focus_position(reference, rerun)

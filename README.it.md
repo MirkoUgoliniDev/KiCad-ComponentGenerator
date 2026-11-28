@@ -515,7 +515,7 @@ I file generati restano locali finché non li installi esplicitamente.
 
 La scheda è un percorso in **tre passi**, nell'ordine in cui si fanno:
 **1 · Controllo del componente**, **2 · Guarda in KiCad (facoltativo)** e
-**3 · Installa nella libreria**; sotto i passi ci sono i metadati del
+**3 · Installa nella libreria**; fra il passo 1 e il passo 2 ci sono i metadati del
 componente. Il pulsante **Guida**, in alto a destra, apre una procedura in tre
 pagine: installa, aggiungi il simbolo allo schema, aggiorna il PCB.
 
@@ -701,7 +701,7 @@ illeggibile (`kicad_exports.json`) viene spostato da parte come
 `kicad_exports.json.corrupt-<data-ora>` e ne viene iniziato uno nuovo, così
 nessuna registrazione si perde in silenzio.
 
-**Metadati del componente** (sotto i passi, chiuso per default; il riquadro
+**Metadati del componente** (fra il passo 1 e il passo 2, chiuso per default; il riquadro
 si apre da solo quando è ciò che blocca): designatore di riferimento (solo
 lettere; la proposta in grigio conta come compilata), descrizione, parole
 chiave, datasheet (URL o file), filtri footprint. Designatore, descrizione,

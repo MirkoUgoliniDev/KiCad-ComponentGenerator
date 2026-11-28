@@ -89,7 +89,9 @@ def test_title_and_detail_rows_and_tooltips_use_the_catalogue_colon(qapp, monkey
     assert dialog.items[0].text == 'Solidi 3D : Presenza di solidi non confermata.'
     tooltips = [label.toolTip() for label in dialog.items_box.findChildren(ccd.QLabel)
                 if label.property('i18n_skip')]
-    assert 'Solidi 3D : Presenza di solidi non confermata.' in tooltips
+    # CONTRACT CHANGED 2026-11-28: the row's tooltip opens with its level, so
+    # the «title : detail» sentence is one whole LINE of it, no longer all of it.
+    assert any('Solidi 3D : Presenza di solidi non confermata.' in tooltip.splitlines() for tooltip in tooltips)
     dialog.close()
     # Negative: in Italian the colon sticks to the title.
     dialog = _dialog(qapp, monkeypatch, [_NO_REMEDY])

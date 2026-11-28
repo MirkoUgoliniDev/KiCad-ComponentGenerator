@@ -499,7 +499,7 @@ Generated files stay local until you install them explicitly.
 
 The tab is a guided path in **three steps**, in the order they are done:
 **1 · Component check**, **2 · Look at it in KiCad (optional)** and
-**3 · Install in the library**; the component metadata follow below. The
+**3 · Install in the library**; the component metadata sit between step 1 and step 2. The
 **Guide** button at the top right opens a three-page walkthrough: install,
 add the symbol to the schematic, update the PCB.
 
@@ -674,7 +674,7 @@ day (or delete it yourself). An export history that can no longer be read
 `kicad_exports.json.corrupt-<date-time>` and a new one is started, so no
 record is lost silently.
 
-**Component metadata** (below the steps, collapsed by default; the box opens
+**Component metadata** (between step 1 and step 2, collapsed by default; the box opens
 by itself when it is what blocks): reference designator (letters only; the
 grey proposal counts as filled), description, keywords, datasheet (URL or
 file), footprint filters. Designator, description, keywords and datasheet are
