@@ -11,6 +11,8 @@ check by itself, a VIEW and a failure do not, a HAND-OFF closes the dialog;
 each check once. The verification is faked. Positive and negative cases.
 """
 
+from PyQt6.QtCore import QPoint
+
 from kicadgen.gui import component_check_dialog as ccd
 from kicadgen.services import component_check as check
 from kicadgen.services.component_check import Check
@@ -189,7 +191,10 @@ def test_the_level_is_named_for_screen_readers_and_in_the_copy(qapp, monkeypatch
     # checklist icon and the level «Da fare in KiCad».
     icons = [label for label in dialog.items_box.findChildren(ccd.QLabel) if label.text() in ('✖', '⚠', '☐')]
     assert [icon.accessibleName() for icon in icons] == ['Errore', 'Da fare in KiCad']
-    assert icons[0].toolTip() == 'Errore'
+    # CONTRACT CHANGED 2026-11-28 (user: the tooltip did not always show over
+    # the icons): the icon's tooltip is the row's, opened by the level, no
+    # longer the level alone -- see the two tests at the end of this file.
+    assert icons[0].toolTip().splitlines()[0] == 'Errore'
     copied = dialog._copy_text()
     # CONTRACT CHANGED 2026-11-15 (round 2): the overlap row's numbers are
     # PADS (`PAD_NUMBER_CODES`), so the range reads «pad», not «pin».
@@ -289,4 +294,63 @@ def test_an_interrupted_run_says_so_and_claims_nothing_passed(qapp, monkeypatch)
     dialog._finished()
     assert dialog.headline.text() == 'Verifica interrotta: 3 controlli eseguiti.'
     assert all(item.rank != ccd.RANK_PASSED for item in dialog.items)
+    dialog.close()
+
+
+# ── One tooltip over the whole row (user report 2026-11-28) ───────────────
+
+def _tooltip_at(box, point):
+    """The tooltip Qt shows for `point` of `box`: the deepest widget there, else the first ancestor
+    with one, up to the window (where Qt stops handing the request on)."""
+    widget = box.childAt(point) or box
+    while not widget.toolTip() and not widget.isWindow() and widget.parentWidget() is not None:
+        widget = widget.parentWidget()
+    return widget.toolTip()
+
+
+def _laid_out_rows(qapp, dialog, width):
+    """Show the panel `width` px wide and return its rows' widgets, laid out."""
+    dialog.resize(width, 600)
+    dialog.show()
+    for _ in range(5):
+        qapp.processEvents()
+    layout = dialog.items_layout
+    return [layout.itemAt(index).widget() for index in range(layout.count())]
+
+
+def test_every_point_of_a_row_answers_with_the_rows_tooltip(qapp, monkeypatch):
+    """@brief Positive: in a row several lines tall, the bands above, below and beside the small
+    icon answer like the icon and the sentence -- level first, then title, detail and remedy."""
+    long_remedy = 'Confronta questi pad con il disegno quotato del costruttore. ' * 12
+    wrapped = Check('WARN', 'Pad stimati', 'Pad 1–5 stimati.', 'technical', 2, long_remedy, None, 'pads_est')
+    dialog = _dialog(qapp, monkeypatch, [wrapped, _DRC],
+                     actions={check.ACTION_SHOW_IN_KICAD: lambda: None})
+    rows = _laid_out_rows(qapp, dialog, 420)
+    icon = rows[0].findChildren(ccd.QLabel)[0]
+    # The structural premise: the icon is much shorter than its wrapped row.
+    assert rows[0].height() >= 3 * icon.height()
+    expected = rows[0].toolTip()
+    assert expected.splitlines()[0] == 'Da rivedere'
+    assert 'Pad stimati: Pad 1–5 stimati.' in expected and 'Rimedio: Confronta questi pad' in expected
+    box = dialog.items_box
+    answers = {_tooltip_at(box, rows[0].mapTo(box, QPoint(x, y)))
+               for x in range(0, rows[0].width(), 3) for y in range(rows[0].height())}
+    assert answers == {expected}
+    # The second row, with a button: the same rule, its own text everywhere.
+    answers = {_tooltip_at(box, rows[1].mapTo(box, QPoint(x, y)))
+               for x in range(0, rows[1].width(), 3) for y in range(rows[1].height())}
+    assert answers == {rows[1].toolTip()} and 'Anello troppo sottile' in rows[1].toolTip()
+    dialog.close()
+
+
+def test_a_rows_tooltip_stops_at_the_rows_edge(qapp, monkeypatch):
+    """@brief Negative: the space between two rows answers nothing (no ancestor up to the window
+    has a tooltip) and two rows never share a tooltip."""
+    dialog = _dialog(qapp, monkeypatch, [_ERROR, _DRC])
+    rows = _laid_out_rows(qapp, dialog, 700)
+    box = dialog.items_box
+    assert rows[0].toolTip() and rows[1].toolTip() and rows[0].toolTip() != rows[1].toolTip()
+    gap = range(rows[0].geometry().bottom() + 1, rows[1].geometry().top())
+    assert len(gap) > 0, 'the rows are spaced: there is a band between them'
+    assert {_tooltip_at(box, QPoint(x, y)) for x in range(0, box.width(), 5) for y in gap} == {''}
     dialog.close()

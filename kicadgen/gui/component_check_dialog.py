@@ -1057,6 +1057,10 @@ class ComponentCheckPanel(QWidget):
     def _show_items(self):
         """One row per item: icon, sentence (full detail as tooltip), its own buttons.
 
+        @note The tooltip -- the level, then each check's title, detail and
+            remedy -- is the same over the whole row: row, icon, sentence and,
+            having no tooltip of their own, the row's buttons.
+
         @note The highlighted button (object name «primary») is the first
             button of the FIRST row when that row is an error, or -- without
             any error row -- an importance-2 row; a first row without a
@@ -1075,7 +1079,6 @@ class ComponentCheckPanel(QWidget):
             icon = QLabel(item.icon)
             icon.setFixedWidth(18)
             icon.setAccessibleName(level)
-            icon.setToolTip(level)
             icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
             line.addWidget(icon, alignment=Qt.AlignmentFlag.AlignVCenter)
             # The manual row names itself («Da fare in KiCad: …»): it is a
@@ -1101,7 +1104,16 @@ class ComponentCheckPanel(QWidget):
                                   if not getattr(r, 'needs_cli', False))]
             if item.tooltip:
                 tips.append(item.tooltip)
-            text.setToolTip('\n'.join(tips))
+            # ONE tooltip for the whole row, on the row itself and on its two
+            # labels: the icon is 18x16 px inside a row that a wrapped sentence
+            # makes several lines tall, so a tooltip living only on the labels
+            # left dead bands above, below and beside the icon (user report
+            # 2026-11-28). Qt hands a tooltip request the labels do not answer
+            # to the row; the labels carry the same text so that no point of
+            # the row answers differently from its neighbour.
+            tip = '\n'.join([level] + tips)
+            for part in (row, icon, text):
+                part.setToolTip(tip)
             line.addWidget(text, 1, Qt.AlignmentFlag.AlignVCenter)
             first = True
             for action in item.actions:

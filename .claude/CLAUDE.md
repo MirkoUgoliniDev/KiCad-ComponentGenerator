@@ -232,8 +232,11 @@ contradicts the measure; point 150, `FIX` only: profile field «Modello lettura 
 checkbox, one review window in two stages with the detector's reading kept beside the AI's,
 three-section «Parametri» modal, phantom sides excluded by the photo, pulsing running mark,
 unread row spacing ignored, pad width at the pitch downgraded, lands measured on the photo)
-is 19693 passed,
-14 skipped and 19 subtests (2026-11-27 evening, branch `FOOTPRINT-ADVANCE` commit `20bb689`, NOT merged into `main`, halves 11915/10/19 and 7778/4, no red, run on frozen code:
+is 19713 passed,
+14 skipped and 19 subtests (2026-11-28, branch `FOOTPRINT-ADVANCE` commit `d0f6bda` merged into `main`, halves 11933/10/19 and 7780/4, no red, run on frozen code:
+«Metadati del componente» under step 1 of the KiCad tab, automatic scroll to step 3 after «Applica ai file», metadata group no longer opened
+by itself at every project opening, one tooltip over the whole check row; see HANDOFF.md «28/11»); before that, 19693 passed,
+14 skipped and 19 subtests (2026-11-27 evening, branch `FOOTPRINT-ADVANCE` commit `20bb689` merged into `main` as `7e0089e`, halves 11915/10/19 and 7778/4, no red, run on frozen code:
 a warning/error icon beside every field that carried only a coloured border (five metadata fields, three estimated spins), with a modal
 listing the findings, «Come correggere» and «Correggi» only for a declared certain value (kicadgen/gui/field_finding_mark.py); see HANDOFF.md
 «27/11 sera»); before that, 19663 passed,

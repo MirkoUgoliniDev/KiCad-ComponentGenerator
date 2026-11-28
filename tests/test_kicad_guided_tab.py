@@ -838,3 +838,237 @@ def test_a_stale_installed_symbol_asks_for_the_reexport_before_the_reinstall(gui
     wait_idle(guided)
     assert "Riesporta" not in guided.label_install_advice.text()
     assert "reinstallalo" in guided.label_install_advice.text()
+
+
+# ── step 3 shown after «Applica ai file» (review 2026-11-27, M2) ──────────────
+#
+# The metadata box sits above steps 2 and 3 and, open, pushes them out of
+# view: the installation the user has just unlocked is brought into view, and
+# only then.
+
+def _reveals(window, monkeypatch):
+    """Record the boxes `_reveal_in_kicad_tab` is asked to show, without scrolling."""
+    shown = []
+    monkeypatch.setattr(window, "_reveal_in_kicad_tab", shown.append)
+    return shown
+
+
+def _pending(window, key=None):
+    """An «Applica ai file» whose generation wrote the footprint and waits to show step 3."""
+    window._install_reveal_pending = window._metadata_project_key() if key is None else key
+    window._install_reveal_written = True
+
+
+def test_an_apply_whose_check_allows_the_installation_shows_step_three(guided, monkeypatch):
+    """@brief Positive: pending apply + a check that ends clean -> step 3 is revealed, once."""
+    Script(monkeypatch, finished(OK, READ, FILE_READ))
+    enter_kicad_tab(guided)
+    wait_idle(guided)
+    shown = _reveals(guided, monkeypatch)
+    _pending(guided)
+    guided._verify_component()
+    wait_idle(guided)
+    assert shown == [guided.kicad_install_group]
+    assert guided._install_reveal_pending is None
+    # Once: the next check, with no apply before it, moves nothing.
+    guided._verify_component()
+    wait_idle(guided)
+    assert shown == [guided.kicad_install_group]
+
+
+def test_a_check_that_no_apply_asked_for_never_moves_the_page(guided, monkeypatch):
+    """@brief Negative: the same clean outcome without a pending apply reveals nothing."""
+    shown = _reveals(guided, monkeypatch)
+    Script(monkeypatch, finished(OK, READ, FILE_READ))
+    enter_kicad_tab(guided)
+    wait_idle(guided)
+    assert guided._kicad_check_state() == "ok" and guided.btn_export.isEnabled()
+    assert shown == []
+
+
+def test_an_apply_followed_by_a_check_error_keeps_the_remedy_in_view(guided, monkeypatch):
+    """@brief Negative: the installation stays refused -> no scroll away from step 1, request dropped."""
+    shown = _reveals(guided, monkeypatch)
+    _pending(guided)
+    Script(monkeypatch, [OK, ERROR])
+    enter_kicad_tab(guided)
+    wait_idle(guided)
+    assert guided._kicad_check_state() == "blocking"
+    assert shown == [] and guided._install_reveal_pending is None
+
+
+def test_a_missing_required_field_after_the_apply_shows_nothing(guided, monkeypatch):
+    """@brief Negative: a clean check but a metadata block -> the box above is the remedy."""
+    Script(monkeypatch, finished(OK, READ, FILE_READ))
+    enter_kicad_tab(guided)
+    wait_idle(guided)
+    shown = _reveals(guided, monkeypatch)
+    guided.field_meta_description.setText("")
+    pump()
+    assert not guided.btn_export.isEnabled() and guided._kicad_check_state() == "ok"
+    _pending(guided)
+    guided._reveal_install_after_apply()
+    assert shown == [] and guided._install_reveal_pending is None
+
+
+def test_the_request_of_another_project_is_dropped(guided, monkeypatch):
+    """@brief Negative: the apply belonged to a project that is no longer the open one."""
+    Script(monkeypatch, finished(OK, READ, FILE_READ))
+    enter_kicad_tab(guided)
+    wait_idle(guided)
+    shown = _reveals(guided, monkeypatch)
+    _pending(guided, "another-project-folder")
+    guided._reveal_install_after_apply()
+    assert shown == [] and guided._install_reveal_pending is None
+
+
+def test_the_request_waits_while_the_check_has_not_settled(guided, monkeypatch):
+    """@brief A run that ended on files changed meanwhile: the request waits for the next run."""
+    shown = _reveals(guided, monkeypatch)
+    key = guided._metadata_project_key()
+    _pending(guided)
+    for state in sorted(guided.KICAD_CHECK_UNSETTLED_STATES):
+        monkeypatch.setattr(guided, "_kicad_check_state", lambda state=state: state)
+        guided._reveal_install_after_apply()
+        assert shown == [] and guided._install_reveal_pending == key
+
+
+def test_apply_asks_for_the_reveal_only_from_the_kicad_tab_and_only_when_it_writes(guided, monkeypatch):
+    """@brief Positive and negatives of the request itself, the generation faked."""
+    outcome = {"started": True}
+    monkeypatch.setattr(guided, "_generate", lambda **_kwargs: outcome["started"])
+    monkeypatch.setattr(guided, "_write_blocking_klc_errors", lambda: [])
+    guided.tabs.setCurrentIndex(gui.TAB_KICAD)
+    guided._apply_metadata_to_files()
+    assert guided._install_reveal_pending == guided._metadata_project_key()
+    # Negative: the generation did not start (nothing is rewritten, no check follows).
+    guided._install_reveal_pending = None
+    outcome["started"] = False
+    guided._apply_metadata_to_files()
+    assert guided._install_reveal_pending is None
+    # Negative: applied from elsewhere than the KiCad tab (the user is not looking at it).
+    outcome["started"] = True
+    guided.tabs.setCurrentIndex(gui.TAB_PROJECT)
+    guided._apply_metadata_to_files()
+    assert guided._install_reveal_pending is None
+
+
+def test_the_reveal_scrolls_the_tab_only_while_it_is_the_one_shown(guided):
+    """@brief Positive and negative of the scroll itself: asked on the KiCad tab, not elsewhere."""
+    asked = []
+    guided.kicad_scroll.ensureWidgetVisible = lambda widget, *_margins: asked.append(widget)
+    guided.tabs.setCurrentIndex(gui.TAB_KICAD)
+    guided._reveal_in_kicad_tab(guided.kicad_install_group)
+    # Deferred: the layout of a box just opened must run first.
+    assert asked == []
+    pump(0.05)
+    assert asked == [guided.kicad_install_group]
+    guided._reveal_in_kicad_tab(guided.kicad_install_group)
+    guided.tabs.setCurrentIndex(gui.TAB_PROJECT)
+    pump(0.05)
+    assert asked == [guided.kicad_install_group]
+
+
+def test_a_refused_installation_brings_the_metadata_box_into_view(guided, monkeypatch):
+    """@brief The box opened as the answer is also shown; no block -> nothing opened, nothing shown."""
+    shown = _reveals(guided, monkeypatch)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *_args, **_kwargs: QMessageBox.StandardButton.Ok)
+    guided.group_metadata.setExpanded(False)
+    monkeypatch.setattr(guided, "_install_block_reason", lambda findings=None: "Manca la descrizione.")
+    assert guided._refuse_install_for_metadata() is True
+    assert guided.group_metadata.isExpanded() and shown == [guided.group_metadata]
+    # Negative: without a metadata block the box is left as it is.
+    guided.group_metadata.setExpanded(False)
+    monkeypatch.setattr(guided, "_install_block_reason", lambda findings=None: "")
+    monkeypatch.setattr(guided, "_check_install_reason", lambda: "")
+    guided._refuse_install_for_metadata()
+    assert not guided.group_metadata.isExpanded() and shown == [guided.group_metadata]
+
+
+# ── review of 2026-11-28 on the reveal ────────────────────────────────────────
+
+def test_step_three_is_never_shown_while_its_commands_are_off(guided, monkeypatch):
+    """@brief M-A: the reveal follows the install commands themselves, whatever turned them off.
+
+    Positive twin: one of the two installations offered is enough.
+    """
+    Script(monkeypatch, finished(OK, READ, FILE_READ))
+    enter_kicad_tab(guided)
+    wait_idle(guided)
+    shown = _reveals(guided, monkeypatch)
+    guided.btn_export.setEnabled(False)
+    guided.btn_install_global.setEnabled(False)
+    _pending(guided)
+    guided._reveal_install_after_apply()
+    assert shown == [] and guided._install_reveal_pending is None
+    guided.btn_install_global.setEnabled(True)
+    _pending(guided)
+    guided._reveal_install_after_apply()
+    assert shown == [guided.kicad_install_group]
+
+
+def test_a_generation_that_wrote_nothing_drops_the_request(guided, monkeypatch):
+    """@brief M-B: fault or interruption -> a later, unrelated check does not move the page."""
+    Script(monkeypatch, finished(OK, READ, FILE_READ))
+    enter_kicad_tab(guided)
+    wait_idle(guided)
+    shown = _reveals(guided, monkeypatch)
+    guided._install_reveal_pending = guided._metadata_project_key()
+    guided._install_reveal_written = False
+    guided._on_generation_finished()
+    pump(0.05)
+    assert guided._install_reveal_pending is None
+    guided._verify_component()
+    wait_idle(guided)
+    assert shown == []
+
+
+def test_a_check_that_ends_before_the_write_does_not_use_up_the_request(guided, monkeypatch):
+    """@brief L-3: settled check, footprint not written yet -> the request waits, then is served."""
+    Script(monkeypatch, finished(OK, READ, FILE_READ))
+    enter_kicad_tab(guided)
+    wait_idle(guided)
+    shown = _reveals(guided, monkeypatch)
+    key = guided._metadata_project_key()
+    guided._install_reveal_pending = key
+    guided._install_reveal_written = False
+    guided._reveal_install_after_apply()
+    assert shown == [] and guided._install_reveal_pending == key
+    # The write arrives and rewrote the same bytes: no check restarts, the
+    # generation's end serves the request.
+    guided._install_reveal_written = True
+    guided._on_generation_finished()
+    assert wait_until(lambda: shown == [guided.kicad_install_group])
+    assert guided._install_reveal_pending is None
+
+
+def test_leaving_the_kicad_tab_drops_the_request(guided, monkeypatch):
+    """@brief L-1: no scroll on a later return; staying on the tab keeps the request."""
+    Script(monkeypatch, finished(OK, READ, FILE_READ))
+    enter_kicad_tab(guided)
+    wait_idle(guided)
+    shown = _reveals(guided, monkeypatch)
+    _pending(guided)
+    guided._refresh_output_actions()                 # a refresh on the tab changes nothing
+    assert guided._install_reveal_pending is not None
+    guided.tabs.setCurrentIndex(gui.TAB_PROJECT)
+    assert guided._install_reveal_pending is None
+    enter_kicad_tab(guided)
+    guided._verify_component()
+    wait_idle(guided)
+    assert shown == []
+
+
+def test_a_real_apply_shows_step_three_through_the_generation_and_the_check(guided, monkeypatch):
+    """@brief End to end: the real «Applica ai file», its worker, the restarted check, one reveal."""
+    Script(monkeypatch, finished(OK, READ, FILE_READ))
+    enter_kicad_tab(guided)
+    wait_idle(guided)
+    assert guided.btn_export.isEnabled()
+    shown = _reveals(guided, monkeypatch)
+    guided._apply_metadata_to_files()
+    assert guided._install_reveal_pending == guided._metadata_project_key()
+    assert wait_until(lambda: guided._install_reveal_pending is None, limit=30.0), (
+        guided._install_reveal_written, guided._kicad_check_state(), guided._background_work_running())
+    wait_idle(guided)
+    assert shown == [guided.kicad_install_group]

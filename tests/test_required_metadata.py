@@ -527,6 +527,46 @@ def test_a_same_named_project_in_another_folder_is_a_new_context(window, tmp_pat
     assert group.isExpanded()
 
 
+def test_a_half_restored_project_never_opens_the_box_of_a_complete_one(window, tmp_path):  # noqa: F811
+    """A project being opened has its name before its saved metadata: the
+    fields read empty for a moment. That refresh must not open the box
+    (2026-11-28: every complete project opened it), and the first refresh
+    after the restore judges the loaded fields."""
+    group = window.group_metadata
+    _open(window, tmp_path, filled=True)
+    assert not group.isExpanded()
+    seen = window._metadata_block_seen
+    window._restoring_project = True
+    try:
+        for editor, _label in REQUIRED.values():
+            getattr(window, editor).setText("")
+        window._refresh_output_actions()           # name set, metadata not loaded yet
+        assert not group.isExpanded() and window._metadata_block_seen == seen
+        _fill(window)                              # the saved metadata arrive
+        _mark_written(window)
+    finally:
+        window._restoring_project = False
+    window._refresh_output_actions()
+    assert not group.isExpanded()
+
+
+def test_a_restored_project_that_really_lacks_a_field_still_opens_the_box(window, tmp_path):  # noqa: F811
+    """Negative twin: the same sequence ending with a field empty opens the box
+    at the first refresh after the restore."""
+    group = window.group_metadata
+    _open(window, tmp_path, filled=True)
+    window._restoring_project = True
+    try:
+        window.field_meta_description.setText("")
+        _mark_written(window)
+        window._refresh_output_actions()
+        assert not group.isExpanded()
+    finally:
+        window._restoring_project = False
+    window._refresh_output_actions()
+    assert group.isExpanded()
+
+
 # ── Review 2026-10-15, R2-M1: «Applica ai file» refuses only unwritable values ──
 
 def test_a_footprint_without_version_is_repaired_by_applica(window, tmp_path, monkeypatch, no_dialogs):  # noqa: F811
