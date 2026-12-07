@@ -233,7 +233,7 @@ checkbox, one review window in two stages with the detector's reading kept besid
 three-section «Parametri» modal, phantom sides excluded by the photo, pulsing running mark,
 unread row spacing ignored, pad width at the pitch downgraded, lands measured on the photo)
 is 19862 passed,
-15 skipped and 19 subtests (2026-12-07 evening, branch `MODULE-3D` merged into `main`, halves 11952/11/19 and 7910/4 with four red tests
+15 skipped and 19 subtests (2026-12-07 evening, branch `MODULE-3D` commit `f18251f` merged into `main` as `468cb5a` and deleted, halves 11952/11/19 and 7910/4 with four red tests
 -- one contract changed by this round (the candidates report now declares `library_searched`), updated and re-run alone, not a second full
 run; the first half was run twice because its first summary was lost behind a `| tail`: a module with no KiCad library model drawn as a
 shape reconstructed from the photo instead of the magenta box, shield can only when declared (`shield`, asked in the global inventory,

@@ -1,6 +1,6 @@
 # STATO ATTUALE (aggiornare a ogni commit)
 
-## 07/12 ore 11 — FATTO su `MODULE-3D`, COMMITTATO e mergiato in `main` (hash nella sezione di consegna in testa): forma ricostruita dei moduli al posto della scatola magenta
+## 07/12 ore 11 — FATTO su `MODULE-3D`, COMMITTATO come `f18251f`, mergiato in `main` come `468cb5a` e pushato; branch `MODULE-3D` cancellato in locale e sul remoto (richiesta dell'utente: resta solo `main`): forma ricostruita dei moduli al posto della scatola magenta
 **Richiesta** (utente, dopo la scatola magenta del SIM7600G-H): «realizzare un modello step più attinente alla
 foto dell'IC magari con sopra la sigla… renderlo un po' più realistico»; alla proposta (basetta + schermo,
 sigla, avviso al posto del magenta) ha risposto «ok procedi a spada tratta». INTERPRETAZIONE MIA: e' il via
