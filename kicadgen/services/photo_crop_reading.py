@@ -1800,6 +1800,10 @@ def _choose_marking(component, first, second):
     """Marking rule: agreed readings win; otherwise the fewest '?' if better than the global one."""
     if first is None or second is None:
         return
+    if component.get('_marking_source') == 'user':
+        # Typed by the user (component_state.mark_marking_typed): a reading
+        # never replaces the user's own text.
+        return
     current = str(component.get('marking') or '')
     a, b = first['marking'], second['marking']
     if a == b:

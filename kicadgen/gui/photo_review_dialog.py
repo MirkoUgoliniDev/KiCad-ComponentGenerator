@@ -106,7 +106,8 @@ from ..services.photo_yolo import (DETECTOR_REVIEW_ONLY_FIELD, MOVE_HANDLE,
 from . import quit_wait
 from .canvas_selection import is_click
 from .component_state import (COMPONENT_UID_KEY, height_is_estimated,
-                              mark_height_measured, mark_height_placeholder)
+                              mark_height_measured, mark_height_placeholder,
+                              mark_kind_typed, mark_marking_typed, set_shield_declared)
 from .review_tools import (ZOOM_STEP, AnchoredPopup, InfoPopup, asset_icon,
                            give_combos_their_keys, set_tool_texts, tool_button,
                            toolbar_divider)
@@ -1221,6 +1222,13 @@ def ai_section_lines(component, _tr) -> list[tuple[str, str]]:
     package = _text(component.get("package"))
     lines.append((_tr("Package"), (package + grade("package_confidence")) if package
                   else _tr("non dichiarato")))
+    shield = component.get("shield")
+    if shield in ("present", "absent"):
+        declared = _tr("Presente") if shield == "present" else _tr("Assente")
+        if component.get("_shield_source") == "user":
+            # Not a reading of the AI: the user's own declaration.
+            declared = f"{declared} · {_tr('dichiarato dall’utente')}"
+        lines.append((_tr("Schermo metallico"), declared))
     marking = _text(component.get("marking"))
     lines.append((_tr("Sigla letta"),
                   (marking + grade("marking_confidence")) if marking else _tr("nessuna")))
@@ -2172,6 +2180,19 @@ class PhotoReviewDialog(QDialog):
             field.editingFinished.connect(self._text_field_finished)
             form.addRow(label, field)
             self.text_fields[key] = field
+        # Shield can of a module: seen in the photograph, so declared (by the
+        # vision model or here by the user), never deduced from the type. The
+        # STEP model draws the can only when it is declared present.
+        self.shield_field = QComboBox()
+        self.shield_field.setObjectName("shield")
+        for text, value in (("Non dichiarato", ""), ("Presente", "present"),
+                            ("Assente", "absent")):
+            self.shield_field.addItem(self._tr(text), value)
+        self.shield_field.setToolTip(self._tr(
+            "Schermo metallico visibile sopra un modulo: il modello STEP lo disegna solo se è "
+            "dichiarato presente. Per gli altri tipi di corpo non ha effetto."))
+        self.shield_field.activated.connect(self._shield_chosen)
+        form.addRow("Schermo metallico", self.shield_field)
         # What the AI read for the chosen body (user, 2026-09-29, HANDOFF
         # 157): type, package and marking with the confidences, outcome of the
         # crop readings, KiCad model state. Read-only, selectable text; the
@@ -3358,6 +3379,10 @@ class PhotoReviewDialog(QDialog):
                 field.setValue(float(selected.component.get(key, 0 if key == "rotation_deg" else 1)))
         for key, field in self.text_fields.items():
             field.setText(str(selected.component.get(key, "")))
+        with QSignalBlocker(self.shield_field):
+            # A value outside the declared ones is shown as not declared.
+            self.shield_field.setCurrentIndex(
+                max(0, self.shield_field.findData(selected.component.get("shield") or "")))
         self._refresh_height_label(selected.component)
         self._show_attributes(selected.component)
 
@@ -3878,6 +3903,24 @@ class PhotoReviewDialog(QDialog):
         if key is not None:
             self._text_edited(key)
 
+    def _shield_chosen(self, index):
+        """@brief Store the shield declaration chosen for the selected body.
+
+        @param index Index of the chosen entry of the combo box.
+        @note Bound-method slot, as the other field slots. «Non dichiarato»
+              removes the field: not told is never stored as absent. The
+              model match is kept: the matching does not read this field.
+        """
+        item = self._selected_item()
+        if item is None:
+            return
+        value = self.shield_field.itemData(index) or None
+        if value == (item.component.get("shield") or None):
+            return
+        set_shield_declared(item.component, value)
+        self._keep_touched(item)
+        self._refresh_item(item)
+
     def _number_edited(self, key, value):
         item = self._selected_item()
         if item is None:
@@ -3902,11 +3945,15 @@ class PhotoReviewDialog(QDialog):
             if value != str(item.component.get(key, "")):
                 item.component[key] = value
                 self._keep_touched(item)
+                if key == 'marking':
+                    # A text typed here is the user's, not the reading it replaces.
+                    mark_marking_typed(item.component)
                 if key in ('kind', 'package'):
                     # A type or a package typed by hand replaces those of
                     # the SMD network: its identity no longer holds.
                     drop_classifier_identity(item.component)
                 if key == 'kind':
+                    mark_kind_typed(item.component)
                     item.component.pop('model_match', None)
                     item.component.pop('model_selection', None)
                     # Typing a type can create or retire a category.

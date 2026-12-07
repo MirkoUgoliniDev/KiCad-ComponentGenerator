@@ -592,10 +592,73 @@ def _marking_to_print(component, data):
         -- prints nothing, because the absence of a choice is not a choice.
         The module's contact labels (`silk_texts`) are footprint silkscreen,
         governed elsewhere, and do not pass through here.
+    @note One exception (user request, 2026-12-07): a body whose shape is
+        RECONSTRUCTED from the photograph (`model_match.reconstructed_shape`,
+        declared by `kicad_models`: a shielded module or a shield can with no
+        library model) carries its marking, because that drawn shape is the
+        only picture of the part the model will ever have. Only a reliable
+        marking is printed: not empty, and either typed by the user
+        (`_marking_source` «user», `component_state.mark_marking_typed`:
+        printed as typed) or rated «high» (`marking_confidence`) without the
+        «?» that marks a doubtful character. «medium» is a single reading and
+        an unrated text is an unverified one: neither is printed.
     """
-    if data.get("show_markings_3d", False) is not True:
+    marking = str(component.get("marking") or "").strip()
+    if data.get("show_markings_3d", False) is True:
+        return marking
+    match = component.get("model_match")
+    if not isinstance(match, dict) or match.get("reconstructed_shape") is not True:
         return ""
-    return str(component.get("marking") or "").strip()
+    if component.get("_marking_source") == "user":
+        return marking
+    rated_high = str(component.get("marking_confidence") or "").strip().lower() == "high"
+    return marking if rated_high and "?" not in marking else ""
+
+
+def _marking_ink(component):
+    """@brief Colour of a component's printed marking.
+
+    @param component Entry of `components` in the payload.
+    @return `marking_color_hex` when the payload states one; else, of the
+        dark and the light ink, the one with the larger contrast against the
+        body colour.
+    @note The body colour is the one sampled from the photograph
+        (`color_hex`); contrast is the WCAG ratio of the relative luminances
+        (sRGB), so no threshold decides: the text stays legible on a silver
+        shield as on a black package. A body colour that is not six
+        hexadecimal digits keeps the light ink, the value used before this
+        rule existed.
+    """
+    import re
+    stated = component.get("marking_color_hex")
+    if isinstance(stated, str) and stated:
+        return stated
+    dark, light = "#202020", "#c8c8c0"
+
+    def luminance(colour):
+        channels = []
+        for i in (1, 3, 5):
+            value = int(colour[i:i + 2], 16) / 255.0
+            channels.append(value / 12.92 if value <= 0.04045
+                            else ((value + 0.055) / 1.055) ** 2.4)
+        return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+
+    body = component.get("color_hex")
+    if not isinstance(body, str) or not re.fullmatch("#[0-9a-fA-F]{6}", body):
+        return light
+    of_body = luminance(body)
+
+    def contrast(ink):
+        high, low = sorted((of_body, luminance(ink)), reverse=True)
+        return (high + 0.05) / (low + 0.05)
+
+    return dark if contrast(dark) > contrast(light) else light
+
+
+def _is_reconstructed(component):
+    """Whether the matching declared this body a shape reconstructed from the photo."""
+    match = component.get("model_match")
+    return isinstance(match, dict) and match.get("reconstructed_shape") is True
 
 
 def _safe(name, index):
@@ -624,6 +687,11 @@ PART_UID_FIELD = "uid"
 PART_HEIGHT_ESTIMATED_FIELD = "height_estimated"
 PART_HEIGHT_SOURCE_FIELD = "height_source"
 PART_MODEL_STATUS_FIELD = "model_status"
+#: Preview field of a body whose shape is reconstructed from the photograph
+#: (`kicad_models.has_reconstructed_shape`: no library model, drawn as what
+#: the photo shows instead of the magenta placeholder). Written only when
+#: the matching declares it; pinned like the fields above.
+PART_RECONSTRUCTED_FIELD = "reconstructed_shape"
 #: Preview field saying where a component's solid comes from, and its two
 #: values: an imported KiCad library model, or a shape built here from the
 #: declared sizes. The parent reads the field to tell which solids carry an
@@ -675,6 +743,8 @@ def _component_declarations(component):
     status = match.get("status") if isinstance(match, dict) else None
     if isinstance(status, str) and status:
         declared[PART_MODEL_STATUS_FIELD] = status
+    if isinstance(match, dict) and match.get("reconstructed_shape") is True:
+        declared[PART_RECONSTRUCTED_FIELD] = True
     return declared
 
 
@@ -1434,16 +1504,35 @@ def main():
                 # Only on explicit request of the payload: see _marking_to_print.
                 marking = _marking_to_print(component, data)
                 if marking:
-                    size = max(0.35, min(0.8, 0.32 * float(component["width_mm"]),
-                                         0.9 * float(component["length_mm"]) / max(1, len(marking))))
+                    length_mm = float(component["length_mm"])
+                    width_mm = float(component["width_mm"])
+                    # DECLARED HEURISTIC: 0.8 mm is the legible height of a
+                    # package marking; a reconstructed shield is the whole
+                    # picture of a large part, so its text may grow with the
+                    # body (a tenth of the short side). It stays on the flat
+                    # top the builder itself reports (clear of the fillets
+                    # and of the substrate margin), never on a second guess
+                    # of that area made here.
+                    reconstructed = _is_reconstructed(component)
+                    cap = max(0.8, 0.1 * min(length_mm, width_mm)) if reconstructed else 0.8
+                    top = freecad_parts.flat_top_size(component) if reconstructed else None
+                    fit_length, fit_width = top or (length_mm, width_mm)
+                    size = max(0.35, min(cap, 0.32 * fit_width,
+                                         0.9 * fit_length / max(1, len(marking))))
                     ztop = z1 + float(component["height_mm"]) + 0.004
                     text_shape = _place_text(marking, size, component["x"], component["y"], ztop,
                                              rotation, font_file,
-                                             bounds=(float(component["length_mm"]),
-                                                     float(component["width_mm"])),
+                                             bounds=(fit_length, fit_width),
                                              local_angle=float(component.get("marking_angle", 0)))
                     if text_shape is not None:
-                        mark_obj = add(f"{base}_mark", text_shape, component.get("marking_color_hex", "#c8c8c0"))
+                        # The contrast rule knows the colour of a shape built
+                        # here; a library model has its own face colours, so
+                        # there the ink stays the stated or the usual light one.
+                        imported = any(getattr(color, "model_path", None)
+                                       for _shape, color in built)
+                        ink = (component.get("marking_color_hex", "#c8c8c0") if imported
+                               else _marking_ink(component))
+                        mark_obj = add(f"{base}_mark", text_shape, ink)
                         # The marking is a piece of the same body: same row,
                         # same identity (it declares no origin of its own).
                         metadata[mark_obj.Name] = {

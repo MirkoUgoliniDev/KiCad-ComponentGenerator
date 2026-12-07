@@ -2919,6 +2919,58 @@ KIND_FAMILY_ALIASES = {
 MODULE_KINDS = ("module",) + tuple(sorted(
     kind for kind, family in KIND_FAMILY_ALIASES.items() if family == "module"))
 
+#: Kinds whose body, when no library model is found, is RECONSTRUCTED from the
+#: photograph instead of being painted as the magenta placeholder (user
+#: decision 2026-12-07): the STEP builder draws them from what the photo
+#: declares (freecad_parts._shape_builder: a shield can; a module as
+#: substrate + can when its `shield` is declared present, else the neutral
+#: filleted envelope) and the body keeps the colour sampled from the photo.
+#:
+#: The criterion is what the absence of a library model MEANS for the kind,
+#: not its name: a sub-module on its own PCB and a sheet-metal shield are
+#: assemblies made for one product, so the KiCad library normally has no
+#: model of them and "not found" says nothing against the reading; for a
+#: chip, an IC or a connector the library does hold the standard packages,
+#: so "not found" means the type or the measure is doubtful and the
+#: placeholder is the honest picture. The reconstructed state is declared in
+#: `model_match.reconstructed_shape`, never by the colour.
+#: The set is the module family itself (MODULE_KINDS, derived from the
+#: aliases), so a new module kind cannot be forgotten here;
+#: tests/test_reconstructed_module_shape.py pins it to the builders.
+#: FRAGILE, declared: the two states are told apart by ONE criterion, the
+#: declared kind (with its confidence, see `has_reconstructed_shape`). A
+#: large lidded IC read as a module with medium confidence loses the
+#: magenta warning; the note of the view says the shape is reconstructed.
+RECONSTRUCTED_SHAPE_KINDS = MODULE_KINDS
+
+
+def has_reconstructed_shape(component: dict) -> bool:
+    """@brief Whether an unresolved component is drawn as a reconstructed shape.
+
+    @param component Component row; only its declared `kind` is read.
+    @return True when the kind is one of RECONSTRUCTED_SHAPE_KINDS, the type
+        is not declared doubtful and the row is not declared invalid.
+    @note Declared attributes only: the type the detection or the user gave
+        the body and what was declared with it, never its name, marking or
+        size. A type rated «low» (`class_confidence`) is a hypothesis, and a
+        type in conflict between inventory and crop readings
+        (`_category_status`, `_crop_class_status`) is contested: with no
+        library model either, nothing supports them and the magenta
+        placeholder stays. A type the user typed (`_kind_source` «user»,
+        `component_state.mark_kind_typed`) is the user's declaration and the
+        rating of the reading it replaces no longer counts; a row without a
+        rating (a body the user drew) is treated the same.
+    """
+    if str(component.get("kind") or "").strip().lower() not in RECONSTRUCTED_SHAPE_KINDS:
+        return False
+    if component.get("_global_inventory_status") in ("invalid", "rejected"):
+        return False
+    if component.get("_kind_source") == "user":
+        return True
+    if "conflict" in (component.get("_category_status"), component.get("_crop_class_status")):
+        return False
+    return str(component.get("class_confidence") or "").strip().lower() != "low"
+
 
 def _candidate_family(path):
     """Recognize explicit KiCad taxonomy; never assign unknown packages by size."""
@@ -4545,6 +4597,10 @@ def _model_candidates(component: dict, *, limit=5, library=None, log=None,
     result = _library_search(component, result, limit=limit, roots=roots, root=root,
                              note=note, cancel=cancel)
     result = _prefer_closer(accepted, result, limit, note) if accepted else result
+    # Declared: the library WAS searched for this body. An «unresolved»
+    # without it has another cause (a rejected or broken choice, no library,
+    # a body the archive may not match) and says nothing about the library.
+    result["library_searched"] = True
     if (accepted and _local_classifier_identity(component) and result.get("candidates")
             and not _classifier_admits(Path(result["candidates"][0]["path"]), component)):
         # An archived choice outside the package the network saw (an
@@ -4966,7 +5022,18 @@ def _attach_models(components, log=None, library: Optional[Path] = None, progres
         # model_review is the matcher's verdict at matching time;
         # the current state is model_match.status (see @note in the docstring).
         component["model_review"] = report["status"]
-        component["render_placeholder"] = report["status"] == "unresolved"
+        # An unresolved body of a kind with a reconstructed shape is not a
+        # placeholder: it is drawn from the photo and says so in the report
+        # (RECONSTRUCTED_SHAPE_KINDS).
+        # Only when the library was really searched and held nothing: a
+        # confirmed choice whose file is gone or a missing library are
+        # alarms, and stay magenta.
+        reconstructed = (report["status"] == "unresolved"
+                         and report.get("library_searched") is True
+                         and has_reconstructed_shape(component))
+        if reconstructed:
+            report["reconstructed_shape"] = True
+        component["render_placeholder"] = report["status"] == "unresolved" and not reconstructed
         report["render_placeholder"] = component["render_placeholder"]
         explicit = _explicit_selection(component) if report["status"] == "confirmed" else None
         if explicit is not None:
@@ -5068,7 +5135,7 @@ def _attach_models(components, log=None, library: Optional[Path] = None, progres
                     "un'estremità dall'altra, quindi il modello mantiene l'asse dedotto.")
             resolved += 1
         else:
-            if report["status"] == "unresolved":
+            if report["status"] == "unresolved" and not report.get("reconstructed_shape"):
                 component["color_hex"] = "#FF00FF"
                 component["_color_source"] = "placeholder_unresolved"
             if _is_yolo_only_hypothesis(component) and override is not True:

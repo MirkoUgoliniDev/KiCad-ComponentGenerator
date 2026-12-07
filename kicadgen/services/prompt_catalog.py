@@ -187,9 +187,11 @@ SUPERSEDED_DIGESTS: dict[str, frozenset] = {
     "terminal_prompt": frozenset(),
     "lead_prompt": frozenset(),
     "crop_prompt": frozenset(),
-    "inventory_prompt": frozenset(),
-    "inventory_enumerate_prompt": frozenset(),
-    "inventory_enumerate_empty_prompt": frozenset(),
+    # 2026-12-07: the defaults before the `shield` paragraph (inventory
+    # prompt 10 / enumeration 5, schema 7).
+    "inventory_prompt": frozenset({"1f5f49d5355d7309b7dd98f8d287a5ace5d60618db5a3418453b9d168015929b"}),
+    "inventory_enumerate_prompt": frozenset({"d4808fe5b90a21d0bb1ea51fb193c2b0db1c7ca20defc79f1e171c75c86c372f"}),
+    "inventory_enumerate_empty_prompt": frozenset({"adcbdf10779234138233709679afc11e99140b97cbbe942336bf33aeaef9bbf8"}),
     "marking_prompt": frozenset(),
     "verification_prompt": frozenset(),
 }

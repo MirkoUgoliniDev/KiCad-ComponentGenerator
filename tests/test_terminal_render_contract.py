@@ -471,6 +471,7 @@ def child_preview(renderer):
     parts_module, _render = renderer
     tree = ast.parse((CAD_DIR / "freecad_build_body.py").read_text(encoding="utf-8"))
     functions = {"_flip_y", "_swap_front_back", "_safe", "_marking_to_print",
+                 "_marking_ink", "_is_reconstructed",
                  "_component_identity", "_component_declarations"}
     module_scope = [n for n in tree.body
                     if (isinstance(n, ast.FunctionDef) and n.name in functions)

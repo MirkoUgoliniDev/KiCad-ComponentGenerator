@@ -105,6 +105,16 @@ def _match_evidence(component):
               # Reliability of the marking reading: a «low» marking does not
               # become a search key for the models (kicad_models).
               "marking_confidence",
+              # Who wrote the marking («user» when typed by hand): with the
+              # rating it decides whether a reconstructed body carries its
+              # marking (freecad_build_body._marking_to_print).
+              "_marking_source",
+              # Who declared the type («user» when typed by hand): a type of
+              # the user is not a doubtful reading (kicad_models.has_reconstructed_shape).
+              "_kind_source",
+              # Shield can declared on the body («present»/«absent»): the
+              # builder draws the can only when it is declared present.
+              "shield",
               # Uncertainty of the photo measure (mm per edge) or scale
               # of the photo (px/mm): they decide whether two envelopes are the same
               # size (archive of the matches, kicad_models).

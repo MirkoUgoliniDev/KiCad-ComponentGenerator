@@ -36,8 +36,8 @@ def test_versioned_schema_and_prompt_distinguish_complete_leads_and_visible_tabs
     # dalla funzione), vedi i test in fondo al file. Poi 10/7: le classi
     # relay, transformer, battery, display, buzzer, potentiometer, fuse,
     # heatsink e shield_can (test_inventory_class_vocabulary.py).
-    assert inventory.PROMPT_VERSION == 'global-yolo-inventory-10'
-    assert inventory.SCHEMA_VERSION == 'global-inventory-7'
+    assert inventory.PROMPT_VERSION == 'global-yolo-inventory-11'
+    assert inventory.SCHEMA_VERSION == 'global-inventory-8'
     item = inventory.inventory_tool()['function']['parameters']['properties']['components']['items']
     fields = item['properties']
     assert fields['lead_count']['type'] == ['integer', 'null']
@@ -227,3 +227,24 @@ def test_sides_that_contradict_the_complete_count_are_an_error():
     result = inventory._normalize(row, 1, 40, 20, [])
     assert 'pins_by_side' not in result
     assert any('leads_by_side ignored' in e for e in result['_global_inventory_errors'])
+
+
+def test_the_shield_is_asked_in_both_prompts_and_never_blocks():
+    """Schema 8 (2026-12-07): the can over a module is seen, so it is asked, not deduced."""
+    for prompt in (inventory.PROMPT, inventory.PROMPT_ENUMERATE):
+        assert 'shield says whether a sheet-metal shield can is VISIBLE' in prompt
+    item = inventory.inventory_tool()['function']['parameters']['properties']['components']['items']
+    assert item['properties']['shield']['enum'] == ['present', 'absent', 'unknown']
+    assert 'shield' in item['required'] and 'shield' in inventory.OPTIONAL_REFINEMENTS
+    assert inventory.omitted_required_fields({'components': [_sot()]}) == []
+
+
+@pytest.mark.parametrize('declared,kept', [
+    ('present', 'present'), ('absent', 'absent'),
+    # Not told is never stored as absent.
+    ('unknown', None), ('yes', None), (True, None), (None, None)])
+def test_only_a_declared_shield_is_kept_on_the_row(declared, kept):
+    row = _sot(package_confidence='high', shield=declared)
+    assert inventory._component_valid(row, set())
+    assert inventory._normalize(row, 1, 40, 20, [])['shield'] == kept
+    assert inventory._normalize(_sot(), 1, 40, 20, [])['shield'] is None

@@ -279,6 +279,10 @@ def read_markings(photo, components, length_mm, width_mm, model, call, log,
         if index + 1 not in expected or not text or confidence not in CONFIDENCES:
             continue
         component = components[index]
+        if component.get('_marking_source') == 'user':
+            # Typed by the user (component_state.mark_marking_typed): a
+            # reading never replaces the user's own text.
+            continue
         previous = component.get('marking_confidence')
         if _RANK[confidence] < _RANK.get(previous, 0):
             continue
