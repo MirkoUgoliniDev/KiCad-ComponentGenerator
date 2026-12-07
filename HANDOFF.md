@@ -1,5 +1,111 @@
 # STATO ATTUALE (aggiornare a ogni commit)
 
+## 07/12 pomeriggio — IN CORSO su branch `SIDES-ORIENTATION` (da `main` `d34c779`), NESSUN codice toccato: lati dei contatti ruotati di 90 gradi rispetto alla foto
+
+**Richiesta dell'utente:** «ok fai quello che ritieni corretto ok ?» + «ma non rompere nulla ok ?» (in risposta
+al mio elenco del lavoro aperto, dove consigliavo di partire da questo difetto: e' l'unico che produce un
+componente sbagliato senza avviso).
+**Vincoli:** niente commit/merge senza OK esplicito; branch separato; prima SOLO diagnosi in lettura e replay
+offline dalla cache (nessuna chiamata a pagamento); prima di costruire ridire all'utente il comportamento
+previsto e aspettare l'OK (una domanda sola).
+**Difetto (punto 2 della coda qui sotto, «07/12 mattina»):** su `generated/SIM7600-Module` i lati dei contatti
+sono letti nel verso di `PinoutTop.png` (connettori in alto, contatti a sinistra/destra) e i componenti sono
+posizionati nel verso della foto `Image1.png`, ruotata di 90 gradi: modello incoerente senza avviso; il
+controllo sulla foto non parte senza quote del corpo.
+**Piano:** 1) diagnosi: dove si decide il verso dei lati, quale controllo sulla foto esiste e perche' non
+parte; 2) proposta all'utente; 3) correzione generale (mai per nome o per questa scheda), con caso positivo e
+negativo; 4) generality-auditor, prova reale su una COPIA del progetto; 5) chiedere l'OK al commit.
+**DIAGNOSI (07/12 pomeriggio, sola lettura, nessuna chiamata a pagamento) — CORREGGE quella del punto 2
+della coda «07/12 mattina»:** il progetto OGGI non riproduce piu' il difetto: l'utente ha sostituito
+`Image1.png` con quella dritta (connettori in alto come `PinoutTop.png`) e rimesso `Dimenstions.png`; stato
+salvato coerente (lati left/right, corpo 38.78 x 42). Catena vera dell'incidente (registro `analisi-ai.log`):
+07:44 lati letti top/bottom (verso della foto di allora); 08:12 e 08:13 analisi SENZA disegno quotato -> lati
+left/right (verso di `PinoutTop.png`), quote del corpo non lette («restano 42 x 38.78 mm, date da un'analisi
+precedente»), secondo passaggio fotografico non avviato; 08:14 «Rilancio inventario» -> riusa
+`photo-review/proposals.json` + foto calibrata SALVATE dall'analisi precedente (verso ruotato) e le unisce ai
+lati nuovi. `reconcile_saved_proposals` confronta solo le due quote con `declared`, MAI i lati con la foto.
+Indizio nel registro: due «corpi» erano le file di contatti sui bordi alto/basso («row of ~13-14 plated
+through-hole pads along the board edge»).
+Con quote lette e foto ruotata `locate_board` rifiuta gia' (BOARD_ROTATED_90), SALVO schede quasi quadrate
+(errore di proporzione entro `MAX_BOARD_ASPECT_ERROR` 12%: questa scheda, 38.78 x 42, ruotata da' 14.8%,
+margine risicato): li' il passaggio parte e i lati dichiarati su bordi «puliti» vengono solo esclusi.
+**Prova sul caso reale (script `edge_probe.py` nello scratchpad, solo OpenCV):** `count_edge_copper` sulla
+foto calibrata salvata: sinistro 13, destro 13, superiore None (fila di 2), inferiore 0; la stessa foto girata
+di 90 gradi: superiore 13, inferiore 13, sinistro 0, destro None.
+**SCELTA (mia, entro «fai quello che ritieni corretto» + «non rompere nulla»): SOLO UN AVVISO, nessun
+comportamento cambiato.** Funzione pura `edge_lands.quarter_turn_witness(crop, sides, length, width)`:
+testimone di un quarto di giro quando OGNI lato dichiarato (con almeno `MIN_ROW_LANDS` contatti e passo)
+e' un'assenza MISURATA sul suo bordo (`found == 0`) E, girando i lati di un quarto di giro (uno dei due
+versi), OGNI fila e' trovata col conteggio dichiarato esatto. Due misure indipendenti, nessuna soglia nuova.
+Agganci: `reconcile_saved_proposals` (il caso dell'incidente) e blocco castellated di `extract_inventory`.
+Limiti dichiarati: un mezzo giro (180 gradi) non si vede; lati con meno di `MIN_ROW_LANDS` contatti non
+verificabili; chi non ha `castellated_sides` (matrice THT, package) non e' coperto.
+NON fatto e NON deciso: bloccare la generazione o chiedere all'utente (sarebbe comportamento nuovo: da
+confermare con l'utente); far partire il controllo quando le quote sono solo quelle rimaste dall'analisi
+precedente.
+**CORREZIONE della regola scritta qui sopra (stesso pomeriggio), dopo le prove sulle foto vere — da far
+giudicare al generality-auditor, perche' sono due allentamenti nati da casi osservati:**
+(a) NON «ogni lato dichiarato assenza misurata» ma «NESSUNA fila dichiarata trovata sul suo bordo e ALMENO
+UNA assenza misurata»: sulla foto SIM7600 girata un bordo dichiarato da' 0, l'altro None (fila di 2: le
+piazzole di un componente accanto al bordo);
+(b) NON «conteggio esatto» ma «fila confermata al passo (>= `MIN_ROW_LANDS`), non piu' lunga del dichiarato»:
+sulla foto ESP32-S3-DEVKIT-NXRX il conteggio cieco da' 18 e 19 su 22 dichiarati.
+Fragilita' DICHIARATA nel docstring: modulo con file su quattro lati di cui i documenti ne dichiarano due e
+la foto ne mostra uno nudo -> falso avviso.
+**FATTO, NON committato (branch `SIDES-ORIENTATION`):** `kicadgen/services/edge_lands.py`
+(`_QUARTER_TURNS`, `quarter_turn_witness`, `quarter_turn_warning`), `kicadgen/services/photo_inventory.py`
+(due agganci: blocco castellated di `extract_inventory` via `warn`; `reconcile_saved_proposals` dentro
+`if declared:`), `kicadgen/services/i18n.py` (1 voce, 4 lingue), `data/analysis_profiles.sqlite3`
+(sincronizzato; controllo segreti DA RIFARE prima del commit), `tests/test_quarter_turn_witness.py` (18 test).
+**Prove reali (solo OpenCV, script `turn_real.py` nello scratchpad):** SIM7600-Module e ESP32-S3-DEVKIT-NXRX:
+nessun avviso sulla foto salvata, avviso girandola di 90 gradi (orario e antiorario), nessuno a 180; RS485
+(file da 3 e 4 contatti): mai, non giudicabile (limite dichiarato).
+**Test:** mirati 473 passati (quarter_turn, edge_copper, reopen_detector_review, review_bundle_*, i18n,
+untranslated_texts, documentation, edge_notches, smd_component_classifier, photo_crop_reading,
+photo_step_models, progress_card_crop_phase). Corsa larga `tests/test_(photo|edge|castell|...)*.py` IN CORSO
+(registro `wide_turn.log` nello scratchpad).
+**REVISORI read-only (generality-auditor + adversarial-reviewer) — RILIEVI E ESITO:**
+- ALTO (auditor, riprodotto su foto vera RS485): con l'allentamento (b) una fila di 8 a 1.27 mm dichiarata su
+  UN lato dava un falso avviso (catena casuale di 6 sul bordo lungo). CORRETTO: servono ALMENO DUE lati
+  dichiarati; la fila girata deve ENTRARE nel bordo ((n-1)*passo <= lunghezza) e contare PIU' DI META' delle
+  piazzole dichiarate, mai piu' del dichiarato. Riproduzioni dell'auditor ripetute: tutte None.
+- MEDIO (armoniche del passo: fila vera a passo p letta come fila a 2p): NON corretto, DICHIARATO nel
+  docstring. Provato un controllo «a meta' passo non c'e' una catena piu' lunga»: tolto, perche' una fila
+  vera con piazzole larghe quanto gli spazi si legge a meta' passo come piazzole+spazi (ESP32: 19 a 2.54 mm,
+  36 a 1.27 mm) e il controllo cancellava un positivo vero.
+- MEDIO (aggancio di `extract_inventory`: su schede non quasi quadrate la foto girata e' rifiutata o
+  calibrata asse per asse con quote sbagliate, passo in pixel errato): DICHIARATO come limite; l'avviso vale
+  soprattutto per il rilancio su foto salvata (calibrata con le sue quote).
+- BASSI corretti: filtro `layout == "castellated"` anche nel rilancio; i due agganci passano da
+  `photo_inventory._quarter_turn_note`, che cattura ogni eccezione (registrata, mai blocca il rilancio);
+  avviso con «N piazzole contate su M dichiarate» e tono non assertivo («sembrano», «se e' cosi'»);
+  docstring senza piu' «nessuna soglia»; test aggiunti (un solo lato, lati adiacenti, meno di meta',
+  fila che non entra, layout diverso, controllo che fallisce, nota condivisa).
+- BASSI NON corretti (comportamento preesistente o nuovo da confermare): l'avviso si ripete nelle note a
+  ogni rilancio (come ogni avviso del rilancio); nel caso girato il percorso principale emette ANCHE
+  «lato escluso… aggiungilo a mano» e puo' fare il riconteggio a pagamento dei lati discordi (saltarlo
+  quando c'e' il testimone sarebbe un cambio di comportamento: da chiedere all'utente).
+- Limiti dichiarati in piu': lati dichiarati su bordi adiacenti non danno mai testimone.
+- Non coperto da test: l'aggancio dentro `extract_inventory` (solo la funzione condivisa).
+**Prove reali dopo le correzioni:** SIM7600-Module e ESP32-S3-DEVKIT-NXRX: None sulla foto salvata, avviso
+girata di 90 gradi (26 su 26; 37 su 44), None a 180; RS485: None.
+**Test (codice fermo):** corsa larga 2510 passati, 4 saltati, 19 sottotest (foto, bordi, castellated, i18n,
+documentazione, rilancio, `tests/test_quarter_turn_witness.py` con 24 test); registro `wide_turn.log` nello
+scratchpad. Suite completa NON lanciata (solo al commit).
+**Prova sul servizio vero, offline** (`rerun_real.py` nello scratchpad: `reconcile_saved_proposals` sul
+pacchetto salvato di SIM7600-Module, con una chiamata finta che ferma tutto prima di qualunque addebito):
+foto salvata -> nessun avviso; stessa foto girata di 90 gradi -> 1 avviso («26 piazzole contate su 26
+dichiarate»). NON provato cliccando «Rilancio inventario» nel programma (la foto girata darebbe ritagli
+nuovi = letture a pagamento).
+**Controllo segreti del DB:** `[]`.
+**OK DELL'UTENTE (07/12 sera): «ok committa e pusha ok ?»** = commit e push del branch
+`SIDES-ORIENTATION`. INTERPRETAZIONE MIA: il merge in `main` NON e' stato chiesto in questo giro, quindi
+non lo faccio. Suite completa IN CORSO sul codice fermo (registro `full_suite.log` nello scratchpad,
+mai dietro `| tail`); poi commit, push, baseline in `.claude/CLAUDE.md`.
+**Manca:** esito della suite, commit e push; merge in `main` (da chiedere);
+`docs/photo-mechanical-workflow.md` NON aggiornato. Domanda in coda (una alla volta): nel caso girato il
+percorso principale puo' ancora fare il riconteggio a pagamento dei lati: saltarlo?
+
 ## 07/12 ore 11 — FATTO su `MODULE-3D`, COMMITTATO come `f18251f`, mergiato in `main` come `468cb5a` e pushato; branch `MODULE-3D` cancellato in locale e sul remoto (richiesta dell'utente: resta solo `main`): forma ricostruita dei moduli al posto della scatola magenta
 **Richiesta** (utente, dopo la scatola magenta del SIM7600G-H): «realizzare un modello step più attinente alla
 foto dell'IC magari con sopra la sigla… renderlo un po' più realistico»; alla proposta (basetta + schermo,

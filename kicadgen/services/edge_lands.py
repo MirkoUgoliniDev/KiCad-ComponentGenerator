@@ -1271,6 +1271,150 @@ def measure_edge_holes(crop, edge: str, pitch_mm, length_mm: float, width_mm: fl
                      row_lands=row_lands)
 
 
+#: Where each edge of the board ends up when the picture is turned by a
+#: quarter turn, one map per direction. A half turn keeps every row on a
+#: declared edge of a two-sided module and is therefore not listed: it cannot
+#: be seen from the rows alone (declared limit of `quarter_turn_witness`).
+_QUARTER_TURNS = (
+    {"left": "top", "top": "right", "right": "bottom", "bottom": "left"},
+    {"left": "bottom", "bottom": "right", "right": "top", "top": "left"},
+)
+
+
+def quarter_turn_witness(crop, sides, length_mm: float, width_mm: float) -> Optional[dict]:
+    """@brief Tell whether the photo shows the declared contact rows a quarter turn away.
+
+    @param crop Calibrated BGR crop, the board filling the frame.
+    @param sides Declared castellated sides (raw: normalized here).
+    @param length_mm Board extent along X of the crop, in mm.
+    @param width_mm Board extent along Y of the crop, in mm.
+    @return None, or {"declared": [edges], "seen": [edges], "contacts": n,
+        "declared_contacts": m} when the documents and the photograph show
+        the board in two orientations: `declared` are the edges the documents
+        name, `seen` the edges of the photograph that carry those rows,
+        `contacts` the lands counted there out of the `declared_contacts`.
+    @note A HEURISTIC, used for a warning only and never to change a side:
+        the blind count of `count_edge_copper` is not proof of a row at a
+        fine pitch (see MIN_ROW_LANDS), so the witness asks for several
+        facts at once, each of them structural:
+        * at least TWO sides are declared, each with a pitch and at least
+          MIN_ROW_LANDS contacts: one row alone can be imitated by one chance
+          chain (generality audit 2026-12-07: a row of 8 at 1.27 mm declared
+          on one side of a photograph that has none gave a witness);
+        * NO declared row is found on its own edge, and at least one of them
+          is a MEASURED absence (`found` 0);
+        * turned by the same quarter turn, EVERY declared row is found on its
+          new edge (`_turned_row`): it fits that edge, and the chain is not
+          longer than declared and holds more than half of the declared
+          lands.
+        Anything else gives None: contacts that are not seen are not a
+        turned board.
+    @note Why «no row found, one measured absence» and not «every declared
+        row a measured absence»: on a real photograph the bare edge still
+        carries other things (the pads of a part mounted beside it), and two
+        of them one pitch apart make that edge unverifiable (`found` None)
+        -- the 2026-12-07 photograph itself, turned: one declared edge 0,
+        the other a chain of two. Why «more than half» and not the exact
+        count: a real devkit photograph counts 18 and 19 of its 22 contacts.
+        The majority is the only quantity here that is a choice: fewer lands
+        than that are closer to «another, shorter row» than to «this row,
+        partly hidden».
+    @note Declared fragility: a module whose four edges all carry rows, of
+        which the documents declare two and the photograph shows those two
+        bare, is reported as turned; two chance chains on opposite edges,
+        each longer than half a declared row that is itself not visible,
+        too; and so are rows at HALF the declared pitch on the two
+        perpendicular edges (a row at pitch p also reads as a row at 2p,
+        every other land: generality audit 2026-12-07). The last one is not
+        told apart by a count at half the pitch: a real row whose lands are
+        as wide as its gaps reads there as lands and gaps alike (a devkit
+        row of 19 lands at 2.54 mm counted 36 at 1.27 mm). Tried on three real photographs (rows of 13 and 22 at 2.54 mm
+        found only when turned; rows of 3 and 4 never judged).
+    @note Declared limits: a half turn is not seen (see `_QUARTER_TURNS`); a
+        module with one declared side, or a layout without castellated
+        sides, is not covered; sides declared on adjacent edges give no
+        witness (a quarter turn puts one row on another declared edge, where
+        it is «found where declared»); the crop must be calibrated with its own
+        extents (the re-run of a saved photograph). In the main analysis a
+        turned board that is not nearly square is either refused by the
+        board search or calibrated axis by axis with the wrong extents, and
+        the pitch in pixels is then wrong: no witness there.
+    @note Case seen on 2026-12-07 (a cellular breakout): the pinout drawing
+        showed the contacts left and right, the saved photograph the same
+        board a quarter turn away; the re-run of the inventory joined the
+        sides of one with the bodies of the other and nothing said so.
+    """
+    from .edge_notches import _edge_lengths, normalized_sides
+    declared = normalized_sides(sides)
+    if crop is None or len(declared) < 2:
+        return None
+    for side in declared.values():
+        if side["pitch_mm"] is None or side["count"] is None or side["count"] < MIN_ROW_LANDS:
+            # One row that cannot be judged leaves the whole question open.
+            return None
+    lengths = _edge_lengths(length_mm, width_mm)
+
+    def found(edge, pitch, count):
+        """Lands counted on `edge` for a row of `count` at `pitch`, blind to its offset."""
+        return count_edge_copper(crop, edge, pitch, length_mm, width_mm,
+                                 declared_count=count).found
+
+    own = [found(edge, side["pitch_mm"], side["count"]) for edge, side in declared.items()]
+    if any(own) or 0 not in own:
+        # A row found where it is declared, or no measured absence at all.
+        return None
+    for turn in _QUARTER_TURNS:
+        seen = [_turned_row(found, turn[edge], side, lengths[turn[edge]])
+                for edge, side in declared.items()]
+        if None not in seen:
+            return {"declared": list(declared), "seen": [turn[edge] for edge in declared],
+                    "contacts": sum(seen),
+                    "declared_contacts": sum(side["count"] for side in declared.values())}
+    return None
+
+
+def _turned_row(found, edge: str, side: dict, edge_length_mm: float) -> Optional[int]:
+    """Lands of the row declared as `side` seen on `edge`, or None when that row is not there.
+
+    `found(edge, pitch, count)` is the blind count. The row must fit the edge
+    (a physical fact), the chain must not be longer than declared (another
+    row) and must hold more than half of the declared lands (see the notes
+    of `quarter_turn_witness`).
+    """
+    pitch, count = side["pitch_mm"], side["count"]
+    if (count - 1) * pitch > edge_length_mm:
+        return None
+    lands = found(edge, pitch, count)
+    if lands is None or lands > count or 2 * lands <= count:
+        return None
+    return lands
+
+
+def quarter_turn_warning(witness: dict) -> str:
+    """@brief The warning the user reads for a `quarter_turn_witness`.
+
+    @param witness Result of `quarter_turn_witness`, not None.
+    @return One translated sentence naming the declared edges, the edges of
+        the photograph that carry the rows, how many lands were counted out
+        of the declared ones, and the remedy.
+    """
+    from .edge_notches import _edge_name
+
+    def names(edges):
+        """The translated edge names, in a stable order, comma separated."""
+        return ", ".join(_edge_name(edge) for edge in sorted(edges))
+
+    return tx(
+        "ATTENZIONE: i contatti sono dichiarati sui lati {declared}, ma sulla foto quei bordi non "
+        "hanno file di piazzole e le file al passo dichiarato si trovano sui lati {seen} "
+        "({contacts} piazzole contate su {total} dichiarate): foto e documento del pinout "
+        "sembrano mostrare la scheda in due versi diversi, ruotati di un quarto di giro. Contatti "
+        "e componenti del modello non sarebbero coerenti: se è così, ruotare la foto di 90° nel "
+        "verso del pinout e ripetere l'analisi.",
+        declared=names(witness["declared"]), seen=names(witness["seen"]),
+        contacts=witness["contacts"], total=witness["declared_contacts"])
+
+
 def land_lines(lands: dict) -> list:
     """@brief Log lines of the measurement, one per edge: (kind, message).
 

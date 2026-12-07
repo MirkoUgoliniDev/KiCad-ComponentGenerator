@@ -2335,6 +2335,12 @@ def extract_inventory(paths, model, length, width, kinds, call, progress=None,
         # documents.
         from .edge_notches import (_edge_name, check_declared_contacts, count_disagreements,
                                    half_hole_depth_margin_mm, notched_full_hole_sides)
+        # Documents and photograph in two orientations (2026-12-07): said
+        # before the per-side checks below, which would only report each
+        # declared side as missing. A warning: nothing else changes.
+        turned = _quarter_turn_note(photo, declared, length, width, log)
+        if turned:
+            warn(turned)
         # Full holes declared on an edge the photo shows cut, notch by notch,
         # where the declared contacts are: they are half-holes (user,
         # 2026-10-30). Corrected before the half-hole checks below, so the
@@ -3318,6 +3324,30 @@ def _reconcile_with_smd_network(photo, report, proposals, length, width, model, 
     return report
 
 
+def _quarter_turn_note(photo, declared, length, width, log):
+    """@brief The warning for a photograph that shows the declared contact rows a quarter turn away.
+
+    @param photo Calibrated BGR crop.
+    @param declared Extracted board parameters (`layout`, `castellated_sides`).
+    @param length Board X extent of the crop, in mm.
+    @param width Board Y extent of the crop, in mm.
+    @param log Progress callback: receives the reason when the check fails.
+    @return The translated warning (`edge_lands.quarter_turn_warning`), or
+        None: another layout, no witness, or a check that could not run.
+    @note A warning-only check must never stop the inventory or its re-run:
+        any failure of the measure is logged and read as «no witness».
+    """
+    if not isinstance(declared, dict) or declared.get("layout") != "castellated":
+        return None
+    try:
+        from .edge_lands import quarter_turn_warning, quarter_turn_witness
+        witness = quarter_turn_witness(photo, declared.get("castellated_sides"), length, width)
+        return quarter_turn_warning(witness) if witness else None
+    except Exception as exc:  # noqa: BLE001 - an optional local measure
+        log(tx("Controllo del verso dei lati sulla foto non eseguito: {exc}", exc=exc))
+        return None
+
+
 def reconcile_saved_proposals(photo, proposals, length, width, model, call, log,
                               cache_dir=None, *, declared=None, verification_prompt=None,
                               extra_instructions=None, detector='yolo', crop_prompt=None,
@@ -3421,6 +3451,14 @@ def reconcile_saved_proposals(photo, proposals, length, width, model, call, log,
                        stated=stated,
                        value=value))
                 log(report.warnings[-1])
+        # The saved photograph may come from an earlier analysis whose
+        # documents showed the board in another orientation (2026-12-07):
+        # the sides in force are compared with it. A warning only, and a
+        # local measure: no row is touched, nothing is paid.
+        turned = _quarter_turn_note(photo, declared, length, width, log)
+        if turned:
+            report.warnings.append(turned)
+            log(as_warning(turned))
     manual = sum(1 for row in proposals if row.get('_yolo_manual_box') is True)
     log(tx("Rilancio dell'inventario: {n_proposals} proposte riviste",
            n_proposals=len(proposals))
