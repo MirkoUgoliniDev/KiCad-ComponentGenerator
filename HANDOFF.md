@@ -1,5 +1,133 @@
 # STATO ATTUALE (aggiornare a ogni commit)
 
+## 07/12 ore 11 — FATTO su `MODULE-3D`, COMMITTATO e mergiato in `main` (hash nella sezione di consegna in testa): forma ricostruita dei moduli al posto della scatola magenta
+**Richiesta** (utente, dopo la scatola magenta del SIM7600G-H): «realizzare un modello step più attinente alla
+foto dell'IC magari con sopra la sigla… renderlo un po' più realistico»; alla proposta (basetta + schermo,
+sigla, avviso al posto del magenta) ha risposto «ok procedi a spada tratta». INTERPRETAZIONE MIA: e' il via
+alla proposta cosi' com'era scritta; la regola vale per i tipi `module` e `shield_can`, non per il SIM7600.
+**Piano (file per file):**
+1. `kicadgen/cad3d/kicad_models.py`: `RECONSTRUCTED_SHAPE_KINDS = ("module", "shield_can")` +
+   `has_reconstructed_shape`; un corpo «unresolved» di quei tipi NON diventa magenta, tiene il colore della
+   foto, `render_placeholder` False e `model_match.reconstructed_shape = True` (stato dichiarato, mai il
+   colore). Criterio scritto nel commento: per un modulo su PCB proprio o uno schermo la libreria KiCad di
+   norma non ha un modello, quindi «non trovato» non smentisce la lettura; per chip/IC/connettori si'. [FATTO]
+2. `kicadgen/cad3d/freecad_parts.py`: costruttori `_shield_can` (lamiera con spigoli arrotondati e bordino) e
+   `_shielded_module` (basetta + schermo rientrato), dentro l'ingombro misurato, proporzioni dichiarate come
+   euristiche; `BUILDERS["module"]`/`["shield_can"]`. Niente piazzole inventate.
+3. `kicadgen/cad3d/freecad_build_body.py`: `reconstructed_shape` dichiarato nei metadati del pezzo
+   (`_component_declarations`); sigla stampata sulla faccia superiore di un corpo ricostruito SOLO se la
+   marcatura c'e', non contiene «?» e non e' `marking_confidence` «low»; colore della sigla a contrasto col
+   corpo. NOTA: sul SIM7600 la rete locale lascia `marking` vuoto (il modulo non passa dalla lettura AI dei
+   ritagli): la sigla compare solo se l'utente la scrive in «Parametri…» (campo Marcatura).
+4. `kicadgen/gui/preview_3d_vtk.py` + `main_window.py`: `part_provenance` porta `reconstructed`; nota «Forma
+   ricostruita dalla foto…» in riga sotto la vista, tooltip e menu del pezzo, 4 lingue.
+5. Test (positivo/negativo), prova con FreeCAD vero, prova sul progetto dell'utente, `generality-auditor`.
+**STATO 07/12 sera: punti 1-5 FATTI, audit di generalita' fatto e corretto (tranne H1), NIENTE committato,
+suite intera NON girata (serve l'OK al commit).** Test mirati verdi sui file toccati e vicini.
+- File toccati: `kicad_models.py` (`RECONSTRUCTED_SHAPE_KINDS = MODULE_KINDS`, `has_reconstructed_shape` con
+  `class_confidence` diversa da «low»), `freecad_parts.py` (`_can_layout`, `_module_layout`, `flat_top_size`,
+  `_shield_can`, `_shielded_module`, alias `rf_module`/`pcb_module`), `freecad_build_body.py`
+  (`PART_RECONSTRUCTED_FIELD`, `_marking_ink` a rapporto di contrasto WCAG, `_is_reconstructed`,
+  `_marking_to_print`), `step_generator.py` e `main_window.py` (`_marking_source` fra le evidenze passate al
+  figlio), `component_state.py` (`mark_marking_typed`), `component_editor_dialog.py` e
+  `photo_review_dialog.py` (la marcatura scritta a mano diventa dell'utente), `preview_3d_vtk.py`
+  (`reconstructed`), `main_window.py` (nota, avviso), `i18n.py` (3 voci x 4 lingue: DB profili DA
+  risincronizzare al commit), `.claude/rules/photo-pipeline.md` (eccezione scritta sotto l'obiettivo).
+  Test: `tests/test_reconstructed_module_shape.py` (nuovo), `test_photo_review_parameters_info.py` (+1),
+  `test_preview_view_tools.py` e `test_terminal_render_contract.py` (contratti aggiornati).
+- Prove vere: FreeCAD vero su una scheda di prova (basetta+bordino+schermo raccordati, sigla scura su corpo
+  chiaro e chiara su corpo scuro, corpo generico ancora magenta); «Rigenera modello STEP» su una COPIA di
+  `generated/SIM7600-Module` in finestra isolata: il modulo esce in 3 pezzi nel colore della foto,
+  `reconstructed_shape` nel preview. NON provato a schermo l'avviso sotto la vista vera (solo con il
+  visualizzatore finto dei test). Script in scratchpad: `real_build.py`, `real_regen.py`, `render_preview.py`.
+- Sul SIM7600 la marcatura e' vuota: la sigla compare solo se l'utente la scrive (Parametri -> Marcatura).
+- Rilievi dell'audit (generality-auditor) e loro esito:
+  * H1 APERTO, DA CHIEDERE ALL'UTENTE: il tipo «module» dice «sotto-modulo su PCB proprio», non «schermato».
+    Oggi ogni modulo senza modello viene disegnato con lo schermo; uno non schermato (ESP-01, DC-DC) riceve
+    uno schermo che non ha. Proposta: attributo dichiarato `shield` (si'/no/non so) chiesto al modello di
+    visione e modificabile in «Parametri…», come `mating`; senza dichiarazione, sola basetta/ingombro neutro.
+    E' una funzione nuova (prompt, schema, cache, chiamate a pagamento): serve la conferma.
+  * H2 fatto: la nota dice «ingombro in pianta dalla foto» e aggiunge «Altezza stimata.» quando il progetto
+    la dichiara tale. M1 fatto in parte: tipo «low» resta magenta; SEPARAZIONE FRAGILE dichiarata nel codice
+    e da dire all'utente (un solo criterio: il tipo; un grosso IC letto «module» con confidenza media perde
+    il magenta). M2 fatto (regola scritta, sigla solo utente o «high»). M3 fatto (area utile calcolata dal
+    costruttore). M4 fatto in parte (mancano i test di precedenza in `build_component` con
+    `terminal_geometry`/modello di libreria: letti, non provati). L1-L4 fatti. L6 non toccato: un corpo con
+    terminali osservati resta marcato «ricostruito» anche se lo disegna un altro costruttore.
+- Scelta mia da dire all'utente: il colore della sigla a contrasto vale per OGNI marcatura stampata.
+- SECONDO GIRO (adversarial-reviewer) FATTO e corretto, 735 test mirati verdi, SIM7600 rigenerato di nuovo:
+  * alias `rf_module`/`pcb_module` tolti da BUILDERS (rompevano `tests/test_tactile_switch.py`, tassonomia
+    fissata a COMPONENT_KINDS) e messi in `freecad_parts.SHAPE_KIND_ALIASES` + `_builder_for`;
+  * la forma ricostruita vale SOLO se la libreria e' stata davvero cercata (`model_match.library_searched`,
+    scritto da `model_candidates`): scelta confermata con file sparito, scelta rifiutata, libreria assente,
+    tipo in conflitto (`_category_status`/`_crop_class_status`), riga `invalid` restano magenta;
+  * tipo scritto a mano: `component_state.mark_kind_typed` (`_kind_source` «user») nei due editor, e allora
+    la confidenza «low» della lettura sostituita non conta; `class_confidence` NON viene tolta (la legge
+    l'abbinamento dei modelli);
+  * marcatura scritta a mano: i lettori (`photo_markings`, `photo_crop_reading._choose_marking`) non la
+    sostituiscono piu'; stampata com'e' anche con «?»;
+  * inchiostro a contrasto solo sulle forme costruite qui; su un modello di libreria resta quello di prima;
+  * avviso: per i soli corpi ricostruiti il rimedio e' «Scegli file STEP…» del costruttore (4a voce i18n).
+  NON fatto (basso, dichiarato): un modulo marcato «ricostruito» ma disegnato da `_observed_terminals` usa
+  comunque l'area utile dello schermo per la sigla; nessun test esegue il blocco della sigla nel ciclo del
+  figlio con `flat_top_size` vero (provato solo con FreeCAD vero a mano).
+- **H1 FATTO (utente 07/12 sera: «ok procedi» alla domanda «aggiungo l'attributo schermo?»; INTERPRETAZIONE
+  MIA: e' il si' all'attributo, NON un OK al commit).** Attributo dichiarato `shield` («present»/«absent»,
+  assente = non detto):
+  * `photo_global_inventory.py`: proprieta' `shield` nello schema (present/absent/unknown), paragrafo nel
+    prompt comune, `SHIELD_VALUES`, fra gli `OPTIONAL_REFINEMENTS` (mai una seconda chiamata a pagamento),
+    `_normalize` tiene solo present/absent. VERSIONI SALITE: PROMPT 11, ENUMERATION 6, SCHEMA 8 -> la cache
+    delle letture dell'inventario non vale piu', le prossime analisi AI sono a pagamento (detto all'utente).
+  * `main_window._MATCH_EVIDENCE_KEYS` + `step_generator._match_evidence`: `shield` arriva al figlio.
+  * `freecad_parts._shape_builder`: un tipo della famiglia modulo e' basetta+schermo SOLO con
+    `shield == "present"`, altrimenti l'ingombro neutro raccordato di prima (`_transformer`);
+    `shield_can` resta sempre schermo.
+  * `photo_review_dialog.py`: tendina «Schermo metallico» (Non dichiarato / Presente / Assente) in
+    «Parametri…», riga nelle letture. NON c'e' nella tabella di `component_editor_dialog` (dichiarato).
+  * `i18n.py`: altre 5 voci (in tutto 9 nuove: DB profili DA risincronizzare al commit).
+  * Test: `test_visible_terminal_contract.py` (+2), `test_photo_review_parameters_info.py` (+1),
+    `test_reconstructed_module_shape.py`, versioni in `test_photo_markings.py`. 2424 mirati verdi
+    (tests/test_photo_*, prompt, crop, modelli, cad3d).
+  * Prova vera su copia di SIM7600-Module: senza dichiarazione il modulo e' UN corpo neutro nel colore
+    della foto (niente magenta); con «Presente» + marcatura scritta a mano «SIM7600G-H» esce basetta +
+    bordino + schermo + sigla scura (immagine guardata). Sul SIM7600 il modulo viene dalla rete locale,
+    non dall'AI: lo schermo va dichiarato dall'utente in «Parametri…».
+  * Altri percorsi AI (`photo_inventory.mechanical_metadata_properties`, lettura dei ritagli) NON chiedono
+    `shield`: non toccati.
+- AUDIT della parte «shield» FATTO e corretto (2521 test mirati verdi, SIM7600 rigenerato di nuovo):
+  * ALTO, corretto: il DB dei profili teneva i TRE prompt vecchi dell'inventario come «custom», quindi il
+    paragrafo sullo schermo non sarebbe mai partito. Digest vecchi in `prompt_catalog.SUPERSEDED_DIGESTS`,
+    nuovi in `tests/test_review_round7.py` (PINNED_DEFAULT_DIGESTS), `data/analysis_profiles.sqlite3` GIA'
+    MIGRATO nell'albero di lavoro (contiene anche le voci i18n nuove): va nel commit dopo la scansione dei
+    segreti. TRAPPOLA: se il testo del prompt cambia ancora prima del commit, rifare digest + migrazione.
+  * Prompt riscritto: «present» se un coperchio copre QUALUNQUE parte del corpo, «absent» solo se il corpo
+    si vede tutto senza coperchio (prima le due definizioni si sovrapponevano).
+  * `_shield_source` «user» (`component_state.set_shield_declared`), mostrato nelle letture; «Copia
+    formato» porta `shield` e `_shield_source`; area della sigla calcolata anche per l'ingombro neutro.
+  * APERTI, dichiarati (da dire all'utente): (a) col rilevatore predefinito (rete SMD + ritagli)
+    l'inventario globale non gira, quindi `shield` non lo chiede nessuno: lo dichiara l'utente; chiederlo
+    nel questionario dei ritagli e' lavoro nuovo, non autorizzato; (b) un rilancio dell'inventario
+    riscrive le righe e perde lo `shield` scelto a mano, come gia' accade a tipo e marcatura; (c) la
+    tabella «Modifica componenti» (Ctrl+E) non ha la colonna schermo; (d) un modulo magenta (tipo «low»)
+    con `shield` presente viene disegnato magenta con lo schermo.
+- PROVATO DALL'UTENTE nel programma vero (07/12 sera) sul suo SIM7600-Module: con «Schermo metallico ->
+  Presente» e marcatura scritta in «Parametri…» esce basetta + schermo + sigla; giudizio: «ok direi meglio».
+  Prima aveva cercato il campo nella finestra «Scelta del modello STEP» (doppio clic sulla lista): il
+  campo sta in «Parametri…» (icona coi cursori sotto la lista). Proposta in sospeso, MAI autorizzata:
+  lettura automatica di schermo e sigla per i moduli nella lettura dei ritagli (a pagamento).
+
+- **OK DELL'UTENTE AL COMMIT (07/12 sera): «committa tutto pusha e mergia in main e committa e pusha», poi
+  «rimuovi il branch corrente sia locale che remoto, deve rimanere solo main».** Lettura automatica di
+  schermo/sigla: «per il momento ok» = NON farla ora.
+- SUITE INTERA a codice fermo: 19862 superati, 15 saltati, 19 sottotest (meta' 11952/11/19 e 7910/4).
+  Prima meta': 4 rossi, tutti `tests/test_kicad_model_compatibility.py::
+  test_unknown_nonnumeric_package_never_proposes_hardware[*]` (dizionario esatto del rapporto, che ora porta
+  `library_searched: True`): contratto aggiornato, rigirato da solo coi vicini (376 verdi), NON una seconda
+  corsa intera. ERRORE MIO: la prima corsa `both` era dietro `| tail -40` e il riepilogo della prima meta'
+  e' andato perso; rifatta la sola prima meta' con l'uscita su file. TRAPPOLA: mai `| tail` su `both`.
+- Scansione segreti su diff e DB dei profili: pulita. `kicad_exports.json` e le cartelle `tmp*/` in radice
+  NON committati e NON cancellati (domanda mai risposta).
+
 ## 07/12 mattina — FATTO: quota «interasse fori» nell'anteprima del footprint castellated, COMMITTATO su `main` come `ebbf172` e pushato
 Branch di lavoro da ora: **`MODULE-3D`**, creato da `main` dopo questo commit (utente: «crea la modifica poi in
 un branch di main»; nome scelto da me, l'utente non ne ha dato uno). Prossimo lavoro, da fare LI': punto 5 qui

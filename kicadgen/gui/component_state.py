@@ -515,6 +515,53 @@ def mark_height_measured(component: dict) -> None:
     component["_height_estimated"] = False
 
 
+def mark_kind_typed(component: dict) -> None:
+    """@brief Record that the user typed the type of `component` by hand.
+
+    @param component Photo component dict, changed in place.
+    @note `_kind_source` says «user». The rating of the reading it replaces
+        (`class_confidence`) is left where it is, because the model matching
+        reads it; whoever needs to know that the type is the user's own
+        declaration reads `_kind_source`
+        (`kicad_models.has_reconstructed_shape`).
+    """
+    component["_kind_source"] = "user"
+
+
+def set_shield_declared(component: dict, value) -> None:
+    """@brief Store the user's own declaration of the shield can of `component`.
+
+    @param component Photo component dict, changed in place.
+    @param value «present», «absent», or None for «not declared».
+    @note None removes the field: not told is never stored as absent.
+        `_shield_source` says «user» while a value of the user is stored, so
+        the review can tell it from the vision model's reading.
+    """
+    if value in ("present", "absent"):
+        component["shield"] = value
+        component["_shield_source"] = "user"
+    else:
+        component.pop("shield", None)
+        component.pop("_shield_source", None)
+
+
+def mark_marking_typed(component: dict) -> None:
+    """@brief Record that the user typed the marking of `component` by hand.
+
+    @param component Photo component dict, changed in place.
+    @note From here on the text is the user's own declaration: the rating of
+        the reading it replaces (`marking_confidence`) no longer describes
+        it and is removed, and `_marking_source` says «user». The STEP
+        builder prints on a reconstructed body only a marking typed by the
+        user or read with high confidence
+        (`freecad_build_body._marking_to_print`), and the marking readers
+        leave a text of the user alone (`photo_markings`,
+        `photo_crop_reading._choose_marking`).
+    """
+    component["_marking_source"] = "user"
+    component.pop("marking_confidence", None)
+
+
 def mark_height_placeholder(component: dict) -> None:
     """@brief Record that the height of a body added by hand is a placeholder.
 

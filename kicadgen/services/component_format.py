@@ -38,6 +38,8 @@ HEIGHT_PROVENANCE_FIELDS = ("_height_source", "_height_estimated", "_height_basi
 FORMAT_FIELDS = (
     "length_mm", "width_mm", "height_mm", *HEIGHT_PROVENANCE_FIELDS,
     "kind", "class", "_detected_kind", "package",
+    # The declared shield can and who declared it: part of what the body is.
+    "shield", "_shield_source",
     "model_rotation_deg", "model_rotation_delta_deg", "model_z_offset_mm",
     "pin_count", "pin_count_confidence", "pin_count_source",
 )

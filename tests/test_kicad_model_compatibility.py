@@ -265,7 +265,10 @@ def test_unknown_nonnumeric_package_never_proposes_hardware(tmp_path, monkeypatc
     path.touch()
     monkeypatch.setattr(km, "model_sizes", lambda *a, **k: pytest.fail("Hardware must be filtered before measurement"))
     report = km.model_candidates(dict(kind="unknown", package="CustomPackage", length_mm=3, width_mm=2), library=tmp_path)
-    assert report == {"status": "unresolved", "candidates": [], "selected_path": None}
+    # CONTRACT CHANGED 2026-12-07: the report also declares that the library was
+    # really searched (the hardware was filtered out, nothing else was there).
+    assert report == {"status": "unresolved", "candidates": [], "selected_path": None,
+                      "library_searched": True}
 
 
 @pytest.mark.parametrize("name,expected", [

@@ -182,6 +182,9 @@ PART_UID_FIELD = "uid"
 PART_HEIGHT_ESTIMATED_FIELD = "height_estimated"
 PART_HEIGHT_SOURCE_FIELD = "height_source"
 PART_MODEL_STATUS_FIELD = "model_status"
+#: Field of a part whose shape is reconstructed from the photograph instead
+#: of being a magenta placeholder (`freecad_build_body.PART_RECONSTRUCTED_FIELD`).
+PART_RECONSTRUCTED_FIELD = "reconstructed_shape"
 
 #: Object names of a board in a preview JSON written BEFORE the child declared
 #: roles (files of projects already on disk): the FR4 slab exists only when
@@ -242,7 +245,8 @@ def _part_info(part) -> dict:
         part that is no component): `uid` (str, only in the form the program
         issues -- `component_state.valid_component_uid`; any other value is
         an absent uid), `height_estimated` (bool), `height_source` (str) and
-        `model_status` (str).
+        `model_status` (str); `reconstructed` (bool) is True only when the
+        file declares the shape reconstructed from the photograph.
     """
     source = part.get("source")
     path = part.get("model_path")
@@ -263,6 +267,7 @@ def _part_info(part) -> dict:
         "height_source": (height_source if isinstance(height_source, str) and height_source
                           else None),
         "model_status": status if isinstance(status, str) and status else None,
+        "reconstructed": part.get(PART_RECONSTRUCTED_FIELD) is True,
     }
 
 
@@ -2830,7 +2835,9 @@ class Preview3DVtk(QtInteractor):
             height an estimate), `height_source` (str: the project's own
             keyword for where that height comes from) and `model_status`
             (str: the declared status of the library model match;
-            «unresolved» is the magenta placeholder).
+            «unresolved» is the magenta placeholder), plus `reconstructed`
+            (bool: the shape is declared reconstructed from the photograph,
+            drawn in the photo's colour and never magenta).
         @note `height_estimated` and `height_source` describe the height the
             PROJECT holds for the component. A solid whose `source` is
             «kicad_library» has the library model's own height, whatever the
@@ -2845,7 +2852,8 @@ class Preview3DVtk(QtInteractor):
                 "model_import_error": info.get("model_import_error"),
                 "height_estimated": info.get("height_estimated"),
                 "height_source": info.get("height_source"),
-                "model_status": info.get("model_status")}
+                "model_status": info.get("model_status"),
+                "reconstructed": bool(info.get("reconstructed"))}
 
     def part_summary(self, key) -> Optional[dict]:
         """@brief Everything the viewer knows about one part, in one call (side panel of item 16).

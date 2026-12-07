@@ -25,6 +25,19 @@ componenti non sono prioritari. Il percorso standard genera volumi generici
 senza scritte. Conservare invece geometria, posizione, orientamento e pinout
 del modulo. Le altezze da una sola foto superiore sono stime, non misure.
 
+**Eccezione (richiesta dell'utente, 2026-12-07; branch `MODULE-3D`).** Un corpo della famiglia
+«modulo» (`kicad_models.RECONSTRUCTED_SHAPE_KINDS`) senza modello di libreria non e' piu' il
+segnaposto magenta: e' una forma ricostruita (ingombro neutro raccordato; schermo su basetta
+solo se dichiarato, vedi sotto) nel colore della foto, dichiarata in `model_match.reconstructed_shape`, e porta la sua marcatura SOLO se scritta
+dall'utente (`_marking_source` «user») o letta con confidenza «high», senza «?». Tutti gli
+altri corpi restano volumi generici senza scritte. Un tipo con `class_confidence` «low» resta
+magenta.
+Lo schermo metallico di un modulo NON si deduce dal tipo: si vede nella foto, quindi e' un attributo
+dichiarato (`shield` «present»/«absent», chiesto nell'inventario globale e modificabile in
+«Parametri…»); senza dichiarazione il modulo e' l'ingombro neutro. LIMITE: con il rilevatore
+predefinito (rete SMD locale + lettura dei ritagli) l'inventario globale non gira e nessuno
+chiede `shield`: lo dichiara l'utente. Chiederlo nel questionario dei ritagli e' lavoro aperto.
+
 ## Strategia implementata
 
 1. Usare una sola foto superiore come riferimento geometrico. Le altre viste

@@ -232,7 +232,13 @@ contradicts the measure; point 150, `FIX` only: profile field «Modello lettura 
 checkbox, one review window in two stages with the detector's reading kept beside the AI's,
 three-section «Parametri» modal, phantom sides excluded by the photo, pulsing running mark,
 unread row spacing ignored, pad width at the pitch downgraded, lands measured on the photo)
-is 19730 passed,
+is 19862 passed,
+15 skipped and 19 subtests (2026-12-07 evening, branch `MODULE-3D` merged into `main`, halves 11952/11/19 and 7910/4 with four red tests
+-- one contract changed by this round (the candidates report now declares `library_searched`), updated and re-run alone, not a second full
+run; the first half was run twice because its first summary was lost behind a `| tail`: a module with no KiCad library model drawn as a
+shape reconstructed from the photo instead of the magenta box, shield can only when declared (`shield`, asked in the global inventory,
+schema 8, and set in «Parametri…»), marking printed only when typed by the user or read with high confidence; see HANDOFF.md «07/12 ore 11»);
+before that, 19730 passed,
 15 skipped and 19 subtests (2026-12-07, commit `ebbf172` on `main`, the only branch left, halves 11950/11/19 and 7780/4 with two red tests
 -- one caused by this round (the window reached the new function through the generator alias a test replaces; now imported by name) fixed and
 re-run alone, one a chance match of «0603» inside a random hex uid in tests/test_component_identity.py, not touched -- not a second full run:

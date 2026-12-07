@@ -43,8 +43,8 @@ def test_the_marking_confidence_is_recorded_and_never_blocks():
     item = inventory.inventory_tool()['function']['parameters']['properties']['components']['items']
     assert item['properties']['marking_confidence']['enum'] == ['high', 'medium', 'low']
     assert 'marking_confidence' in inventory.OPTIONAL_REFINEMENTS
-    assert inventory.PROMPT_VERSION == 'global-yolo-inventory-10'
-    assert inventory.SCHEMA_VERSION == 'global-inventory-7'
+    assert inventory.PROMPT_VERSION == 'global-yolo-inventory-11'
+    assert inventory.SCHEMA_VERSION == 'global-inventory-8'
 
 
 # ── a guessed marking is not a model search key ──────────────────────────

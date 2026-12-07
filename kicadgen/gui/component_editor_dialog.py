@@ -36,6 +36,7 @@ from copy import deepcopy
 from PyQt6.QtCore import pyqtSignal
 
 from .component_state import (COMPONENT_UID_KEY, height_is_estimated, mark_height_measured,
+                              mark_kind_typed, mark_marking_typed,
                               mark_height_placeholder, new_component_uid)
 from ..services.smd_component_classifier import drop_classifier_identity
 from .theme import spin_box_width_for_values
@@ -282,13 +283,19 @@ class ComponentEditorDialog(QDialog):
             color = self.table.cellWidget(row, _COLOR_COLUMN).text()
             self._keep_or_set(entry, "color_hex", shown["color_hex"], color,
                               color.strip() or "#303030")
-            entry["marking"] = self.table.cellWidget(row, 9).text().strip()
+            typed = self.table.cellWidget(row, 9).text().strip()
+            if typed != str(entry.get("marking") or "").strip():
+                # A text typed here is the user's, not the reading it replaces.
+                mark_marking_typed(entry)
+            entry["marking"] = typed
             if original is not None:
                 # Compared as the cells read them: a source -90 and an
                 # unedited 270° cell are the same orientation.
                 turned = (_angle(entry.get("rotation_deg"))
                           != _angle(original.get("rotation_deg")))
                 retyped = entry["kind"] != (original.get("kind") or "generic")
+                if retyped:
+                    mark_kind_typed(entry)
                 resized = any(abs(_number(entry.get(key)) - _number(original.get(key))) > 1e-9
                               for key in ("length_mm", "width_mm"))
                 if resized:

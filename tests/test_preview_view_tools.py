@@ -1289,12 +1289,14 @@ def test_provenance_is_what_the_preview_file_declares(view, tmp_path):
     assert view.part_provenance(0) == {
         "source": "kicad_library", "model_path": "C:/lib/U1.step",
         "model_import_failed": False, "model_import_error": None,
-        "height_estimated": False, "height_source": "user", "model_status": "confirmed"}
+        "height_estimated": False, "height_source": "user", "model_status": "confirmed",
+        "reconstructed": False}
     # Not told is None, never «measured» or «resolved».
     assert view.part_provenance(1) == {
         "source": "approximation", "model_path": None,
         "model_import_failed": False, "model_import_error": None,
-        "height_estimated": None, "height_source": None, "model_status": None}
+        "height_estimated": None, "height_source": None, "model_status": None,
+        "reconstructed": False}
     failed = view.part_provenance(2)
     assert failed["model_import_failed"] is True and failed["model_import_error"] == "no solids"
     assert (failed["height_estimated"], failed["height_source"], failed["model_status"]) == (

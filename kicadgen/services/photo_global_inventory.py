@@ -23,15 +23,15 @@ from .photo_heights import estimate_body_height
 from .photo_yolo import split_ai_candidates
 from .messages import CACHE_HIT, marked, tx
 
-PROMPT_VERSION = 'global-yolo-inventory-10'
+PROMPT_VERSION = 'global-yolo-inventory-11'
 #: Version of the prompt used when NO local detector has run and the
 #: enumeration of the bodies is done by the vision model.
-ENUMERATION_PROMPT_VERSION = 'global-vlm-inventory-5'
+ENUMERATION_PROMPT_VERSION = 'global-vlm-inventory-6'
 #: First line of the part of the prompt that does not talk about candidates:
 #: from here on the same physical and measurement rules apply in both paths,
 #: and they must be kept identical instead of being rewritten twice.
 _COMMON_FROM = 'Do not count markings/QR codes,'
-SCHEMA_VERSION = 'global-inventory-7'
+SCHEMA_VERSION = 'global-inventory-8'
 PHYSICAL_REJECTIONS = ('bare_pad_or_contact', 'silkscreen_or_marking',
                        'hole_or_via', 'solder_joint', 'background')
 #: Body classes the model may declare. The first sixteen are the vocabulary of
@@ -164,6 +164,11 @@ package_confidence rates the package alone, from shape evidence only (high: outl
 lead arrangement and size all agree with one family; medium: one element is
 uncertain; low: shape ambiguous); it never reflects doubt about the function.
 confidence remains the overall rating of the row.
+shield says whether a sheet-metal shield can is VISIBLE on this body: present when
+a metal lid covers any part of this body, even if some of its substrate stays
+uncovered; absent only when the whole body is seen and no lid is on it; unknown
+when the photograph does not show which. Judge only what is seen; never infer it
+from the class, the size or the kind of product.
 leads_by_side counts the observed ordinary leads on each side of THIS component's
 own box in the first image frame (X right, Y down): an integer per side, 0 for a
 side you can see and that carries no lead, null for a side you cannot see or
@@ -297,6 +302,9 @@ def inventory_tool():
             'properties': {side: {'type': ['integer', 'null'], 'minimum': 0, 'maximum': 128}
                            for side in LANDMARK_SIDES},
             'required': list(LANDMARK_SIDES), 'additionalProperties': False},
+        'shield': {
+            'type': 'string', 'enum': [*SHIELD_VALUES, 'unknown'],
+            'description': 'Visible sheet-metal shield can on this body (see shield).'},
         'presence_confidence': {'type': 'string', 'enum': ['high', 'medium', 'low']},
         'class_confidence': {'type': 'string', 'enum': ['high', 'medium', 'low']},
         'asymmetry_landmark': {
@@ -374,7 +382,17 @@ NON_BLOCKING_QUALIFIERS = {'lead_count_confidence': ('lead_count', 'lead_count_c
 #: (the package falls back to the overall confidence, the 3D to the lead
 #: count), so their omission never blocks the row, the cache or triggers a
 #: second paid request -- the same policy as NON_BLOCKING_QUALIFIERS.
-OPTIONAL_REFINEMENTS = ('package_confidence', 'leads_by_side', 'marking_confidence')
+#: `shield` (schema global-inventory-8, 2026-12-07) follows the same policy:
+#: without it the body simply has no declared shield.
+OPTIONAL_REFINEMENTS = ('package_confidence', 'leads_by_side', 'marking_confidence', 'shield')
+
+#: Declared values of a component's `shield` that are kept on the row: the
+#: photograph shows a sheet-metal can on the body, or shows that there is
+#: none. «unknown» and anything else leave the row without the field, so
+#: «not told» is never read as «absent». The STEP builder draws the can only
+#: for «present» (`freecad_parts.SHIELD_PRESENT`); the review dialog offers
+#: the same two values to the user.
+SHIELD_VALUES = ('present', 'absent')
 
 #: Explicit value recorded on a normalized component when the model did not
 #: declare lead_count_confidence. It is not a confidence level and must never be
@@ -1508,6 +1526,8 @@ def _normalize(row, identity, length, width, issues, manual_ids=frozenset(), mea
         # model did not give it or if there is no marking.
         marking_confidence=(row['marking_confidence'] if marking
                             and row.get('marking_confidence') in _CONFIDENCE_LEVELS else None),
+        # Shield can seen or seen missing (schema 8); None when not told.
+        shield=row['shield'] if row.get('shield') in SHIELD_VALUES else None,
         _package_verified=False, package_evidence=row['evidence'], marking=marking,
         bbox_basis='leads' if row['bbox_basis'] == 'body_and_leads' else row['bbox_basis'],
         terminal_count=row['terminal_count'], terminal_layout=row['terminal_layout'],

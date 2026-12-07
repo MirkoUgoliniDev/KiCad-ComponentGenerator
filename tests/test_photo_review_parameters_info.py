@@ -268,3 +268,50 @@ def test_model_path_without_report_does_not_invent_origin():
     for attachment in ("automatic", "provisional"):
         lines = dict(kicad_section_lines({"model_match": {"attachment": attachment}}, _identity))
         assert lines["Provenienza modello KiCad"] == "Ricerca nella libreria KiCad"
+
+
+def test_a_marking_typed_in_the_photo_review_is_the_users(dialog, app):
+    """@brief A typed marking is the user's: source «user», the old reading's rating removed."""
+    dialog.component_list.setCurrentRow(0)
+    app.processEvents()
+    component = dialog._selected_item().component
+    component["marking_confidence"] = "low"
+    # Negative: another text field typed leaves the marking's rating alone.
+    dialog.text_fields["name"].setText("Altro nome")
+    dialog._text_edited("name")
+    assert component["marking_confidence"] == "low" and "_marking_source" not in component
+    dialog.text_fields["marking"].setText("MOD-42")
+    dialog._text_edited("marking")
+    assert component["marking"] == "MOD-42" and component["_marking_source"] == "user"
+    assert "marking_confidence" not in component
+
+
+def test_the_shield_is_declared_by_the_user_and_not_told_is_never_absent(dialog, app):
+    """@brief «Schermo metallico»: present/absent are stored, «Non dichiarato» removes the field."""
+    dialog.component_list.setCurrentRow(0)
+    app.processEvents()
+    component = dialog._selected_item().component
+    field = dialog.shield_field
+    assert field.currentData() == "" and "shield" not in component
+    for value in ("present", "absent"):
+        index = field.findData(value)
+        field.setCurrentIndex(index)
+        dialog._shield_chosen(index)
+        assert component["shield"] == value and component["_shield_source"] == "user"
+    assert "Schermo metallico: Assente · dichiarato dall’utente" in (
+        dialog.attributes_plain_text().splitlines())
+    field.setCurrentIndex(0)
+    dialog._shield_chosen(0)
+    assert "shield" not in component and "_shield_source" not in component
+    # A reading of the AI is shown without the user's mark.
+    component["shield"] = "present"
+    dialog._reload_fields()
+    assert "Schermo metallico: Presente" in dialog.attributes_plain_text().splitlines()
+    assert field.currentData() == "present"
+    del component["shield"]
+    # Another body shows its own declaration, and showing it stores nothing.
+    other = dialog.component_list.item(2)
+    dialog.component_list.setCurrentRow(2)
+    app.processEvents()
+    assert other is not None and field.currentData() == ""
+    assert "shield" not in dialog._selected_item().component

@@ -41434,6 +41434,7 @@ class MainWindow(QMainWindow):
         '_yolo_proposal_id', '_presence_reviewed_by_user',
         'lead_count', 'lead_count_complete',
         'landmark_feature', 'landmark_side', 'landmark_confidence', 'marking_confidence',
+        '_marking_source', '_kind_source', 'shield',
         '_accepted_image_descriptor',
         '_crop_class_status', '_category_source', '_category_status',
         '_ai_class_proposal', '_ai_class_confidence', '_terminal_status',
@@ -42763,17 +42764,47 @@ class MainWindow(QMainWindow):
             match = rows[key].get("model_match") if 0 <= key < len(rows) else None
             status = match.get("status") if isinstance(match, dict) else None
         if (status == self.MODEL_MATCH_UNRESOLVED
-                and provenance.get("source") != "kicad_library"):
+                and provenance.get("source") != "kicad_library"
+                # Declared by the scene itself: drawn in the photo's colour.
+                and not provenance.get("reconstructed")):
             return self.MAGENTA_NO_MODEL
         return None
 
+    def _is_reconstructed_shape(self, key) -> bool:
+        """@brief Whether a body is a shape reconstructed from the photograph.
+
+        @param key Part key of the viewer; only an int (a component row).
+        @return True only when the scene on screen declares it
+            (`part_provenance(key)["reconstructed"]`) and the body is not a
+            library model.
+        @note Never read from the rows: a preview file written before the
+            field existed drew that body magenta, and the magenta note is
+            then the true one.
+        """
+        provenance_of = self._viewer_tool("part_provenance")
+        if type(key) is not int or provenance_of is None:
+            return False
+        provenance = provenance_of(key) or {}
+        return bool(provenance.get("reconstructed")) and (
+            provenance.get("source") != "kicad_library")
+
     def _magenta_reason_text(self, key) -> str:
-        """@brief The sentence that says why one body is magenta.
+        """@brief The sentence that says why one body is magenta or reconstructed.
 
         @param key Part key of the viewer.
-        @return Translated sentence, empty for a body that is not magenta.
+        @return Translated sentence, empty for a body that is neither magenta
+            nor a shape reconstructed from the photograph.
         """
         cause = self._magenta_cause(key)
+        if cause is None and self._is_reconstructed_shape(key):
+            text = self.i18n.text(
+                "Forma ricostruita dalla foto: nessun modello della libreria KiCad trovato; "
+                "ingombro in pianta dalla foto, dettagli indicativi.")
+            # The project's own declaration about the height, when it calls
+            # it an estimate: the shape must not pass it off as a measure.
+            if (self._viewer_tool("part_provenance")(key) or {}).get("height_estimated"):
+                text = f"{text} {self.i18n.text('Altezza stimata.')}"
+            return text
         if cause == self.MAGENTA_NO_MODEL:
             return self.i18n.text(
                 "Corpo magenta: nessun modello della libreria KiCad trovato per questo componente.")
@@ -42809,20 +42840,38 @@ class MainWindow(QMainWindow):
         causes = [self._magenta_cause(key) for key in ((keys() if keys is not None else ()) or ())]
         no_model = causes.count(self.MAGENTA_NO_MODEL)
         failed = causes.count(self.MAGENTA_IMPORT_FAILED)
-        if not no_model and not failed:
+        reconstructed = sum(
+            1 for key in ((keys() if keys is not None else ()) or ())
+            if self._is_reconstructed_shape(key))
+        if not no_model and not failed and not reconstructed:
             notice.setText("")
             notice.hide()
             return
-        parts = [self.i18n.text("Corpi disegnati in magenta: {count}.").format(count=no_model + failed)]
+        parts = []
+        if no_model or failed:
+            parts.append(self.i18n.text(
+                "Corpi disegnati in magenta: {count}.").format(count=no_model + failed))
+        if reconstructed:
+            parts.append(self.i18n.text(
+                "Corpi con forma ricostruita dalla foto, senza modello della libreria KiCad: "
+                "{count} (ingombro in pianta dalla foto, dettagli indicativi; l’altezza può "
+                "essere una stima).").format(count=reconstructed))
         if no_model:
             parts.append(self.i18n.text(
                 "Nessun modello della libreria KiCad trovato: {count}.").format(count=no_model))
         if failed:
             parts.append(self.i18n.text(
                 "Modello KiCad scelto ma non importabile: {count}.").format(count=failed))
-        parts.append(self.i18n.text(
-            "Clic destro sul corpo e «Cambia modello KiCad...» per sceglierne un altro, poi "
-            "rigenera il modello STEP."))
+        if no_model or failed:
+            parts.append(self.i18n.text(
+                "Clic destro sul corpo e «Cambia modello KiCad...» per sceglierne un altro, poi "
+                "rigenera il modello STEP."))
+        else:
+            # A reconstructed shape has no other candidate to choose: its
+            # one remedy is the maker's own STEP file, taken by that dialog.
+            parts.append(self.i18n.text(
+                "Se hai il file STEP del costruttore: clic destro sul corpo, «Cambia modello "
+                "KiCad...» e «Scegli file STEP…», poi rigenera il modello STEP."))
         notice.setText(" ".join(parts))
         notice.show()
 

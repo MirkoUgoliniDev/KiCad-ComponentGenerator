@@ -1036,7 +1036,214 @@ def _tactile_switch(cx, cy, z0, length, width, height, color):
 
 
 def _transformer(cx, cy, z0, length, width, height, color):
-    return _rounded_box(cx, cy, z0, length, width, height, color, ratio=0.12, cap=0.6)
+    return _rounded_box(cx, cy, z0, length, width, height, color,
+                        ratio=SHIELD_BOX_RATIO, cap=SHIELD_BOX_CAP_MM)
+
+
+#: Proportions of the reconstructed shield shapes (`_shield_can`,
+#: `_shielded_module`), as fractions of the measured envelope with a cap in
+#: mm. DECLARED HEURISTIC: they are the look of a drawn sheet-metal can on a
+#: small PCB, not measurements of any part, and no board was used to fit
+#: them; the caps only keep a large module from growing an unrealistically
+#: thick rim or substrate. The envelope itself (length x width x height) is
+#: the one the payload gives (plan from the photo; the height can be an
+#: estimate, declared elsewhere) and is never exceeded. A library or vendor
+#: STEP model of the part makes all of them unnecessary.
+SHIELD_CORNER_RATIO, SHIELD_CORNER_CAP_MM = 0.06, 1.0    # plan radius of the can corners
+SHIELD_TOP_RATIO, SHIELD_TOP_CAP_MM = 0.3, 0.25          # radius of the drawn top edge
+SHIELD_RIM_RATIO, SHIELD_RIM_CAP_MM = 0.2, 0.3           # height of the rim soldered to the board
+SHIELD_LIP_RATIO, SHIELD_LIP_CAP_MM = 0.03, 0.4          # how far the rim stands out of the can
+MODULE_BASE_RATIO, MODULE_BASE_CAP_MM = 0.3, 1.0         # thickness of the module's own substrate
+MODULE_INSET_RATIO, MODULE_INSET_CAP_MM = 0.06, 2.0      # substrate left uncovered around the can
+#: Below these sizes a part of the shape is too thin to be a solid of its
+#: own (mm): the shape falls back to the next simpler one, as the other
+#: builders of this module do.
+SHIELD_MIN_PART_MM = 0.05
+SHIELD_MIN_CAN_MM = 0.3
+#: Shade of the body colour used for the module's substrate: the same tone,
+#: darkened (`_shade`), because the photograph gives one colour per body and
+#: the substrate must be told from the can without inventing a second one.
+MODULE_BASE_SHADE = 0.35
+SHIELD_RIM_SHADE = 0.85
+#: Fallback of a shield too flat or too small for a rim: one rounded box.
+SHIELD_BOX_RATIO, SHIELD_BOX_CAP_MM = 0.12, 0.6
+
+
+#: Kinds of older or hand-edited rows that are drawn as another kind of the
+#: taxonomy (`kicad_models.KIND_FAMILY_ALIASES` gives them the same family).
+#: Kept apart from BUILDERS, which is the taxonomy offered to the model and
+#: pinned to `datasheet_extractor.COMPONENT_KINDS`.
+SHAPE_KIND_ALIASES = {"rf_module": "module", "pcb_module": "module"}
+
+
+def _builder_for(kind):
+    """The builder of a kind, through SHAPE_KIND_ALIASES; `_generic` for an unknown one."""
+    return BUILDERS.get(SHAPE_KIND_ALIASES.get(kind, kind), _generic)
+
+
+#: Value of a component's `shield` that says a sheet-metal can was SEEN on
+#: it (`photo_global_inventory.SHIELD_VALUES`, repeated here because this
+#: file imports nothing of the project; pinned by
+#: tests/test_reconstructed_module_shape.py).
+SHIELD_PRESENT = "present"
+
+
+def _shape_builder(component):
+    """@brief The builder that draws the envelope of a component payload.
+
+    @param component Component payload (`kind`, optional `shield`).
+    @return The builder of the kind; for a module, `_shielded_module` only
+        when the payload declares the shield present, else the neutral
+        filleted envelope (`_transformer`).
+    @note A module is a sub-board: whether a can covers it is seen in the
+        photograph and declared (`shield`), never deduced from the kind. Not
+        told, or told absent, the body is the neutral envelope: nothing
+        nobody saw is drawn. The kind «shield_can» is itself the declaration
+        of a can and keeps `_shield_can`, whatever `shield` says: the kind
+        wins.
+    """
+    builder = _builder_for(str(component.get("kind") or "generic"))
+    if builder is _shielded_module and component.get("shield") != SHIELD_PRESENT:
+        return _transformer
+    return builder
+
+
+def _can_layout(length, width, height):
+    """Rim height, lip, corner radius and top radius of a shield can, or None.
+
+    None when the envelope is too flat or too small for a rim and a can of
+    their own (`_shield_can` then draws one rounded box). One place for the
+    arithmetic: the builder and `flat_top_size` both read it.
+    """
+    short = min(length, width)
+    rim_h = min(SHIELD_RIM_RATIO * height, SHIELD_RIM_CAP_MM)
+    lip = min(SHIELD_LIP_RATIO * short, SHIELD_LIP_CAP_MM)
+    if (rim_h < SHIELD_MIN_PART_MM or lip < SHIELD_MIN_PART_MM
+            or height - rim_h < SHIELD_MIN_CAN_MM or short - 2 * lip < SHIELD_MIN_CAN_MM):
+        return None
+    corner = min(SHIELD_CORNER_RATIO * short, SHIELD_CORNER_CAP_MM)
+    top = min(SHIELD_TOP_RATIO * (height - rim_h), SHIELD_TOP_CAP_MM)
+    return rim_h, lip, corner, top
+
+
+def _module_layout(length, width, height):
+    """Substrate thickness and uncovered margin of a shielded module, or None.
+
+    None when the envelope is too flat or too small for a substrate
+    (`_shielded_module` then draws the can alone).
+    """
+    short = min(length, width)
+    base_h = min(MODULE_BASE_RATIO * height, MODULE_BASE_CAP_MM)
+    inset = min(MODULE_INSET_RATIO * short, MODULE_INSET_CAP_MM)
+    if (base_h < SHIELD_MIN_PART_MM or inset < SHIELD_MIN_PART_MM
+            or height - base_h < SHIELD_MIN_CAN_MM or short - 2 * inset < SHIELD_MIN_CAN_MM):
+        return None
+    return base_h, inset
+
+
+def flat_top_size(component):
+    """@brief Size of the flat top face of a shield shape, where a marking fits.
+
+    @param component Component payload (`kind`, `length_mm`, `width_mm`,
+        `height_mm`).
+    @return (length, width) in mm of the rectangle that lies on the flat top
+        of the can -- or of the neutral filleted envelope of a module with no
+        declared shield -- clear of its top fillet and of its rounded
+        corners; None for another shape or for a face with no room.
+    @note Computed with the builders' own arithmetic (`_can_layout`,
+        `_module_layout`), so the text printed on the body follows the shape
+        whatever the constants become.
+    """
+    builder = _shape_builder(component)
+    if builder not in (_shielded_module, _shield_can, _transformer):
+        return None
+    length, width, height = (float(component[key])
+                             for key in ("length_mm", "width_mm", "height_mm"))
+    if builder is _transformer:
+        # The one rounded box of `_transformer`: its face less its radius.
+        radius = min(SHIELD_BOX_CAP_MM, SHIELD_BOX_RATIO * min(length, width, height))
+        flat = (length - 2 * radius, width - 2 * radius)
+        return flat if min(flat) > 0 else None
+    module = _module_layout(length, width, height) if builder is _shielded_module else None
+    if module is not None:
+        base_h, inset = module
+        length, width, height = length - 2 * inset, width - 2 * inset, height - base_h
+    can = _can_layout(length, width, height)
+    if can is None:
+        radius = min(SHIELD_BOX_CAP_MM, SHIELD_BOX_RATIO * min(length, width, height))
+        margin = radius
+    else:
+        _rim_h, lip, corner, top = can
+        length, width = length - 2 * lip, width - 2 * lip
+        # A rectangle set in by 0.3 r clears a corner of radius r
+        # (r * (1 - 1/sqrt(2)) = 0.293 r).
+        margin = max(top, 0.3 * corner)
+    flat = (length - 2 * margin, width - 2 * margin)
+    return flat if min(flat) > 0 else None
+
+
+def _shield_can(cx, cy, z0, length, width, height, color):
+    """@brief Sheet-metal shield: a drawn can with rounded corners on a thin rim.
+
+    @param cx Centre X of the given envelope, mm.
+    @param cy Centre Y of the given envelope, mm.
+    @param z0 Seating plane, mm.
+    @param length Envelope along X, mm.
+    @param width Envelope along Y, mm.
+    @param height Envelope height, mm (often an estimate: the payload's
+        `height_provenance` says so, not this shape).
+    @param color Body colour sampled from the photograph.
+    @return [(rim, colour), (can, colour)]; the single rounded box of
+        `_rounded_box` when the envelope is too flat or too small for a rim.
+    @note The rim takes the whole plan envelope and the can the whole height,
+        so the given length, width and height are those of the shape. The
+        proportions are the declared heuristics SHIELD_*: a recognisable
+        shield, not the part's own drawing. No terminals are drawn: a
+        photograph from above does not show how the can is soldered.
+    """
+    layout = _can_layout(length, width, height)
+    if layout is None:
+        return _rounded_box(cx, cy, z0, length, width, height, color,
+                            ratio=SHIELD_BOX_RATIO, cap=SHIELD_BOX_CAP_MM)
+    rim_h, lip, corner, top = layout
+    rim = _box(cx, cy, z0, length, width, rim_h)
+    rim = _fillet(rim, corner, _vertical_edges(rim))
+    can = _box(cx, cy, z0 + rim_h, length - 2 * lip, width - 2 * lip, height - rim_h)
+    can = _fillet(can, corner, _vertical_edges(can))
+    can = _fillet(can, top, _top_edges(can))
+    return [(rim, _shade(color, SHIELD_RIM_SHADE)), (can, color)]
+
+
+def _shielded_module(cx, cy, z0, length, width, height, color):
+    """@brief Sub-module on its own substrate: a flat PCB with a shield can on it.
+
+    @param cx Centre X of the given envelope, mm.
+    @param cy Centre Y of the given envelope, mm.
+    @param z0 Seating plane, mm.
+    @param length Envelope along X, mm.
+    @param width Envelope along Y, mm.
+    @param height Envelope height, mm (often an estimate, see `_shield_can`).
+    @param color Body colour sampled from the photograph (the can's colour).
+    @return [(substrate, darker colour), *`_shield_can` parts]; `_shield_can`
+        alone when the envelope is too flat or too small for a substrate.
+    @note Drawn only for a module whose payload declares `shield` present
+        (`_shape_builder`): the kind «module» says «sub-module on its own
+        PCB», not «shielded» (generality audit 2026-12-07, H1).
+    @note The substrate takes the whole plan envelope and the can reaches the
+        given height, so the envelope of the payload is kept.
+        The substrate thickness and the uncovered margin are the declared
+        heuristics MODULE_*. The edge lands of the module are NOT drawn: they
+        would be invented, since their count and pitch are not observed here
+        (an observed `terminal_geometry` goes through `_observed_terminals`
+        before this builder is reached).
+    """
+    layout = _module_layout(length, width, height)
+    if layout is None:
+        return _shield_can(cx, cy, z0, length, width, height, color)
+    base_h, inset = layout
+    base = _box(cx, cy, z0, length, width, base_h)
+    return [(base, _shade(color, MODULE_BASE_SHADE))] + _shield_can(
+        cx, cy, z0 + base_h, length - 2 * inset, width - 2 * inset, height - base_h, color)
 
 
 def _crystal(cx, cy, z0, length, width, height, color):
@@ -1069,7 +1276,7 @@ BUILDERS = {
     "ic_soic": _ic_soic,
     "ic_qfn": _ic_qfn,
     "transformer": _transformer,
-    "module": _transformer,
+    "module": _shielded_module,
     "led": _led,
     "capacitor_tantalum": _tantalum,
     "capacitor": _chip,
@@ -1087,14 +1294,14 @@ BUILDERS = {
     # leads, which on 3-6 leads at a 0.65-0.95 pitch would be invented; a
     # package with a tab, a relay, a display, a battery, a buzzer, a trimmer
     # and a pin-header connector stay the measured envelope (_connector without
-    # an observed mating falls back to the block anyway); the shield is a
-    # filleted box like the module. Declared approximations, to be
-    # replaced with dedicated shapes.
+    # an observed mating falls back to the block anyway). Declared
+    # approximations, to be replaced with dedicated shapes. The shield has
+    # its own since 2026-12-07 (`_shield_can`, as the module's can).
     "ic_sot": _generic,
     "ic_qfp": _ic_qfn,
     "ic_bga": _ic_qfn,
     "power_tab": _generic,
-    "shield_can": _transformer,
+    "shield_can": _shield_can,
     "capacitor_electrolytic": _electrolytic,
     "inductor_power": _transformer,
     "pin_header": _generic,
@@ -2644,7 +2851,7 @@ def build_component(component, z0):
     component.pop("_model_import_failed", None)
     component.pop("_model_import_error", None)
     kind = str(component.get("kind") or "generic")
-    builder = BUILDERS.get(kind, _generic)
+    builder = _shape_builder(component)
     color = component.get("color_hex") or "#303030"
     # One dedicated template per reason: the reason is part of the translated
     # sentence, never an English value inside it (see `_CheckFailed`).
