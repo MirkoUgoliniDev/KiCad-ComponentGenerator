@@ -232,7 +232,9 @@ contradicts the measure; point 150, `FIX` only: profile field «Modello lettura 
 checkbox, one review window in two stages with the detector's reading kept beside the AI's,
 three-section «Parametri» modal, phantom sides excluded by the photo, pulsing running mark,
 unread row spacing ignored, pad width at the pitch downgraded, lands measured on the photo)
-is 19862 passed,
+is 19886 passed,
+15 skipped and 19 subtests (2026-12-07 night, branch `SIDES-ORIENTATION` commit `8516dcf`, pushed, NOT merged into `main`, halves 11952/11/19 and 7934/4, no red, run on frozen code: a warning when the calibrated photo shows the declared castellated contact rows a quarter turn away (`edge_lands.quarter_turn_witness`, in the inventory re-run and in the main analysis; a declared heuristic, warning only); see HANDOFF.md «07/12 pomeriggio»);
+before that, 19862 passed,
 15 skipped and 19 subtests (2026-12-07 evening, branch `MODULE-3D` commit `f18251f` merged into `main` as `468cb5a` and deleted, halves 11952/11/19 and 7910/4 with four red tests
 -- one contract changed by this round (the candidates report now declares `library_searched`), updated and re-run alone, not a second full
 run; the first half was run twice because its first summary was lost behind a `| tail`: a module with no KiCad library model drawn as a

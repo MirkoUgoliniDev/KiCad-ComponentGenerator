@@ -1,6 +1,6 @@
 # STATO ATTUALE (aggiornare a ogni commit)
 
-## 07/12 pomeriggio — IN CORSO su branch `SIDES-ORIENTATION` (da `main` `d34c779`), NESSUN codice toccato: lati dei contatti ruotati di 90 gradi rispetto alla foto
+## 07/12 pomeriggio — FATTO su branch `SIDES-ORIENTATION` (da `main` `d34c779`), COMMITTATO come `8516dcf` e pushato, NON mergiato in `main` (da chiedere); suite 19886 passati, 15 saltati, 19 sottotest (meta' 11952/11/19 e 7934/4, nessun rosso): lati dei contatti ruotati di 90 gradi rispetto alla foto
 
 **Richiesta dell'utente:** «ok fai quello che ritieni corretto ok ?» + «ma non rompere nulla ok ?» (in risposta
 al mio elenco del lavoro aperto, dove consigliavo di partire da questo difetto: e' l'unico che produce un
@@ -100,9 +100,8 @@ nuovi = letture a pagamento).
 **Controllo segreti del DB:** `[]`.
 **OK DELL'UTENTE (07/12 sera): «ok committa e pusha ok ?»** = commit e push del branch
 `SIDES-ORIENTATION`. INTERPRETAZIONE MIA: il merge in `main` NON e' stato chiesto in questo giro, quindi
-non lo faccio. Suite completa IN CORSO sul codice fermo (registro `full_suite.log` nello scratchpad,
-mai dietro `| tail`); poi commit, push, baseline in `.claude/CLAUDE.md`.
-**Manca:** esito della suite, commit e push; merge in `main` (da chiedere);
+non lo faccio. Suite completa verde sul codice fermo, commit `8516dcf`, push fatto, baseline in `.claude/CLAUDE.md`.
+**Manca:** merge in `main` (da chiedere all'utente);
 `docs/photo-mechanical-workflow.md` NON aggiornato. Domanda in coda (una alla volta): nel caso girato il
 percorso principale puo' ancora fare il riconteggio a pagamento dei lati: saltarlo?
 
