@@ -3,9 +3,12 @@
 ## 07/12 — RESTA SOLO `main` (utente: «mergia il branch corrente in main poi fai commit e push ed elimina tutto! Lascia solo main»)
 `FOOTPRINT-ADVANCE` (`e59c57a`, soli documenti: `HANDOFF.md` e una riga di `.claude/CLAUDE.md`) mergiato in
 `main` come `ec0a740` e pushato. Nessun codice cambiato rispetto a v1.0.11 (`a75ff0d`): suite NON rilanciata,
-vale l'ultima (19713 passati, 14 saltati, 19 sottotest). Branch cancellati, in locale e su GitHub:
-`FOOTPRINT-ADVANCE` e `dependabot/pip/requirements/pypdf-6.21.4` (superato: `main` ha gia' `pypdf==6.21.4` in
-`requirements/release-constraints.txt`). **Da ora il lavoro parte da `main`**: dove le sezioni qui sotto dicono
+vale l'ultima (19713 passati, 14 saltati, 19 sottotest). Cancellato in locale e su GitHub:
+`FOOTPRINT-ADVANCE`. `dependabot/pip/requirements/pypdf-6.21.4` su GitHub non esisteva gia' piu' (era solo un
+riferimento locale vecchio, tolto con `fetch --prune`; `main` ha gia' `pypdf==6.21.4`).
+**RESTA su GitHub `ADVANCED`** (`6dec4f7`, 05/11, tutto gia' contenuto in `main`): la cancellazione e' stata
+RIFIUTATA da una regola del repository («push declined due to repository rule violations»); non aggirata.
+Per toglierlo l'utente deve escluderlo dal ruleset su GitHub (Settings > Rules) e poi cancellarlo. **Da ora il lavoro parte da `main`**: dove le sezioni qui sotto dicono
 «branch `FOOTPRINT-ADVANCE`» si legga `main`; per un lavoro nuovo creare un branch nuovo da `main`.
 NON toccati (INTERPRETAZIONE MIA: «elimina tutto» = i branch, non i file): `kicad_exports.json` e nove
 cartelle `tmp*/` non tracciate nella radice del repository, da non committare.
