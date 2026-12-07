@@ -1,5 +1,15 @@
 # STATO ATTUALE (aggiornare a ogni commit)
 
+## 07/12 — RESTA SOLO `main` (utente: «mergia il branch corrente in main poi fai commit e push ed elimina tutto! Lascia solo main»)
+`FOOTPRINT-ADVANCE` (`e59c57a`, soli documenti: `HANDOFF.md` e una riga di `.claude/CLAUDE.md`) mergiato in
+`main` come `ec0a740` e pushato. Nessun codice cambiato rispetto a v1.0.11 (`a75ff0d`): suite NON rilanciata,
+vale l'ultima (19713 passati, 14 saltati, 19 sottotest). Branch cancellati, in locale e su GitHub:
+`FOOTPRINT-ADVANCE` e `dependabot/pip/requirements/pypdf-6.21.4` (superato: `main` ha gia' `pypdf==6.21.4` in
+`requirements/release-constraints.txt`). **Da ora il lavoro parte da `main`**: dove le sezioni qui sotto dicono
+«branch `FOOTPRINT-ADVANCE`» si legga `main`; per un lavoro nuovo creare un branch nuovo da `main`.
+NON toccati (INTERPRETAZIONE MIA: «elimina tutto» = i branch, non i file): `kicad_exports.json` e nove
+cartelle `tmp*/` non tracciate nella radice del repository, da non committare.
+
 ## PROSSIMO LAVORO — punto (c): UN SOLO pulsante del rapporto nella scheda KiCad (NON INIZIATO, nessun codice toccato)
 Scritto il 28/11 pomeriggio su richiesta dell'utente («ok scrivi un handoff per questa ultima attivita' del
 pulsante unico»). Punto di partenza: branch `FOOTPRINT-ADVANCE` allineato a `main` `a75ff0d` (release v1.0.11)
