@@ -1,5 +1,69 @@
 # STATO ATTUALE (aggiornare a ogni commit)
 
+## 07/12 mattina — IN CORSO, NON committato, su `main`: quota «interasse fori» nell'anteprima del footprint castellated
+**Richiesta dell'utente** (schermata dell'anteprima 2D di `generated/SIM7600-Module`, frecce sui fori dei pin 1 e
+26): «manca una cosa… l'interasse tra i fori delle due file di pin». Intento ridetto e confermato («ok confermo
+procedi»): una terza quota fra i CENTRI DEI FORI PASSANTI delle due file opposte, oltre a «corpo» e «totale»;
+quando la posizione dei fori e' stimata (non letta ne' dichiarata) la quota lo dice.
+**Cosa faccio:**
+- `kicadgen/generators/castellated_module.py`: funzione pura `through_hole_row_spacings(params)` -> per ogni
+  coppia di lati opposti (`OPPOSITE_EDGE_PAIRS`) in cui ENTRAMBI i lati hanno un foro passante, le coordinate
+  delle due file di centri (da `thru_hole_centre`, la stessa geometria di footprint e STEP) e se e' una stima
+  (`thru_inset_source` in `INSET_FALLBACK`/`INSET_HALF_HOLE_ROWS`). Nessuna quota quando un lato non ha fori
+  passanti (solo mezzo foro) o quando i lati di uno stesso bordo hanno fori a distanze diverse (non c'e' UN
+  interasse).
+- `kicadgen/gui/main_window.py` `_draw_preview_castellated`: disegna la quota nel layer «dimensions»
+  (orizzontale sotto «totale» per sinistra/destra, verticale a destra per sopra/sotto).
+- `kicadgen/services/i18n.py`: chiavi `dim.hole_rows` e `dim.hole_rows_estimated`, 4 lingue; al commit il
+  catalogo va nel DB dei profili.
+- Test nuovi `tests/test_castellated_hole_row_dimension.py` (positivo/negativo, vedi sopra).
+**STATO ore 08:45: SCRITTO, test mirati verdi, prova vera fatta; revisione read-only IN CORSO; NON committato.**
+Fatti tutti e quattro i punti sopra. Test: `tests/test_castellated_hole_row_dimension.py` 16 passati; con i
+vicini (i18n, testi non tradotti, traduzioni Qt, documentazione, icone 3D, parita' camera/griglia, anteprime
+castellated) 278 passati, posto `focused`. Suite completa NON lanciata (si lancia al commit). Prova vera: copia
+di `generated/SIM7600-Module` aperta in una finestra isolata -> quote disegnate «corpo 38.78», «corpo 42.00»,
+«totale 41.58», «interasse fori 35.56 mm» (non stimato: il progetto ha la distanza fra le file 35.56 scelta
+dall'utente fra le quote stampate), sotto «totale», con le tacche sui centri dei fori. Da fare: leggere il
+rapporto del revisore e correggere; al commit, aprire il programma una volta perche' le due voci arrivino in
+`data/analysis_profiles.sqlite3`. NOTA: `tools/make_readme_screenshots.py generated/SIM7600-Module --lang it`
+ha catturato sei volte la pagina iniziale (progetto non aperto); la stessa sequenza in uno script a parte lo
+apre: non indagato.
+**SUITE COMPLETA 07/12 (finita alle 10:35, codice fermo, log `.venv/claude-suite-1207.log`): meta' A 11950 passati / 11 saltati / 19 sottotest con 2 ROSSI, meta' B 7780 / 4 = 19730 passati, 15 saltati, 19 sottotest.** I due rossi:
+(1) `tests/test_contact_style_gui.py::test_choosing_through_hole_reaches_the_side_given_to_generation[generator_lacks_field]`
+CAUSATO da questo giro: il test sostituisce `gui._castellated_module` con un oggetto vuoto e la quota chiamava
+`_castellated_module.through_hole_row_spacings` -> ora la funzione e' importata per nome come `pad_positions`;
+(2) `tests/test_component_identity.py::test_the_uid_says_nothing_about_the_row` NON di questo giro e NON toccato:
+il test vieta che un uid casuale di 32 cifre esadecimali contenga «0603», cosa che per caso succede (circa 1 su
+1000): test instabile per costruzione, DA SISTEMARE (segnalato, non autorizzato). Rilanciati da soli dopo la
+correzione, con il file nuovo e il test della documentazione: 141 passati. NON e' una seconda corsa completa.
+**STATO ore 09:00 circa: revisione letta e corretta; l'utente ha dato l'OK («committa tutto quello che abbiamo ora e
+pusha poi crea un branch da main»): suite completa in corso, poi commit su `main`, push, branch nuovo da `main`.**
+Revisore read-only (un agente, lente generale): nessun rilievo alto. Corretti: M1 due test positivi
+descrivevano moduli che il generatore rifiuta (`thru_hole_offset=2.0`) -> ora ogni caso passa da
+`build_castellated_module`; M2 un bordo che mescola contatti a solo mezzo foro e contatti forati non dava
+quota -> ora i contatti senza foro chiuso non contano ne' impediscono (serve almeno un foro chiuso per bordo,
+tutti su una linea); L1 test aggiunti (`INSET_HALF_HOLE_ROWS`, ramo verticale, due lati alla stessa distanza,
+estremi e posizione della linea, cambio lingua vero); L2 la quota verticale ora sta oltre i testi del
+footprint (`_draw_hole_row_dimensions`, disegnata DOPO i testi); L3 la stima e' un limite superiore (il
+programma mette la fila non dichiarata al rientro minimo) -> etichetta «interasse fori ≤ X mm (stimato)» al
+posto di «~». Test del file: 20 passati. DB dei profili rigenerato dalla copia committata con i testi finali
+(controllo segreti: `[]`). File non tracciati da NON committare: `kicad_exports.json`, nove `tmp*/`.
+5. Proposta dell'utente (07/12, in coda): modello STEP dell'IC/modulo piu' aderente alla foto,
+   con la sigla sopra e piu' realistico, al posto della scatola magenta.
+**Interpretazioni mie:** solo anteprima (non scritta nel `.kicad_mod`); solo modulo castellated «saldatura
+diretta» (l'anteprima a pettine ha gia' «righe»); niente quota per lati a solo mezzo foro.
+**Emerso nella stessa sessione, SEGNALATO E NON AUTORIZZATO (una domanda alla volta, in coda):**
+1. STEP rinviato quando l'analisi nuova non rilegge le quote del corpo, mentre il footprint usa quelle
+   rimaste dall'analisi precedente (`main_window.py` ~27347: il controllo guarda solo `_last_extracted`);
+   il messaggio elenca anche «altezza» per un castellated che non la richiede.
+2. Lati dei contatti letti nel verso di un documento (`PinoutTop.png`: connettori in alto, contatti a
+   sinistra/destra) e componenti posizionati nel verso della foto (`Image1.png`, ruotata di 90 gradi): modello
+   incoerente senza avviso; il controllo sulla foto non parte senza quote del corpo.
+3. Generazione delle 08:18: tre scelte di modello KiCad «confirmed» in `kicad-model-choices.json` ma
+   «Modelli KiCad agganciati: 0»; alle 08:19, dopo «Revisione fotografica applicata», 3. NON indagato.
+4. Proposta (non confermata): nella scelta del modello di un corpo, «Cerca il modello del costruttore…» +
+   «Usa un file STEP…» con verifica dell'ingombro; l'utente non ha ancora risposto.
+
 ## 07/12 — RESTA SOLO `main` (utente: «mergia il branch corrente in main poi fai commit e push ed elimina tutto! Lascia solo main»)
 `FOOTPRINT-ADVANCE` (`e59c57a`, soli documenti: `HANDOFF.md` e una riga di `.claude/CLAUDE.md`) mergiato in
 `main` come `ec0a740` e pushato. Nessun codice cambiato rispetto a v1.0.11 (`a75ff0d`): suite NON rilanciata,

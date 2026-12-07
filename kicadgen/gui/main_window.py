@@ -50,6 +50,7 @@ from ..cad3d.step_generator import (
 from ..generators.castellated_module import (
     EDGES as CASTELLATED_EDGES, CastellatedModuleParams, edge_label,
     CastellatedSide, ComponentBox, build_castellated_module, pad_positions,
+    through_hole_row_spacings,
 )
 from ..generators import castellated_module as _castellated_module
 from ..generators.pin_header import (PinHeaderParams, build_pin_header, default_pad_shape, pin_key,
@@ -43441,6 +43442,42 @@ class MainWindow(QMainWindow):
         label.setZValue(5)
         return label
 
+    def _draw_hole_row_dimensions(self, p: CastellatedModuleParams, mm_to_px: float,
+                                  right: float, bottom: float) -> None:
+        """@brief Draw the distance between the facing rows of through-holes of a castellated module.
+
+        @param p Module being previewed.
+        @param mm_to_px Scale of the preview, px per mm.
+        @param right Right end of body and pads, scene px.
+        @param bottom Bottom end of body and pads, scene px.
+        @note User request of 2026-12-07: the figure a host board needs for
+            two pin strips, which neither the body nor the overall copper
+            size («totale») gives. The rows and their provenance come from
+            `through_hole_row_spacings`; an estimated hole position is drawn
+            with the «≤ … (stimato)» (at most, estimated) label, because the
+            program places an undeclared row at the smallest inset that fits.
+        @note Drawn after the footprint texts: left/right rows one step below
+            «totale», top/bottom rows on the right, past any footprint text
+            that faces that side (review 2026-12-07, L2: on a small module
+            the rotated label crossed the Value text).
+        """
+        from .footprint_view import TEXT_KEY_ROLE
+        beside = right
+        for item in self.preview_scene.items():
+            if item.data(TEXT_KEY_ROLE) is None or item.parentItem() is not None:
+                continue
+            beside = max(beside, item.sceneBoundingRect().right())
+        self._begin_preview_layer("dimensions")
+        for rows in through_hole_row_spacings(p):
+            label = self._dim_label(
+                "dim.hole_rows_estimated" if rows.estimated else "dim.hole_rows", rows.spacing)
+            first, second = sorted((rows.first * mm_to_px, rows.second * mm_to_px))
+            if rows.edges == ("left", "right"):
+                self._add_dim_h(first, second, bottom + 100, label)
+            else:
+                self._add_dim_v(first, second, beside + 60, label)
+        self._end_preview_layer()
+
     def _draw_preview_castellated(self, p: CastellatedModuleParams) -> None:
         """Preview of the castellated module: body, pads and outline dimensions.
 
@@ -43525,6 +43562,8 @@ class MainWindow(QMainWindow):
         self._begin_preview_layer("texts")
         self._draw_footprint_texts(mm_to_px, built)
         self._end_preview_layer()
+        if xs_px and ys_px:
+            self._draw_hole_row_dimensions(p, mm_to_px, right, bottom)
         self._draw_footprint_drawings(mm_to_px)
         self._set_footprint_origin_points(
             [(-p.body_length / 2, -p.body_width / 2), (p.body_length / 2, -p.body_width / 2),
@@ -47989,12 +48028,15 @@ class MainWindow(QMainWindow):
         "dim.total": "totale {value:.2f} mm",
         "dim.pitch": "passo {value:.2f} mm",
         "dim.row_spacing": "righe {value:.2f} mm",
+        "dim.hole_rows": "interasse fori {value:.2f} mm",
+        "dim.hole_rows_estimated": "interasse fori ≤ {value:.2f} mm (stimato)",
     }
 
     def _dim_label(self, key: str, value_mm: float) -> str:
         """@brief Translated label of a dimension line in the 2D preview.
 
-        @param key Catalogue key (`dim.body`, `dim.total`, `dim.pitch`, `dim.row_spacing`).
+        @param key Catalogue key (`dim.body`, `dim.total`, `dim.pitch`, `dim.row_spacing`,
+            `dim.hole_rows`, `dim.hole_rows_estimated`).
         @param value_mm Measured value in millimetres.
         @return The label in the interface language, e.g. «body 12.00 mm».
         @note Note 8 of the user (2026-09-23): these words were Italian

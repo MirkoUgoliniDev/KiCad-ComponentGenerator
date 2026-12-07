@@ -3164,6 +3164,81 @@ def pad_positions(params: CastellatedModuleParams) -> Iterator[PadPlacement]:
                 yield PadPlacement(number, along, center_offset, pad_width, pad_length, side.edge, style)
 
 
+class HoleRowSpacing(NamedTuple):
+    """@brief Distance between the through-hole rows of two opposite edges, in mm."""
+
+    #: The opposite pair the two rows sit on: ("left", "right") or ("top", "bottom").
+    edges: tuple
+    #: Coordinate of the first row's hole centres across the rows (X for
+    #: left/right, Y for top/bottom), footprint coordinates.
+    first: float
+    #: Same coordinate of the second row's hole centres.
+    second: float
+    #: True when the hole position of either row is an estimate of the
+    #: program (INSET_FALLBACK, INSET_HALF_HOLE_ROWS), not a declared
+    #: quantity: the spacing is then the largest the geometry allows.
+    estimated: bool
+
+    @property
+    def spacing(self) -> float:
+        """@brief Centre-to-centre distance between the two rows, in mm.
+
+        @return abs(second - first).
+        """
+        return abs(self.second - self.first)
+
+
+#: Two hole centres closer than this across the rows are the same row, mm:
+#: far below any fabrication tolerance, it only absorbs float rounding.
+_SAME_ROW_TOLERANCE_MM = 1e-6
+
+
+def through_hole_row_spacings(params: CastellatedModuleParams) -> tuple:
+    """@brief The centre-to-centre distances between facing rows of closed through-holes.
+
+    @param params Module description.
+    @return One HoleRowSpacing per opposite pair of edges (OPPOSITE_EDGE_PAIRS)
+        whose two edges BOTH carry at least one closed through-hole, the
+        closed holes of each edge lying on a single line; empty when no pair
+        qualifies.
+    @note The centres are those of thru_hole_centre(), the geometry the
+        footprint and the STEP model use, so the figure cannot diverge from
+        the drilled holes. It is the quantity a host board needs to place two
+        pin strips; the overall copper size does not give it.
+    @note Contacts without a closed hole (half-hole only) are not part of a
+        hole row: they neither give nor prevent a spacing, so an edge mixing
+        them with holed contacts is measured from its holes (review
+        2026-12-07, M2). No spacing is reported, rather than a misleading
+        one, when an edge has no closed hole at all or when its closed holes
+        sit at different distances from it (there is no single row there).
+    @note An estimated row is placed at the SMALLEST inset that fits
+        (fallback_through_hole_inset, side_geometry), so an estimated spacing
+        is an upper bound of the real one, not a value near it.
+    """
+    rows: dict = {}
+    estimated: dict = {}
+    for placement in pad_positions(params):
+        geometry = params.contact_geometry(placement)
+        if not geometry.has_thru_holes:
+            continue
+        x, y = params.thru_hole_centre(placement)
+        rows.setdefault(placement.edge, []).append(x if placement.edge in ("left", "right") else y)
+        if geometry.thru_inset_source in (INSET_FALLBACK, INSET_HALF_HOLE_ROWS):
+            estimated[placement.edge] = True
+    spacings = []
+    for pair in OPPOSITE_EDGE_PAIRS:
+        coordinates = []
+        for edge in pair:
+            values = rows.get(edge)
+            if not values or max(values) - min(values) > _SAME_ROW_TOLERANCE_MM:
+                break
+            coordinates.append(values[0])
+        else:
+            spacings.append(HoleRowSpacing(pair, coordinates[0], coordinates[1],
+                                           any(estimated.get(edge, False) for edge in pair)))
+    return tuple(spacings)
+
+
 def has_continuous_pad(params: CastellatedModuleParams, style: str,
                        side: Optional[CastellatedSide] = None) -> bool:
     """@brief Tell whether contacts of `style` are drawn as one continuous stadium pad.
