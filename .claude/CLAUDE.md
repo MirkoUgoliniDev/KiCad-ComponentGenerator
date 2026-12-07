@@ -232,7 +232,12 @@ contradicts the measure; point 150, `FIX` only: profile field «Modello lettura 
 checkbox, one review window in two stages with the detector's reading kept beside the AI's,
 three-section «Parametri» modal, phantom sides excluded by the photo, pulsing running mark,
 unread row spacing ignored, pad width at the pitch downgraded, lands measured on the photo)
-is 19713 passed,
+is 19730 passed,
+15 skipped and 19 subtests (2026-12-07, commit `ebbf172` on `main`, the only branch left, halves 11950/11/19 and 7780/4 with two red tests
+-- one caused by this round (the window reached the new function through the generator alias a test replaces; now imported by name) fixed and
+re-run alone, one a chance match of «0603» inside a random hex uid in tests/test_component_identity.py, not touched -- not a second full run:
+«interasse fori» dimension between the facing rows of through-holes in the castellated footprint preview, «≤ … (stimato)» when the hole
+position is the program's estimate; see HANDOFF.md «07/12 mattina»); before that, 19713 passed,
 14 skipped and 19 subtests (2026-11-28, branch `FOOTPRINT-ADVANCE` commit `d0f6bda` merged into `main` as `782efbd` and released as v1.0.11, halves 11933/10/19 and 7780/4, no red, run on frozen code:
 «Metadati del componente» under step 1 of the KiCad tab, automatic scroll to step 3 after «Applica ai file», metadata group no longer opened
 by itself at every project opening, one tooltip over the whole check row; see HANDOFF.md «28/11»); before that, 19693 passed,

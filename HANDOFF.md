@@ -1,6 +1,16 @@
 # STATO ATTUALE (aggiornare a ogni commit)
 
-## 07/12 mattina — IN CORSO, NON committato, su `main`: quota «interasse fori» nell'anteprima del footprint castellated
+## 07/12 mattina — FATTO: quota «interasse fori» nell'anteprima del footprint castellated, COMMITTATO su `main` come `ebbf172` e pushato
+Branch di lavoro da ora: **`MODULE-3D`**, creato da `main` dopo questo commit (utente: «crea la modifica poi in
+un branch di main»; nome scelto da me, l'utente non ne ha dato uno). Prossimo lavoro, da fare LI': punto 5 qui
+sotto (modello STEP realistico del modulo con la sigla), a cui l'utente ha detto «ok procedi a spada tratta»
+dopo la mia proposta: basetta + schermo metallico con spigoli arrotondati nei colori della foto, sigla sulla
+faccia superiore solo se letta in modo affidabile, piazzole laterali solo se osservate; il magenta resta per i
+corpi di tipo sconosciuto e per l'importazione fallita, mentre `module`/`shield_can` senza modello di libreria
+tengono il colore della foto con l'avviso «forma ricostruita dalla foto» dove oggi c'e' la nota del magenta
+(riga sotto la vista 3D, tooltip, menu del componente; `main_window.py` `_magenta_cause`,
+`kicad_models.py` ~5072, `freecad_parts.py` `BUILDERS`). NON INIZIATO: nessun codice toccato.
+Il testo qui sotto e' la cronaca del giro della quota.
 **Richiesta dell'utente** (schermata dell'anteprima 2D di `generated/SIM7600-Module`, frecce sui fori dei pin 1 e
 26): «manca una cosa… l'interasse tra i fori delle due file di pin». Intento ridetto e confermato («ok confermo
 procedi»): una terza quota fra i CENTRI DEI FORI PASSANTI delle due file opposte, oltre a «corpo» e «totale»;
