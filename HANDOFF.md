@@ -1,5 +1,9 @@
 # STATO ATTUALE (aggiornare a ogni commit)
 
+Branch `SIDES-ORIENTATION`, ultimo commit di codice `4834cb2` (08/12/2026, pushato, NON mergiato in `main`:
+merge da chiedere). Suite completa sul codice fermo: 19945 superati, 15 saltati, 19 sottotest (meta'
+12011/11/19 e 7934/4), nessun rosso. Le tre sezioni «08/12» qui sotto sono in quel commit.
+
 ## 08/12 (terzo giro, RIFATTO) — FATTO, in commit su `SIDES-ORIENTATION` (non mergiato): il montaggio su strip header CHIEDE i fori passanti invece di fermare la generazione
 
 CORREZIONE della sezione sotto («domanda sul lato solo semi-fori»): quella domanda nell'estrattore
