@@ -127,8 +127,10 @@ def test_b8_a_malformed_history_row_never_breaks_the_table(window, monkeypatch):
     monkeypatch.setattr(gui, "load_kicad_export_history", lambda: records)
     window._refresh_kicad_export_history()
     cells = _history_cells(window)
-    assert cells[0] == ["['x']", "3", "", "1730000000"]
-    assert cells[1] == ["OK", "Libreria di progetto", "b", "2026-10-27 09:08:07"]
+    # CONTRACT CHANGED 2026-12-08: a fifth column holds «Aggiorna» (update);
+    # its cell always has an empty item, the button sits over it.
+    assert cells[0] == ["['x']", "3", "", "1730000000", ""]
+    assert cells[1] == ["OK", "Libreria di progetto", "b", "2026-10-27 09:08:07", ""]
 
 
 # ── B3 and K: the install sink re-checks the gate and words the plan ────

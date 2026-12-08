@@ -579,7 +579,8 @@ Annotationen oder Modelldateien, wird der vollständige Ablauf erneut ausgeführ
 
 <h2 id="kicad">13. Die Registerkarte „KiCad“: Test und Installation</h2>
 <p>Schritt 3 listet unter <span class="ui">Was installiert wird:</span> Footprint,
-Schaltplansymbol und STEP-Modell mit ihrem Status auf. Der isolierte Test und die beiden
+Schaltplansymbol und STEP-Modell mit ihrem Status auf und zeigt neben dem Namen jeder
+vorhandenen Datei Datum und Uhrzeit des letzten Schreibens. Der isolierte Test und die beiden
 Installationen sind <strong>gesperrt, solange die Dateien auf der Festplatte nicht den
 Parametern</strong> des Projekts entsprechen, und jede Sperre nennt ihre Abhilfe, die direkt
 daneben aktiviert ist: <span class="ui">Auf Dateien anwenden</span> (Metadaten oder Footprint noch nicht
@@ -664,7 +665,12 @@ Schritt fehlschlägt, stellt es alles wieder her, was es verändert hatte.
 <span class="ui">Komponentenordner öffnen</span> öffnet den Ordner mit Footprint,
 STEP-Modell und Dokumenten. Die Registerkarte <span class="ui">Exporte</span>
 (<kbd>Strg</kbd>+<kbd>6</kbd>) bewahrt den Verlauf der Installationen und der
-Symbolexporte auf, die von diesem Computer aus vorgenommen wurden.</p>
+Symbolexporte auf, die von diesem Computer aus vorgenommen wurden. Bei jeder Installation
+des geöffneten Bauteils wiederholt die Schaltfläche <span class="ui">Aktualisieren</span>
+sie in dasselbe Ziel, ohne nach dem Ordner zu fragen: Prüfungen, Überschreibbestätigung und
+Wiederherstellung im Fehlerfall sind die der Schaltflächen von Schritt 3. In den Zeilen
+anderer Bauteile ist sie deaktiviert (öffnen Sie zuerst jenes Projekt); existiert der
+Zielordner nicht mehr, wird das gemeldet und nichts geschrieben.</p>
 <p>Vor der Installation kann das Programm weitere Fragen stellen, nur wenn sie
 zutreffen; bis zu Ihrer Antwort wird nichts geschrieben:</p>
 <ul>

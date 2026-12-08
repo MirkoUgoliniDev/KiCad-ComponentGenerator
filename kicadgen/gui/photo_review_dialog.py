@@ -107,7 +107,8 @@ from . import quit_wait
 from .canvas_selection import is_click
 from .component_state import (COMPONENT_UID_KEY, height_is_estimated,
                               mark_height_measured, mark_height_placeholder,
-                              mark_kind_typed, mark_marking_typed, set_shield_declared)
+                              mark_kind_typed, mark_marking_typed, mark_name_typed,
+                              mark_package_typed, set_shield_declared)
 from .review_tools import (ZOOM_STEP, AnchoredPopup, InfoPopup, asset_icon,
                            give_combos_their_keys, set_tool_texts, tool_button,
                            toolbar_divider)
@@ -3948,6 +3949,12 @@ class PhotoReviewDialog(QDialog):
                 if key == 'marking':
                     # A text typed here is the user's, not the reading it replaces.
                     mark_marking_typed(item.component)
+                if key == 'name':
+                    # A name typed here comes back after a new analysis.
+                    mark_name_typed(item.component)
+                if key == 'package':
+                    # So does a package, which the saved choices are keyed by.
+                    mark_package_typed(item.component)
                 if key in ('kind', 'package'):
                     # A type or a package typed by hand replaces those of
                     # the SMD network: its identity no longer holds.

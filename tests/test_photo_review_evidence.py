@@ -128,8 +128,11 @@ def test_height_and_text_edits_keep_rectangle_evidence(editor):
     expected = deepcopy(before)
     # Dal 26/09 un'altezza scritta a mano e' una lettura dell'utente, non piu'
     # una stima: la provenienza lo dice (component_state.mark_height_measured).
+    # CONTRACT CHANGED 2026-12-08: a name typed by hand is marked as the user's
+    # (component_state.mark_name_typed), so a new analysis of the same photo
+    # gives it back to the same body (model_choices.restore_choices).
     expected[0].update(height_mm=2., name="Edited name", _height_source="user",
-                       _height_estimated=False)
+                       _height_estimated=False, _name_source="user")
     assert dialog.get_components() == expected
 
 

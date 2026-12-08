@@ -129,6 +129,17 @@ geometria duplicata non propaga la scelta di una riga all'altra. Un
 abbinamento automatico senza scelta esplicita resta solo nell'audit e viene
 ricalcolato, mai riprodotto come scelta dell'utente.
 
+Dal 08/12/2026 lo stesso file conserva anche ciò che l'utente ha scritto a mano
+su un corpo (`user_declared`: nome, tipo, package, marcatura, altezza, schermo,
+ognuno con il suo marcatore «user») e la chiave della sola geometria
+(`body_key`). Dopo una nuova analisi della stessa foto questi dati tornano al
+corpo che occupa lo stesso identico riquadro, prima che si cerchi la scelta del
+modello: un tipo o un package scritti a mano fanno parte della chiave della
+scelta. Un riquadro spostato o ridimensionato, a mano o da un nuovo
+rilevamento, è un corpo nuovo: non riceve nulla, e il registro dice quanti
+corpi hanno perso i dati scritti a mano. Un campo che la riga nuova porta già
+come scritto dall'utente non viene sovrascritto.
+
 La lettura di package, le altezze stimate, il pin 1 e la polarità restano da
 verificare. I test software e i replay non certificano che ogni componente
 della foto sia stato individuato correttamente.

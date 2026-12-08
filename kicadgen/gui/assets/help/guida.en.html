@@ -580,7 +580,8 @@ annotations or model files also change, the complete procedure is run again.</p>
 
 <h2 id="kicad">13. The «KiCad» tab: testing and installation</h2>
 <p>Step 3 lists, under <span class="ui">What gets installed:</span>, footprint,
-electrical symbol and STEP model with their state. The isolated test and the two
+electrical symbol and STEP model with their state and, beside the name of each file
+that exists, the date and time it was last written. The isolated test and the two
 installations are <strong>blocked until the files on disk match the
 parameters</strong> of the project, and each block names its remedy, enabled right
 beside it: <span class="ui">Apply to files</span> (metadata or footprint not yet
@@ -662,7 +663,12 @@ step fails, it puts back everything it had touched.
 <span class="ui">Open component folder</span> opens the folder with footprint,
 STEP model and documents. The <span class="ui">Exports</span> tab
 (<kbd>Ctrl</kbd>+<kbd>6</kbd>) keeps the history of the installations and
-symbol exports made from this computer.</p>
+symbol exports made from this computer. On every installation of the open
+component the <span class="ui">Update</span> button repeats it into the same
+destination without asking for the folder: the checks, the overwrite confirmation and
+the rollback on error are those of the buttons of step 3. On the rows of other
+components it is off (open that project first); when the destination folder no longer
+exists it says so and writes nothing.</p>
 <p>Before installing, the program may ask further questions, only when they
 apply; nothing is written until you answer:</p>
 <ul>

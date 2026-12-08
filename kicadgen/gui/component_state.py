@@ -528,6 +528,29 @@ def mark_kind_typed(component: dict) -> None:
     component["_kind_source"] = "user"
 
 
+def mark_name_typed(component: dict) -> None:
+    """@brief Record that the user typed the name of `component` by hand.
+
+    @param component Photo component dict, changed in place.
+    @note `_name_source` says «user»: a new analysis of the same photo names
+        its bodies again by itself, and only a name marked this way is given
+        back to the same body (`model_choices.restore_choices`).
+    """
+    component["_name_source"] = "user"
+
+
+def mark_package_typed(component: dict) -> None:
+    """@brief Record that the user typed the package of `component` by hand.
+
+    @param component Photo component dict, changed in place.
+    @note `_package_source` says «user». The package is part of the key the
+        saved KiCad choices are found by (`model_choices.component_key`): a
+        hand-typed one must come back after a new analysis, or the choices
+        made after typing it are never found again.
+    """
+    component["_package_source"] = "user"
+
+
 def set_shield_declared(component: dict, value) -> None:
     """@brief Store the user's own declaration of the shield can of `component`.
 

@@ -575,6 +575,20 @@ def default_contact_style() -> str:
     """
     return str(getattr(_castellated_module, "CONTACT_HALF_AND_THROUGH", "half_and_through"))
 
+
+def style_carries_through_hole(style) -> bool:
+    """@brief Whether a contact style has a closed through hole a header pin can enter.
+
+    @param style A contact style, any value.
+    @return The generator's `style_has_through_hole` answer; without that
+        function (GUI and generator evolve separately), True for the two
+        contract values that name a through hole.
+    """
+    judge = getattr(_castellated_module, "style_has_through_hole", None)
+    if callable(judge):
+        return bool(judge(style))
+    return style in ("through_hole", "half_and_through")
+
 # Local fallbacks use I18n.tr without adding rows to the profile database.
 _PHOTO_DETECTOR_TRANSLATIONS = {
     "label": {"it": "Rilevamento foto:", "en": "Photo detection:",
@@ -3297,6 +3311,12 @@ class MainWindow(QMainWindow):
         #: next extraction (`answers=`), so a question with a known key is
         #: never asked twice (review 2026-11-04, H7).
         self._extraction_answers: dict = {}
+        #: Sides the user declared to carry through holes too when a pin
+        #: header mounting asked (`_settle_header_through_holes`),
+        #: {"<edge>:<contact count>": contact style}. Saved with the project
+        #: (`header_hole_answers`), so a later analysis that reads the side
+        #: without through holes again does not stop the generation.
+        self._header_hole_answers: dict = {}
         #: Key of the «side_numbering» question of the analysis applied last
         #: (its digest names the side/pinout situation), None when that
         #: analysis asked none; saved with the project. The component check
@@ -7694,6 +7714,51 @@ class MainWindow(QMainWindow):
             self.i18n.tr("status.project_cost", total=format_usd(costs.total_usd), calls=costs.calls)
             + ("" if costs.complete else " (+?)"))
 
+    def _file_written_text(self, path: Path) -> str:
+        """@brief Date and time a generated file was last written, for display.
+
+        @param path File of the component (footprint, symbol or STEP model).
+        @return The file's modification time in local time, formatted with
+            the pattern of the interface language; "" when the file cannot
+            be read (missing, removed meanwhile, unreachable drive).
+        @note The pattern is a catalogue entry (a `strftime` format), so each
+            language orders day, month and year its own way. The catalogue
+            can be edited by the user: a pattern `strftime` refuses falls
+            back to ISO date and time instead of failing the refresh.
+        """
+        from datetime import datetime
+        try:
+            written = datetime.fromtimestamp(path.stat().st_mtime)
+        except (OSError, OverflowError, ValueError):
+            return ""
+        try:
+            return written.strftime(self.i18n.text("%d/%m/%Y %H:%M"))
+        except (ValueError, TypeError):
+            return written.strftime("%Y-%m-%d %H:%M")
+
+    def _set_file_label(self, label: QLabel, path: Path | None, missing_text: str) -> None:
+        """@brief Show a generated file's name followed by its last-written date.
+
+        @param label Row label of step 3's «Cosa viene installato» (what gets installed).
+        @param path The file when it exists on disk, None when it is missing.
+        @param missing_text Plain text shown for a missing file (no date).
+        @note Name and date share one label, the date in the subdued colour:
+            a second widget in the row would be pushed against the row's
+            remedy button, which is hidden most of the time. The name is
+            escaped because the label then renders rich text.
+        """
+        written = self._file_written_text(path) if path is not None else ""
+        if path is None or not written:
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setText(missing_text if path is None else path.name)
+            return
+        label.setTextFormat(Qt.TextFormat.RichText)
+        label.setText(
+            # The last space is an ordinary one: with a long name the date
+            # may wrap below it instead of widening the whole step.
+            f'{escape(path.name)}&nbsp;&nbsp;&nbsp; '
+            f'<span style="color: {SUBTEXT};">{escape(written)}</span>')
+
     def _refresh_output_actions_inner(self) -> bool:
         name = self._component_name()
         if name:
@@ -7730,6 +7795,8 @@ class MainWindow(QMainWindow):
             # step 3 never words a state the panel no longer holds.
             self._show_kicad_check_idle()
         self._apply_kicad_command_states(complete_available)
+        # «Aggiorna» of the export history follows the open component.
+        self._refresh_export_update_buttons()
         # Verification must remain reachable when a footprint lacks its STEP.
         self._refresh_kicad_tab(footprint_available)
         if hasattr(self, "group_metadata"):
@@ -7740,13 +7807,16 @@ class MainWindow(QMainWindow):
         if hasattr(self, "label_kicad_footprint"):
             step_available = step is not None and step.is_file()
             symbol_available = symbol is not None and symbol.is_file()
-            self.label_kicad_footprint.setText(footprint.name if footprint_available else "—")
+            # Each file that exists shows when it was last written (user,
+            # 2026-12-08): a file left behind by the others is seen at once.
+            self._set_file_label(self.label_kicad_footprint,
+                                 footprint if footprint_available else None, "—")
             self.label_kicad_footprint.setToolTip(str(footprint) if footprint_available else "")
-            self.label_kicad_step.setText(step.name if step_available else "—")
+            self._set_file_label(self.label_kicad_step, step if step_available else None, "—")
             self.label_kicad_step.setToolTip(str(step) if step_available else "")
-            self.label_kicad_symbol.setText(
-                symbol.name if symbol_available
-                else self.i18n.text("Manca: premi «Applica» nella scheda «Simbolo»"))
+            self._set_file_label(
+                self.label_kicad_symbol, symbol if symbol_available else None,
+                self.i18n.text("Manca: premi «Applica» nella scheda «Simbolo»"))
             self.label_kicad_symbol.setToolTip(
                 str(symbol) if symbol is not None else self.i18n.text(
                     "Imposta il nome del componente per preparare il simbolo."))
@@ -12040,6 +12110,9 @@ class MainWindow(QMainWindow):
             state["generated_block_sha256"] = self._generated_block_digest
         if getattr(self, "_extraction_answers", None):
             state["extraction_answers"] = dict(self._extraction_answers)
+        if getattr(self, "_header_hole_answers", None):
+            # Only when some exist: older projects stay byte-identical.
+            state["header_hole_answers"] = dict(self._header_hole_answers)
         if getattr(self, "_extraction_questions", None):
             state["extraction_questions"] = deepcopy(self._extraction_questions)
         if getattr(self, "_side_numbering_key", None):
@@ -12391,6 +12464,13 @@ class MainWindow(QMainWindow):
         self._extraction_answers = (
             {key: value for key, value in saved_extraction.items() if isinstance(key, str)}
             if isinstance(saved_extraction, dict) else {})
+        saved_header_holes = state.get("header_hole_answers")
+        # Only styles that carry a through hole are answers to that question.
+        self._header_hole_answers = (
+            {key: value for key, value in saved_header_holes.items()
+             if isinstance(key, str) and isinstance(value, str)
+             and value in contact_styles() and style_carries_through_hole(value)}
+            if isinstance(saved_header_holes, dict) else {})
         self._extraction_questions = self._valid_extraction_questions(
             state.get("extraction_questions"))
         saved_side_key = state.get("side_numbering_key")
@@ -12858,6 +12938,7 @@ class MainWindow(QMainWindow):
         # The answers, questions and deferral come back from the file of the
         # open project (`_apply_project_state`); the closed project's do not.
         self._extraction_answers = {}
+        self._header_hole_answers = {}
         self._extraction_questions = []
         self._step_deferral = None
         self._stored_main_answer = None
@@ -15376,13 +15457,17 @@ class MainWindow(QMainWindow):
                                     self.i18n.text("Operazione in corso: attendi la fine."))
             return
         if (not self._extraction_answers and not self._geometry_doubt_answers
+                and not self._header_hole_answers
                 and not getattr(self, "_pads_kept_blocked", False)):
             QMessageBox.information(self, self.i18n.text("Dimentica le risposte"),
                                     self.i18n.text("Nessuna risposta registrata per questo progetto."))
             return
-        count = len(self._extraction_answers) + len(self._geometry_doubt_answers)
+        count = (len(self._extraction_answers) + len(self._geometry_doubt_answers)
+                 + len(self._header_hole_answers))
         self._extraction_answers = {}
         self._geometry_doubt_answers = {}
+        # The sides declared with through holes for a header mounting.
+        self._header_hole_answers = {}
         # «Lascia bloccato» was one of the answers: forgotten with them (L7).
         self._pads_kept_blocked = False
         self._save_project_config()
@@ -16997,11 +17082,24 @@ class MainWindow(QMainWindow):
         self._refresh_reopen_review_button()
         if self._photo_png and params.components_3d:
             from ..services.model_choices import restore_choices
+            restored = {}
             try:
                 params.components_3d = restore_choices(
-                    self._docs_dir().parent, self._photo_png, params.components_3d)
+                    self._docs_dir().parent, self._photo_png, params.components_3d, restored)
             except (OSError, ValueError, TypeError) as exc:
                 self._append_log(tx("Scelte KiCad precedenti non ripristinate: {exc}", exc=exc))
+            lost = restored.get("declared", 0) - restored.get("reapplied", 0)
+            if restored.get("reapplied"):
+                self._append_log(tx(
+                    "Dati scritti a mano riapplicati a {count} corpi (nome, tipo, package, "
+                    "marcatura, altezza, schermo).", count=restored["reapplied"]))
+            if lost > 0:
+                # Said, not silent: the match is by the exact rectangle, and
+                # the next save of the choices drops what found no body.
+                self._append_log(tx(
+                    "ATTENZIONE: i dati scritti a mano su {count} corpi non sono stati "
+                    "riapplicati, perché la nuova analisi non ha un corpo nello stesso identico "
+                    "riquadro: vanno riscritti nella revisione dei componenti.", count=lost))
         self.field_description.setText(params.description)
         # Keywords follow the extraction ALWAYS, like the description, also
         # when it has none (user decision 2026-10-15, option 1): copying only
@@ -18218,6 +18316,8 @@ class MainWindow(QMainWindow):
             return
         for side in self._sides:
             side["contact_style"] = style
+        # Chosen by hand now: newer than any side declared for a header mounting.
+        self._forget_header_hole_answers()
         self._on_contact_style_edited()
 
     def _current_castellated_params(self, photo_components: bool = True) -> CastellatedModuleParams:
@@ -18492,6 +18592,166 @@ class MainWindow(QMainWindow):
             return True
         self._append_log(block)
         return False
+
+    def _sides_without_header_hole(self) -> list[dict]:
+        """@brief The castellated sides a pin header mounting cannot use as they are.
+
+        @return The sides of the table whose contact style carries no through
+            hole, when the mounting is on pin headers and the component is a
+            board with sides; [] otherwise, and [] while any side has no
+            style at all (that has its own block, raised first:
+            `_missing_contact_style_message`).
+        @note Judged on the STYLE only. The generator
+            (`host_mounting.header_footprint_params`) also refuses a side
+            whose style has a through hole but whose drill is 0: that is a
+            size to correct (`_correct_invalid_through_holes`), not a style
+            to ask about, and is not listed here.
+        """
+        if (self.combo_mounting.currentData() not in {"headers", "headers_square"}
+                or self._photo_inventory_family() is not True or not self._is_castellated()
+                or any(side.get("contact_style") not in contact_styles() for side in self._sides)):
+            return []
+        return [side for side in self._sides
+                if not style_carries_through_hole(side["contact_style"])]
+
+    def _header_hole_key(self, side: dict) -> str:
+        """@brief The key of a side in `_header_hole_answers`.
+
+        @param side One side of the table (the object itself, not a copy).
+        @return "<edge>:<count>:<n>", n being the position of the side among
+            the sides of the same edge. The count keeps an answer from
+            reaching another row of contacts that later lands on the same
+            edge; n keeps two rows of one edge apart.
+        @note FRAGILE, declared: an edge is a label of the photo's frame, not
+            a physical identity. A quarter turn of the photo asks again (the
+            edges change); a half turn of a module with equal counts on
+            opposite edges carries the answer to the other physical side.
+            Nothing the window holds identifies a physical side across two
+            analyses.
+        """
+        edge = side.get("edge")
+        same_edge = [other for other in self._sides if other.get("edge") == edge]
+        ordinal = next((index for index, other in enumerate(same_edge) if other is side), 0)
+        return f"{edge}:{side.get('count')}:{ordinal}"
+
+    def _extraction_answers_without_hole(self, edge) -> list[str]:
+        """@brief The saved «contact_style» answers that give `edge` a style without a through hole.
+
+        @param edge Edge name of a side.
+        @return Keys of `_extraction_answers`. A «contact_style» key is the
+            field, then the edge and the offered styles joined by «|»
+            (`datasheet_extractor.question_key`): the edge is recognised as
+            one of those parts, the answer by its value.
+        """
+        keys = []
+        for key, value in self._extraction_answers.items():
+            field, _, parts = key.partition(":")
+            if (field == "contact_style" and str(edge) in parts.split("|")
+                    and value in contact_styles() and not style_carries_through_hole(value)):
+                keys.append(key)
+        return keys
+
+    def _forget_header_hole_answers(self) -> None:
+        """@brief Drop the sides declared with through holes: the user chose the contact style anew.
+
+        @note Called where the user sets the style of the sides by hand
+            («Tipo contatto (tutti i lati)»): that choice is newer than any
+            saved answer, which would otherwise turn a side chosen «half
+            holes only» back at the next generation on pin headers.
+        """
+        if self._header_hole_answers:
+            self._header_hole_answers = {}
+            self._save_project_config()
+
+    def _settle_header_through_holes(self) -> str:
+        """@brief Before a generation on pin headers: settle the sides read without a through hole.
+
+        @return "" when the generation can go on (nothing to settle, or
+            every such side now carries a through hole); otherwise the
+            translated reason, naming the remedies, and nothing was changed
+            on the side the user answered «No» for.
+        @note The analysis decides the contact style of each side from the
+            documents and the photo, and can read «half holes only» where the
+            board also has the through holes (real run 2026-12-08: the same
+            module, read with them the day before). Nothing in the data tells
+            a misread side from a module that really has none, so the user is
+            ASKED, side by side. «Yes» makes the side «half holes + through
+            holes» (the half holes the analysis read stay; a side that is
+            really «through hole», edge not cut, is corrected in «Tipo
+            contatto (tutti i lati)») and is saved with the project
+            (`_header_hole_key`), so the next analysis of the same module
+            applies it without asking. «No» is not saved: the generation
+            stops and the message names what to change.
+        @note One declared fact, two stores: a «contact_style» answer to an
+            extraction question may say the same side has no through hole
+            (`_extraction_answers_without_hole`). The answers carry no date,
+            so the saved «Yes» is then NOT applied by itself: the question is
+            asked again, and a new «Yes» drops the contrary answer (the
+            newest statement wins, as in `datasheet_extractor.remember_answer`).
+        @note The position of the holes of a side read without them comes
+            from the declared row spacing or, without one, from the
+            program's estimate: the question says so, and the footprint
+            preview marks the distance between the hole rows as estimated.
+        """
+        lacking = self._sides_without_header_hole()
+        if not lacking:
+            return ""
+        through = default_contact_style()
+        style_label = self.i18n.text(CONTACT_STYLE_LABELS.get(through, through))
+        changed = False
+        block = ""
+        for side in lacking:
+            label = str(edge_label(side.get("edge")))
+            key = self._header_hole_key(side)
+            saved = self._header_hole_answers.get(key)
+            contrary = self._extraction_answers_without_hole(side.get("edge"))
+            if (not contrary and isinstance(saved, str) and saved in contact_styles()
+                    and style_carries_through_hole(saved)):
+                side["contact_style"] = saved
+                changed = True
+                self._append_log(tx(
+                    "Lato {label}: «{style}» già dichiarato per questo progetto (montaggio su "
+                    "strip header); l'analisi lo dava senza fori passanti.", label=label,
+                    style=self.i18n.text(CONTACT_STYLE_LABELS.get(saved, saved))))
+                continue
+            answer = QMessageBox.question(
+                self, self.i18n.text("Fori passanti per gli strip header"),
+                self.i18n.text(
+                    "Il montaggio su strip header richiede un foro passante su ogni contatto, ma "
+                    "il lato {label} ({count} contatti) risulta «{current}».\n\n"
+                    "Sulla scheda quel lato ha anche i fori passanti?\n\n"
+                    "Sì: il lato diventa «{style}» e la risposta resta salvata per questo "
+                    "progetto. Controlla poi nell'anteprima del footprint la distanza fra le file "
+                    "di fori: se l'analisi non l'ha letta è una stima.\n"
+                    "No: la generazione si ferma.").format(
+                        label=label, count=side.get("count"), style=style_label,
+                        current=self.i18n.text(CONTACT_STYLE_LABELS.get(
+                            side["contact_style"], side["contact_style"]))),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                block = tx(
+                    "Il lato {label} non ha fori passanti: il montaggio su strip header non è "
+                    "possibile. Scegli il montaggio «{direct}», oppure correggi «{combo}» nella "
+                    "scheda Modello STEP.", label=label,
+                    direct=self.i18n.text("Saldatura diretta / piazzole del modulo"),
+                    combo=self.i18n.text("Tipo contatto (tutti i lati)"))
+                break
+            side["contact_style"] = through
+            self._header_hole_answers[key] = through
+            # The statement made now is the newest: the contrary answers go.
+            for other in contrary:
+                self._extraction_answers.pop(other, None)
+            changed = True
+            self._append_log(tx(
+                "Lato {label}: «{style}» dichiarato dall'utente per il montaggio su strip header "
+                "(l'analisi lo dava senza fori passanti).", label=label, style=style_label))
+        if changed:
+            self._on_sides_changed()
+            # Another contact type is another hole: the STEP is stale.
+            self._invalidate_generated_mesh()
+            self._save_project_config()
+        return block
 
     def _declared_row_spacing_kwargs(self) -> dict:
         """@brief The declared row spacing, if there is one and the generator accepts it.
@@ -18966,9 +19226,11 @@ class MainWindow(QMainWindow):
         outer.addWidget(intro)
         history_group = QGroupBox("Componenti esportati in KiCad")
         history_layout = QVBoxLayout(history_group)
-        self.kicad_export_table = QTableWidget(0, 4)
+        # Fifth column: «Aggiorna» (update), the reinstallation of the open
+        # component into the row's destination (user, 2026-12-08).
+        self.kicad_export_table = QTableWidget(0, 5)
         self.kicad_export_table.setHorizontalHeaderLabels(
-            ["Componente", "Esportazione", "Destinazione", "Data"])
+            ["Componente", "Esportazione", "Destinazione", "Data", "Azione"])
         self.kicad_export_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.kicad_export_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.kicad_export_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
@@ -18981,6 +19243,8 @@ class MainWindow(QMainWindow):
             2, QHeaderView.ResizeMode.Stretch)
         self.kicad_export_table.horizontalHeader().setSectionResizeMode(
             3, QHeaderView.ResizeMode.ResizeToContents)
+        self.kicad_export_table.horizontalHeader().setSectionResizeMode(
+            4, QHeaderView.ResizeMode.ResizeToContents)
         history_layout.addWidget(self.kicad_export_table)
         self._refresh_kicad_export_history()
         outer.addWidget(history_group, 1)
@@ -24305,6 +24569,10 @@ class MainWindow(QMainWindow):
         records = load_kicad_export_history()
         # The table has a tab of its own: every record kept on disk is shown.
         table.setRowCount(len(records))
+        #: Installations that already got their «Aggiorna» (update) button.
+        offered = set()
+        #: (button, component, destination) of every «Aggiorna» of the table.
+        buttons = []
         for row, record in enumerate(records):
             # Every field is coerced to text: `load_history` guarantees a
             # dict per row, not the type of each value.
@@ -24322,6 +24590,129 @@ class MainWindow(QMainWindow):
                 item = QTableWidgetItem(str(value))
                 item.setToolTip(str(destination) if column == 2 else str(value))
                 table.setItem(row, column, item)
+            # The action cell always has an (empty) item, so a reader of the
+            # table never meets a missing one; the button sits over it.
+            table.setItem(row, self.EXPORT_ACTION_COLUMN, QTableWidgetItem(""))
+            target = self._export_update_target(record)
+            if target is None or target in offered:
+                # Not an installation, or an older row of an installation
+                # already offered above (newest first): no button.
+                table.removeCellWidget(row, self.EXPORT_ACTION_COLUMN)
+                continue
+            offered.add(target)
+            button = QPushButton(self.i18n.text("Aggiorna"))
+            # Composed here in the current language and rebuilt on a language
+            # change (the whole table is): kept out of the generic pass.
+            button.setProperty("i18n_skip", True)
+            button.clicked.connect(
+                lambda _checked=False, chosen=dict(record): self._update_from_export_history(chosen))
+            table.setCellWidget(row, self.EXPORT_ACTION_COLUMN, button)
+            buttons.append((button, target[0], destination))
+        self._export_update_buttons = buttons
+        self._export_update_buttons_name = None
+        self._refresh_export_update_buttons()
+
+    #: Column of the export history that holds «Aggiorna» (update).
+    EXPORT_ACTION_COLUMN = 4
+    #: Export kinds «Aggiorna» can repeat: the two installations. A loose
+    #: symbol file is an export the Symbol tab makes, not an installation.
+    UPDATABLE_EXPORT_KINDS = frozenset({"project_library", "global_library"})
+
+    def _export_update_target(self, record: dict):
+        """@brief Identity of the installation a history row can repeat.
+
+        @param record One export-history record (any field may be malformed).
+        @return ``(component, kind code, normalised destination)`` for a
+            project or global installation with a component and an absolute
+            destination; None for every other row (symbol file, unknown
+            kind, missing or relative destination).
+        @note The destination is compared without regard to case and
+            separators, as Windows does, so two rows of the same folder
+            written differently are one installation.
+        """
+        kind = record.get("kind")
+        text = "" if kind is None else str(kind)
+        code = self._LEGACY_EXPORT_KINDS.get(text, text)
+        component = record.get("component")
+        destination = record.get("destination")
+        if (code not in self.UPDATABLE_EXPORT_KINDS or not isinstance(component, str)
+                or not component or not isinstance(destination, str) or not destination):
+            return None
+        try:
+            if not Path(destination).is_absolute():
+                return None
+        except (TypeError, ValueError):
+            return None
+        return component, code, os.path.normcase(os.path.normpath(destination))
+
+    def _refresh_export_update_buttons(self) -> None:
+        """@brief Enable «Aggiorna» only on the rows of the open component.
+
+        @note Called at every refresh of the output commands, which is
+            frequent: the buttons are walked only when the open component's
+            name changed since the last walk (or the table was rebuilt).
+        @note An enabled button is not a promise: the click goes through the
+            same refusals as step 3's installation buttons, which name their
+            reason.
+        """
+        buttons = getattr(self, "_export_update_buttons", None)
+        if not buttons:
+            return
+        name = self._component_name()
+        if name == getattr(self, "_export_update_buttons_name", None):
+            return
+        self._export_update_buttons_name = name
+        for button, component, destination in buttons:
+            current = bool(name) and component == name
+            button.setEnabled(current)
+            button.setToolTip(
+                self.i18n.text("Reinstalla {component} in questa destinazione con i file "
+                               "attuali:\n{destination}").format(
+                    component=component, destination=destination)
+                if current else
+                self.i18n.text("Apri il progetto {component} per aggiornare questa "
+                               "installazione.").format(component=component))
+
+    def _update_from_export_history(self, record: dict) -> None:
+        """@brief «Aggiorna»: reinstall the open component where a history row installed it.
+
+        @param record The export-history record of the clicked row.
+        @note Only the folder question is skipped: the installation itself is
+            the one of step 3's buttons, with every refusal, the overwrite
+            confirmation and the rollback (`_install_project_library_at`,
+            `_install_global_library_at`).
+        @note Nothing is written when the row is not of the open component
+            (the button state can be older than a project switch) or when the
+            destination folder no longer exists: installing would silently
+            create a new library where the user's project no longer is.
+        """
+        target = self._export_update_target(record)
+        if target is None:
+            return
+        component, code, _normalised = target
+        if component != self._component_name():
+            QMessageBox.information(
+                self, self.i18n.text("Aggiornamento non possibile"),
+                self.i18n.text("Apri il progetto {component} per aggiornare questa "
+                               "installazione.").format(component=component))
+            return
+        root = Path(record["destination"])
+        try:
+            reachable = root.is_dir()
+        except OSError:
+            reachable = False
+        if not reachable:
+            QMessageBox.warning(
+                self, self.i18n.text("Aggiornamento non possibile"),
+                self.i18n.text(
+                    "La cartella di destinazione non esiste più o non è raggiungibile:\n"
+                    "{path}\n\nNon è stato scritto nulla. Per installare in un’altra cartella "
+                    "usa i pulsanti del passo 3 della scheda «KiCad».").format(path=root))
+            return
+        if code == "project_library":
+            self._install_project_library_at(root)
+        else:
+            self._install_global_library_at(root)
 
     def _show_kicad_usage_wizard(self) -> None:
         """Guide the user through installing and using the generated component."""
@@ -24805,6 +25196,19 @@ class MainWindow(QMainWindow):
         @note Refused first while background work runs or while the files
             on disk do not match the parameters (`_refuse_kicad_command`).
         """
+        # Not connected to `clicked` directly through the `_at` method: Qt
+        # would pass the button's `checked` flag as the destination.
+        self._install_project_library_at(None)
+
+    def _install_project_library_at(self, known_destination: Path | None) -> None:
+        """@brief Project installation, asking the folder unless it is already known.
+
+        @param known_destination Project folder of an earlier installation
+            («Aggiorna» of the export history), or None to ask the user.
+        @note Every refusal and question of `_install_project_library` runs
+            in the same order for both callers; only the folder dialog is
+            skipped for a known destination.
+        """
         if not self._kicad_output_complete():
             self._kicad_outputs_went_missing()
             return
@@ -24818,13 +25222,16 @@ class MainWindow(QMainWindow):
         # Asked last, once nothing else can refuse (simulation 2026-11-12).
         if not self._confirm_without_step(artifacts):
             return
-        destination = QFileDialog.getExistingDirectory(
-            self, self.i18n.text("Scegli la cartella del progetto KiCad"),
-            str(Path.home() / "Documents"),
-        )
-        if not destination:
-            return
-        root = Path(destination)
+        if known_destination is None:
+            destination = QFileDialog.getExistingDirectory(
+                self, self.i18n.text("Scegli la cartella del progetto KiCad"),
+                str(Path.home() / "Documents"),
+            )
+            if not destination:
+                return
+            root = Path(destination)
+        else:
+            root = Path(known_destination)
         if not (list(root.glob("*.kicad_pro")) or list(root.glob("*.pro"))):
             answer = QMessageBox.question(
                 self, self.i18n.text("Cartella di progetto non riconosciuta"),
@@ -24846,6 +25253,18 @@ class MainWindow(QMainWindow):
         @note Refused first while background work runs or while the files
             on disk do not match the parameters (`_refuse_kicad_command`).
         """
+        # See `_install_project_library`: `clicked` must not reach `_at`.
+        self._install_global_library_at(None)
+
+    def _install_global_library_at(self, known_destination: Path | None) -> None:
+        """@brief Global installation, asking the folder unless it is already known.
+
+        @param known_destination Library folder of an earlier installation
+            («Aggiorna» of the export history), or None to ask the user.
+        @note The global table is resolved again with kicad-cli for both
+            callers: the history records the folder, not the table, and the
+            KiCad version in use may have changed since.
+        """
         if not self._kicad_output_complete():
             self._kicad_outputs_went_missing()
             return
@@ -24866,12 +25285,15 @@ class MainWindow(QMainWindow):
         # Asked last, once nothing else can refuse (simulation 2026-11-12).
         if not self._confirm_without_step(artifacts):
             return
-        destination = QFileDialog.getExistingDirectory(
-            self, self.i18n.text("Scegli la cartella per le librerie globali"),
-            str(Path.home() / "Documents" / "KiCad"),
-        )
-        if not destination:
-            return
+        if known_destination is None:
+            destination = QFileDialog.getExistingDirectory(
+                self, self.i18n.text("Scegli la cartella per le librerie globali"),
+                str(Path.home() / "Documents" / "KiCad"),
+            )
+            if not destination:
+                return
+        else:
+            destination = known_destination
         try:
             # The table and the KiCad version it belongs to are resolved
             # BEFORE any write, so the confirmation of `_install_kicad_library`
@@ -27192,6 +27614,18 @@ class MainWindow(QMainWindow):
         if (not automatic and not self._fp_rewrite_flushing
                 and not self._settle_footprint_draft_before_start()):
             return False
+        if not self._fp_rewrite_flushing:
+            # Pin headers need a through hole on every contact: a side read
+            # without one is asked (or takes its saved answer) instead of
+            # stopping the generation with no way out. Not from the deferred
+            # rewrite, which runs from a timer and never opens a question.
+            block = self._settle_header_through_holes()
+            if block:
+                self._append_log(tx("ERRORE: {exc}", exc=block))
+                self._set_mounting_error(block)
+                if automatic:
+                    self._automatic_generation_blocked(block)
+                return False
         with self._applied_footprint_in_memory():
             return self._generate_applied(automatic=automatic, footprint_only=footprint_only,
                                           body_override=body_override)

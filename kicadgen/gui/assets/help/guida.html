@@ -579,7 +579,8 @@ annotazioni o file dei modelli, viene eseguita nuovamente la procedura completa.
 
 <h2 id="kicad">13. La scheda «KiCad»: prova e installazione</h2>
 <p>Il passo 3 elenca, sotto <span class="ui">Cosa viene installato:</span>, footprint,
-simbolo elettrico e modello STEP con il loro stato. La prova isolata e le due
+simbolo elettrico e modello STEP con il loro stato e, accanto al nome di ogni file
+presente, la data e l'ora in cui è stato scritto l'ultima volta. La prova isolata e le due
 installazioni sono <strong>bloccate finché i file su disco non corrispondono ai
 parametri</strong> del progetto, e ogni blocco nomina il suo rimedio, abilitato lì
 accanto: <span class="ui">Applica ai file</span> (metadati o footprint non ancora
@@ -662,7 +663,12 @@ passo fallisce, rimette a posto tutto ciò che aveva toccato.
 <span class="ui">Apri cartella componente</span> apre la cartella con footprint,
 modello STEP e documenti. La scheda <span class="ui">Esportazioni</span>
 (<kbd>Ctrl</kbd>+<kbd>6</kbd>) conserva lo storico delle installazioni e delle
-esportazioni del simbolo fatte da questo computer.</p>
+esportazioni del simbolo fatte da questo computer. Su ogni installazione del
+componente aperto il pulsante <span class="ui">Aggiorna</span> la ripete nella stessa
+destinazione, senza chiedere la cartella: i controlli, la conferma di sovrascrittura e
+il ripristino in caso di errore sono quelli dei pulsanti del passo 3. Sulle righe degli
+altri componenti è spento (apri prima quel progetto); se la cartella di destinazione non
+esiste più lo dice e non scrive nulla.</p>
 <p>Prima di installare il programma può fare altre domande, solo quando servono;
 finché non rispondi non scrive nulla:</p>
 <ul>

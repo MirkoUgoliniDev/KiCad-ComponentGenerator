@@ -1,5 +1,244 @@
 # STATO ATTUALE (aggiornare a ogni commit)
 
+## 08/12 (terzo giro, RIFATTO) — FATTO, in commit su `SIDES-ORIENTATION` (non mergiato): il montaggio su strip header CHIEDE i fori passanti invece di fermare la generazione
+
+CORREZIONE della sezione sotto («domanda sul lato solo semi-fori»): quella domanda nell'estrattore
+(`_ask_mixed_contact_styles`) era SBAGLIATA e viene TOLTA (funzione, chiamata, voce i18n, sezione (9) dei
+test). Audit `generality-auditor`: H1 copriva l'esemplare e non la classe (tutti i lati `half_hole` + header
+= ancora vicolo cieco); H2 nella seconda costruzione poteva far sparire la domanda della foto sullo stesso
+lato per collisione di chiave; M1 chiave dipendente dagli stili degli altri lati (risposta non riusata,
+risposte contraddittorie conviventi); M2 la risposta applicata nella prima costruzione arrivava allo stadio
+foto come «dichiarata»; M3 test solo sull'helper.
+Rifatta nella FINESTRA, dove il montaggio e' noto (`main_window.py`):
+- `_settle_header_through_holes()` chiamata da `_generate` prima di scrivere (non dalla riscrittura
+  differita a timer `_fp_rewrite_flushing`): con montaggio «headers»/«headers_square» su una scheda a lati,
+  per ogni lato con uno stile valido SENZA foro passante applica la risposta salvata oppure CHIEDE
+  (Si'/No) se quel lato ha anche i fori passanti; Si' -> lato «half_and_through», risposta salvata nel
+  progetto (`header_hole_answers`, chiave lato + numero di contatti, cosi' una risposta data per un lato che
+  non esiste piu' o e' cambiato non si applica); No -> generazione ferma con il rimedio nominato (cambiare
+  montaggio o correggere il tipo di contatto). Il «No» NON si salva.
+- «Dimentica le risposte» le dimentica; la chiusura del progetto le azzera.
+- Vale anche con TUTTI i lati `half_hole` (caso H1). Non riguarda i package THT/SMD (PackageGeometry).
+STATO: codice SCRITTO (non committato). Estrattore tornato identico al commit (`git diff` vuoto su
+`datasheet_extractor.py` e `tests/test_extractor_round8_real_runs.py`). Nuovo helper di modulo
+`style_carries_through_hole` (tollera il generatore senza la funzione, stato simulato da
+`tests/test_contact_style_gui.py`). `i18n.py`: 5 voci nuove, 4 lingue (cercare «strip header»).
+`tests/test_header_mounting_through_hole_question.py`: 23 casi verdi (positivo, No, tutti `half_hole`,
+salvata, altro numero di contatti, filtro al caricamento, «Dimentica», percorso vero `_generate` manuale e
+automatico, riscrittura differita che non chiede).
+Prova OFFLINE sulla COPIA del progetto vero SIM7600-Module (`header_probe.py` nello scratchpad, finestra
+offscreen, config isolata, nessuna chiamata AI, progetto vero non toccato): lati letti `left:13 half_hole`,
+`right:13 half_and_through`, montaggio `headers`. «No» -> blocco col rimedio, lati invariati, niente salvato,
+la conversione rifiuta ancora (atteso). «Si'» -> lato sinistro `half_and_through`, 26 piazzole host tutte
+forate, `header_hole_answers: {"left:13": "half_and_through"}` nel file. Riapertura -> nessuna domanda.
+NON provato: la generazione vera fino ai file (worker + FreeCAD), una nuova analisi a pagamento.
+AUDIT del rifacimento (`generality-auditor`, sola lettura): nessun alto; H1/H2/M1/M2 vecchi spariti.
+Trovati, e IN CORREZIONE ora:
+- M1 la risposta salvata scavalcava in silenzio una scelta successiva «solo semi-fori» (combo «Tipo contatto
+  (tutti i lati)» o risposta a una domanda dell'estrattore) -> la scelta dalla combo dimentica le risposte
+  header; una risposta dell'estrattore «senza foro» salvata per quel lato fa RICHIEDERE la domanda invece di
+  applicare la salvata; un nuovo «Si'» toglie quella risposta contraria (vince l'ultima).
+- M2 chiave `lato:contatti` collideva con due file sullo stesso lato -> aggiunto l'ordinale della fila sul lato.
+  RESTA FRAGILE, dichiarato: un lato e' un'etichetta del riquadro della foto, non un'identita' fisica; un
+  modulo simmetrico rifotografato girato di 180 gradi porta la risposta sull'altro lato fisico.
+- M3 dopo il «Si'» la posizione dei fori puo' essere una stima -> detto nella domanda.
+- L4 la domanda arrivava prima del blocco «tipo di contatto non indicato» -> ora non si chiede se un lato non
+  ha alcun tipo. L6 tedesco in forma «Sie». Rimedio del blocco corretto: la tabella lati non esiste piu',
+  il tipo si corregge da «Tipo contatto (tutti i lati)» nella scheda Modello STEP.
+LASCIATI, mai autorizzati: M4 foro dichiarato 0 con «Rigenera footprint»/«Applica ai file» resta col
+messaggio grezzo (preesistente: `_correct_invalid_through_holes` salta il footprint_only); L1 il «Si'» da'
+sempre «mezzo foro + passante», un lato in realta' «foro passante» (bordo non tagliato) va corretto dalla
+combo; L2 l'anteprima mostra ancora il messaggio grezzo finche' non parte una generazione; L3 il «No» viene
+richiesto a ogni generazione finche' il montaggio resta su header.
+ESITO dopo le correzioni dell'audit: M1, M2, M3, L4, L6 e il rimedio del blocco CORRETTI (nuovi
+`_extraction_answers_without_hole`, `_forget_header_hole_answers`; chiave ora `lato:contatti:ordinale`).
+Test: `tests/test_header_mounting_through_hole_question.py` 36 casi; con `test_contact_style_gui.py`,
+documentazione e traduzioni: 134 verdi. Prova sulla COPIA del progetto vero rifatta fino alla scrittura:
+«Si'» -> `_generate(footprint_only=True)` avviato, `SIM7600-Module.kicad_mod` riscritto con 26 pad
+`thru_hole`, nessun errore di montaggio. NON provati: lo STEP (FreeCAD) su quel percorso, una nuova analisi a
+pagamento, l'installazione nel KiCad vero. Le correzioni dell'audit NON sono state ri-auditate.
+Corsa mirata larga (98 file su lati/montaggio/risposte + i file dei tre giri) sul codice fermo: 2894 verdi,
+nessun rosso (16:42 min). Utente 08/12: «ok  committa tutto  e pusha» -> OK esplicito a commit E push dei
+tre giri su `SIDES-ORIENTATION` (NON al merge in `main`). `pre-commit-check` pulito (nessun segreto nel
+database ne' nel diff; tolte dal database le 2 chiavi delle stesure ritirate di oggi). SUITE COMPLETA sul
+codice fermo: 19945 superati, 15 saltati, 19 sottotest (meta' 12011/11/19 e 7934/4), nessun rosso.
+Merge in `main`: DA CHIEDERE.
+NON fatto: suite completa (solo al commit), prova nel KiCad vero.
+
+## 08/12 (terzo giro, PRIMA STESURA RITIRATA) — domanda sul lato «solo semi-fori» accanto a un lato con fori passanti
+
+Utente, dopo la diagnosi qui sotto e la mia domanda «vuoi che lo corregga…?»: «hai fixato ???» -> letto come
+SI' alla correzione descritta (interpretazione MIA: non e' un OK esplicito parola per parola; detto
+all'utente). Niente commit senza OK.
+Fatto: `kicadgen/services/datasheet_extractor.py` `_ask_mixed_contact_styles` (chiamata subito dopo
+`_ask_photo_contact_styles`): per ogni lato dichiarato `half_hole` quando un altro lato ha uno stile con foro
+passante (dichiarato o stabilito dalla foto in `_measured_holes`), e ne' la foto ha stabilito quel lato ne'
+lo chiede gia', registra UNA domanda strutturata (campo «contact_style», chiave = lato + stili offerti).
+Opzioni: gli stili con foro passante degli altri lati, poi «solo semi-fori»; NESSUNA consigliata (lo stile
+dell'altro lato non e' una prova); a domanda aperta resta lo stile dichiarato; la risposta si salva col
+progetto e vale per le analisi successive. Chiamata nelle due costruzioni del risultato: toglie le proprie
+domande precedenti (marcate `basis: "mixed_sides"`) e le rigiudica, come `_ask_row_spacing`.
+`i18n.py`: 1 voce, 4 lingue. `tests/test_extractor_round8_real_runs.py`: sezione (9), 10 casi (72 verdi).
+Replay OFFLINE sulla risposta vera (`mixed_probe.py` nello scratchpad, `state.main_answer` del progetto;
+lo stadio foto per il lato destro e' SIMULATO, non rieseguito): compare la domanda
+`contact_style:half_and_through|half_hole|left`; con risposta «semi-fori + fori passanti» i due lati
+risultano `half_and_through`. NON provato: l'analisi vera a pagamento e la finestra che mostra la domanda.
+NON coperto, dichiarato: tutti i lati `half_hole` con montaggio su header -> resta lo stop della generazione.
+
+## 08/12 — SEGNALATO dall'utente, diagnosi (corretto nel «terzo giro» qui sopra): footprint e STEP non generati su SIM7600-Module
+
+Utente: «non ha generato ne footprint ne 3d !!! perche'??». Diagnosi dal registro `analisi-ai.log` (sola
+lettura). NON dipende dalle modifiche di oggi: lo stesso errore e' nel registro alle 09:24 e 09:25, prima di
+qualunque modifica, e poi alle 10:06 e 10:09.
+Catena: `ERRORE: Il contatto 1 non ha un foro passante per gli header.` -> `Generazione automatica non
+avviata` (`generators/host_mounting.py`: con montaggio su strip header ogni contatto deve avere il foro
+passante). Il 07/12 15:55 i lati erano entrambi «Mezzo foro + foro passante» e la generazione era riuscita;
+dal 08/12 la risposta principale dell'AI da' `half_hole` su ENTRAMBI i lati (`state.main_answer`), il lato
+destro torna `half_and_through` grazie a una risposta salvata dell'utente
+(`extraction_answers`: `contact_style:half_and_through|right|through_hole`), il sinistro NO: l'altra risposta
+salvata e' sotto la chiave `bottom` (dell'epoca della foto ruotata) e per `left` non esiste. Risultato: lati
+asimmetrici (sinistro solo mezzo foro, destro mezzo foro + passante) senza alcuna domanda.
+Rimedio immediato per l'utente: impostare a mano il lato sinistro su «Mezzo foro + foro passante» e
+rigenerare. Da proporre (mai autorizzato): quando il montaggio scelto richiede fori passanti e un lato ne e'
+privo, CHIEDERE (come per gli altri vicoli ciechi) invece di fermare la generazione; e valutare la risposta
+salvata rimasta sotto un lato che non esiste piu'.
+
+## 08/12 (secondo giro) — FATTO, in commit su `SIDES-ORIENTATION` (non mergiato): le scelte fatte a mano sui corpi tornano dopo un rilancio dell'analisi
+
+Utente: «certo correggi , deve memorizzare anche il fatto che il componente abbia lo schermo ok ed il nome
+assegnato possibile ?» -> autorizzata la correzione del difetto della chiave (diagnosi nella sezione sotto) e
+chiesto che tornino anche schermo e nome dati a mano. Branch `SIDES-ORIENTATION`, base `cebac07`, insieme
+alle modifiche NON committate del primo giro (date dei file e «Aggiorna»). Niente commit senza OK.
+Da fare, in quest'ordine:
+1. `model_choices.component_key`: `bbox_basis` mancante vale «unknown», come nella tabella
+   (`_component_from_photo`): stessa foto + stessa geometria -> la scelta del modello torna.
+2. Dichiarazioni dell'utente salvate per corpo in `kicad-model-choices.json` (campo nuovo `user_declared`,
+   piu' `body_key` = sola geometria) e riapplicate da `restore_choices`: tipo (`_kind_source` «user»),
+   marcatura (`_marking_source`), schermo (`_shield_source`), altezza (`_height_source`), nome (marcatore
+   NUOVO `_name_source`, messo dove il nome si scrive: revisione foto ed editor dei corpi).
+3. Test con il giro completo (riga di tabella -> file -> riga fresca dell'analisi), positivo e negativo.
+4. Revisione read-only (generality-auditor), prova sui file veri del progetto, poi chiedere l'OK al commit.
+Interpretazioni (mie, da dire all'utente): generalizzo a TUTTE le dichiarazioni fatte a mano che hanno gia'
+un marcatore «user» (tipo, marcatura, schermo, altezza) piu' il nome, non solo schermo e nome: e' la stessa
+classe di perdita, gia' annotata come aperta. Le dichiarazioni si ritrovano per SOLA geometria (stessa foto,
+stesso riquadro, unico da entrambi i lati): il tipo scritto a mano cambia la chiave stretta, quindi va
+riapplicato prima di cercare la scelta del modello. Resta per progetto: riquadro spostato o ridimensionato =
+corpo nuovo, nulla torna. Limite dichiarato: il package scritto a mano non ha marcatore e non torna.
+
+**ESITO (08/12 sera): FATTO, NON committato, attende l'OK dell'utente al commit.** Suite completa NON
+lanciata (solo al commit). Test mirati sul codice fermo: 585 verdi (model_choices 20, component_editor,
+component_identity, estimated_heights_gui, photo_apply_uids, photo_review_evidence,
+photo_review_parameters_info, reconstructed_module_shape, review_1029_guio, review_1116_c8/c10,
+documentation, kicad_file_dates_and_history_update, i18n, untranslated_texts, qt_translations).
+Audit `generality-auditor` (sola lettura): nessun rilievo alto. CORRETTI: M1 il package scritto a mano e'
+parte della chiave -> marcatore nuovo `_package_source` (`mark_package_typed`, messo dalla revisione foto),
+salvato e riapplicato; M2 un campo che la riga fresca porta gia' come «user» NON viene sovrascritto dal
+salvato; M3 `restore_choices(..., outcome)` conta le dichiarazioni salvate e quelle riapplicate, e
+`_on_extracted` scrive nel registro quante sono tornate e, con ATTENZIONE, quante no (2 voci di catalogo
+nuove, 4 lingue); L2 docstring di `restore_choices`; L4 nome svuotato nell'editor non marcato «user».
+Contratto aggiornato: `tests/test_photo_review_evidence.py` (il nome scritto porta `_name_source`).
+`docs/interactive-kicad-models.md` aggiornato.
+LASCIATI, dichiarati (mai autorizzati): (a) ritrovamento per riquadro IDENTICO a 1e-6 mm: fragile se il
+rilevatore non e' deterministico o se l'utente ridimensiona; ora lo dice il registro, ma i dati orfani
+vengono persi al salvataggio successivo (tenerli nel file sarebbe lavoro nuovo); (b) il tipo restituito non
+e' controllato contro `COMPONENT_KINDS` (file modificato a mano); (c) «Copia formato» copia tipo e package
+SENZA marcatore «user» (`component_format.FORMAT_FIELDS`): un tipo incollato non torna dopo un rilancio;
+(d) SOSPETTO fuori da questo diff, non verificato sul percorso principale: `_components_3d(trusted=True)`
+scarta `shield`, `_shield_source`, `_kind_source`, `_marking_source`, `_name_source` (lista bianca in
+`datasheet_extractor.py`), quindi lo `shield` letto dall'inventario globale si perderebbe in
+`_on_reconciled`; le dichiarazioni dell'utente tornano comunque perche' `restore_choices` gira dopo.
+`data/analysis_profiles.sqlite3` risincronizzato dall'avvio della prova (controllo segreti DA FARE al commit).
+
+**Storia del giro (scritto prima dell'audit):**
+`kicadgen/services/model_choices.py` (`component_key` normalizza cio' che normalizza la tabella: `bbox_basis`
+mancante -> «unknown», `kind` mancante -> «generic», `package` mancante -> "", rotazione in [0, 360) — gli
+ultimi tre sono la stessa classe del difetto, trovati rileggendo `_component_from_photo`; `_geometry`,
+`body_key`, `USER_DECLARATIONS`, `_user_declared`, `_apply_user_declared`; `save_choices` scrive `body_key` e
+`user_declared`, versione del file invariata (campi in piu': i file vecchi restano leggibili);
+`restore_choices` riapplica prima le dichiarazioni, poi le scelte), `kicadgen/gui/component_state.py`
+(`mark_name_typed`), `photo_review_dialog.py` e `component_editor_dialog.py` (marcano il nome scritto a mano),
+`tests/test_model_choices.py` (5 test nuovi col giro tabella -> file -> riga fresca; 15 verdi).
+Prova sui file VERI (sola lettura, `keys_probe.py` nello scratchpad): le 9 chiavi salvate in
+`generated/SIM7600-Module/kicad-model-choices.json` coincidono ora 9 su 9 con le righe grezze di
+`photo-cache/inventory-20261208-092345.json` e `-092548.json` (prima: 0 su 9).
+ATTENZIONE per l'utente: le scelte U.FL del 07/12 sono GIA' state sovrascritte su disco il 08/12 09:25:52
+(`model_selection: null`): la correzione non le fa ricomparire, vanno rifatte una volta; da li' in poi
+restano. Lo stesso per nome e schermo: tornano solo quelli scritti DOPO questa correzione (prima non c'era
+il marcatore del nome e `user_declared` non veniva salvato).
+
+## 08/12 — FATTO, in commit su `SIDES-ORIENTATION` (non mergiato): date dei file nel passo 3 della scheda «KiCad» e pulsante «Aggiorna» nello storico «Esportazioni»
+
+Utente: «puoi aggiungere qui la data di modifica / generazione ? per ogni file ?» (riquadro «Cosa viene
+installato:») e «ed un pulsante qui per aggiornare ?» (riga dello storico «Esportazioni», accanto alla
+destinazione); dopo il mio riepilogo: «ok procedi». Branch `SIDES-ORIENTATION`, base `cebac07` (il branch
+NON e' ancora mergiato in `main`: il merge resta da chiedere). Niente commit senza OK esplicito.
+Da fare, in quest'ordine:
+1. Date: accanto al nome di footprint, simbolo e modello STEP la data e l'ora dell'ultima scrittura del file
+   su disco (mtime), in grigio, nel formato della lingua dell'interfaccia; ricalcolata a ogni aggiornamento
+   delle righe; nessuna data per un file mancante; visibile anche con «Mostra percorsi completi».
+2. Storico: colonna con il pulsante «Aggiorna» che reinstalla il componente APERTO nella destinazione della
+   riga senza chiedere la cartella, passando per la stessa installazione dei pulsanti del passo 3 (stessi
+   rifiuti, stessa conferma di sovrascrittura, stesso rollback). Attivo solo sulle righe del componente
+   aperto e solo sulla riga piu' recente di ogni coppia componente+destinazione+tipo; spento con
+   suggerimento sulle altre; cartella di destinazione sparita -> messaggio, nessuna scrittura.
+3. Testi nuovi con le quattro traduzioni, database dei profili sincronizzato, guida (4 lingue) aggiornata.
+4. Test mirati (positivo e negativo), revisione avversariale read-only (`kicad-workflow-reviewer`), prova
+   reale sul progetto dell'utente, poi chiedere l'OK al commit.
+Interpretazioni e dubbi: «aggiornare» inteso come REINSTALLARE nella destinazione della riga (detto
+all'utente, confermato con «ok procedi»); «data di modifica / generazione» = mtime del file (non esiste una
+data di generazione salvata a parte). La riga «globale» dello storico registra la cartella delle librerie:
+la tabella globale va risolta di nuovo con kicad-cli come fa il pulsante del passo 3.
+
+**STATO (08/12, FATTO, NON committato, attende revisione e OK):** `kicadgen/gui/main_window.py`
+(`_file_written_text`, `_set_file_label`: nome + data in UNA etichetta rich text, nome con escape;
+`EXPORT_ACTION_COLUMN`, `UPDATABLE_EXPORT_KINDS`, `_export_update_target`, `_refresh_export_update_buttons`
+chiamata da `_refresh_output_actions_inner`, `_update_from_export_history`; `_install_project_library` e
+`_install_global_library` divisi in `..._at(known_destination)`: MAI collegare `clicked` ai metodi `_at`, Qt
+passerebbe `checked` come destinazione), `kicadgen/services/i18n.py` (7 voci, 4 lingue; il formato data e' una
+voce di catalogo strftime «%d/%m/%Y %H:%M»), `data/analysis_profiles.sqlite3` (sincronizzato dall'avvio della
+prova reale; controllo segreti DA FARE prima del commit), quattro guide, `tests/test_kicad_file_dates_and_history_update.py`
+(13 test), contratto aggiornato in `tests/test_review_1027_main_window_b.py` (quinta colonna).
+Test mirati: 13 nuovi verdi; i18n, untranslated, qt_translations, documentation, required_metadata,
+review_1027_b, kicad_tab_gate verdi. Suite completa NON lanciata (solo al commit).
+Prova reale offscreen su una COPIA di `generated/SIM7600-Module` (script `real_probe.py` nello scratchpad,
+config isolata): date 07/12/2026 16:00 / 16:00 / 15:58 sui tre file; «Aggiorna» attivo solo sulla riga
+SIM7600-Module -> OVMS_Mainboard, spento con suggerimento sulle altre quattro. L'installazione vera nella
+cartella del progetto KiCad dell'utente NON e' stata eseguita (scriverebbe nel suo progetto): la prova lui.
+Trappola: `_ready` dei test sostituisce i QMessageBox registrati dalla fixture `dialogs`: chi vuole leggere
+un avviso lo deve catturare DOPO `_ready`.
+Revisione read-only `kicad-workflow-reviewer` sul diff (08/12): nessun rilievo alto; «Aggiorna» passa per gli
+stessi rifiuti del passo 3, nessun uso dopo la distruzione del pulsante (provato con clic vero e ciclo eventi
+annidato). CORRETTI: M1 (il test «riga vecchia» passava a vuoto: ora il componente e' reso installabile e si
+verifica il messaggio), M2 (il test dell'escape non girava su Windows: nome con la sola `&`), L1 (ultimo
+spazio fra nome e data ordinario, cosi' la data puo' andare a capo), L3 in parte (test della domanda «cartella
+non di progetto» con No e Si'), L4. LASCIATI, dichiarati: L2 il campo `source` dello storico non e'
+confrontato (stesso nome in un'altra cartella di lavoro: installa il componente APERTO, come fa il passo 3 se
+si sceglie quella cartella); L5 `is_dir()` sul thread GUI puo' attendere su un disco di rete morto; L6
+«Aggiorna» resta acceso a file non pronti e rifiuta al clic col motivo (i pulsanti del passo 3 sono spenti).
+Test nuovi: 14 verdi, documentazione verde.
+
+**SEGNALATO dall'utente durante il lavoro, NON autorizzato a correggere (solo diagnosi in corso):** «ma la
+scelta di un componente per esempio i connettori di antenna che ho scelto perche' non viene ricordata se
+rilancio l'elaborazione ?» -> diagnosi in sola lettura (agente Explore, 08/12), NESSUNA correzione fatta:
+- La scelta era stata salvata: `generated/SIM7600-Module/kicad-model-candidates.json` (07/12 15:58) ha
+  `generic 7/8/9` con `model_selection.status = confirmed` e U.FL_Hirose_U.FL-R-SMT-1_Vertical.step; oggi
+  `kicad-model-choices.json` (08/12 09:25:52) ha `model_selection: null` su tutte e 9 le righe.
+- **Difetto (rilancio inventario, stessa foto e stessa geometria):** `restore_choices`
+  (`kicadgen/services/model_choices.py`) ritrova le scelte SOLO per `component_key` identica, e la chiave
+  include `bbox_basis`. Le righe della tabella lo hanno sempre «unknown» (`main_window.py`
+  `_component_from_photo`: `str(c.get("bbox_basis") or "unknown")`), le righe fresche dell'analisi lo hanno
+  assente (None): le due chiavi non coincidono MAI, nessuna eccezione, nessuna riga di registro. Subito dopo
+  «Applica» della revisione riscrive il file senza le scelte: perse anche su disco. L'agente ha ricalcolato le
+  chiavi sui file veri: 9 su 9 coincidono solo aggiungendo `bbox_basis="unknown"`. Io ho riletto le due righe
+  di codice citate, non ho rifatto il ricalcolo. `tests/test_model_choices.py` usa `bbox_basis='body'` da
+  entrambi i lati e non fa mai il giro tabella -> file -> analisi: per questo la suite non lo vede.
+- **Per progetto (non difetto):** con «Analizza» e riquadri ridisegnati a mano con misure diverse la scelta
+  non torna (`docs/interactive-kicad-models.md`: ripristino «solo se foto e geometria coincidono»).
+- **Gia' noto e aperto:** tipo, marcatura e `shield` scritti a mano non sopravvivono a un rilancio
+  (`restore_choices` non li copre; `yolo_only_components` riscrive kind/name/package/marking).
+- Da chiedere all'utente: se correggere il difetto della chiave (rimedio indicato: normalizzare `bbox_basis`
+  mancante -> «unknown» dai due lati di `component_key`, con test che fa il giro completo).
+
 ## 07/12 pomeriggio — FATTO su branch `SIDES-ORIENTATION` (da `main` `d34c779`), COMMITTATO come `8516dcf` e pushato, NON mergiato in `main` (da chiedere); suite 19886 passati, 15 saltati, 19 sottotest (meta' 11952/11/19 e 7934/4, nessun rosso): lati dei contatti ruotati di 90 gradi rispetto alla foto
 
 **Richiesta dell'utente:** «ok fai quello che ritieni corretto ok ?» + «ma non rompere nulla ok ?» (in risposta

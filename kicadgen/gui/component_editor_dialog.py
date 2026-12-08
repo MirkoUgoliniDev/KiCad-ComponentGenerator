@@ -36,7 +36,7 @@ from copy import deepcopy
 from PyQt6.QtCore import pyqtSignal
 
 from .component_state import (COMPONENT_UID_KEY, height_is_estimated, mark_height_measured,
-                              mark_kind_typed, mark_marking_typed,
+                              mark_kind_typed, mark_marking_typed, mark_name_typed,
                               mark_height_placeholder, new_component_uid)
 from ..services.smd_component_classifier import drop_classifier_identity
 from .theme import spin_box_width_for_values
@@ -263,8 +263,11 @@ class ComponentEditorDialog(QDialog):
             original = self._originals[row]
             shown = self._shown_numbers[row]
             name = self.table.cellWidget(row, _NAME_COLUMN).text()
-            self._keep_or_set(entry, "name", shown["name"], name,
-                              name.strip() or "Componente")
+            if self._keep_or_set(entry, "name", shown["name"], name,
+                                 name.strip() or "Componente") and name.strip():
+                # A name typed here comes back after a new analysis; a cell
+                # emptied by hand gets the stand-in, which is nobody's name.
+                mark_name_typed(entry)
             entry["kind"] = self.table.cellWidget(row, 1).currentData() or "generic"
             edited_height = False
             for column, key, _minimum in _NUMBERS:

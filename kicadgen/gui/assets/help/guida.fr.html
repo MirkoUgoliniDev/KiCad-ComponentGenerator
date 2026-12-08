@@ -580,7 +580,8 @@ les annotations ou les fichiers des modèles changent aussi, la procédure compl
 
 <h2 id="kicad">13. L’onglet « KiCad » : test et installation</h2>
 <p>L’étape 3 liste, sous <span class="ui">Ce qui est installé :</span>, l’empreinte, le
-symbole électrique et le modèle STEP avec leur état. Le test isolé et les deux
+symbole électrique et le modèle STEP avec leur état et, à côté du nom de chaque fichier
+présent, la date et l’heure de sa dernière écriture. Le test isolé et les deux
 installations sont <strong>bloqués tant que les fichiers sur disque ne correspondent pas aux
 paramètres</strong> du projet, et chaque blocage nomme son remède, activé juste
 à côté : <span class="ui">Appliquer aux fichiers</span> (métadonnées ou empreinte pas encore
@@ -664,7 +665,12 @@ de modifier une table, il en conserve une copie <code>.kicadgen-backup</code> et
 <span class="ui">Ouvrir le dossier du composant</span> ouvre le dossier contenant l’empreinte,
 le modèle STEP et les documents. L’onglet <span class="ui">Exportations</span>
 (<kbd>Ctrl</kbd>+<kbd>6</kbd>) conserve l’historique des installations et des
-exportations du symbole faites depuis cet ordinateur.</p>
+exportations du symbole faites depuis cet ordinateur. Sur chaque installation du
+composant ouvert, le bouton <span class="ui">Mettre à jour</span> la répète dans la même
+destination, sans demander le dossier : les contrôles, la confirmation d’écrasement et
+la restauration en cas d’erreur sont ceux des boutons de l’étape 3. Sur les lignes des
+autres composants il est désactivé (ouvrez d’abord ce projet) ; si le dossier de
+destination n’existe plus, il le signale et n’écrit rien.</p>
 <p>Avant d’installer, le programme peut poser d’autres questions, seulement
 lorsqu’elles s’appliquent ; rien n’est écrit tant que vous n’avez pas répondu :</p>
 <ul>
